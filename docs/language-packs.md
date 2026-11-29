@@ -94,6 +94,19 @@ removed when unique), its WASM type, `passing` and array `element`;
 (`onPlayerJoinedPlayer`). A filtered query enriches the full list first, so
 names do not depend on the filter.
 
+`names` gives each extern readable names in three styles (snake, camel,
+Pascal), so every pack names members the same way: `plain` is the member's
+own name, shared by its overloads (for languages that overload on
+parameter types); `unique` keeps the plain name for the primary overload —
+fewest parameters, then non-generic, then the shortest type names — and
+appends the other overloads' parameter types, then the result type, then a
+number, until the name is unique within the owner in every style (a getter
+`get_Length` and a method `GetLength(Int32)` become `get_length` and
+`get_length_int32`). `signature` is the C#-like line for doc comments.
+Types carry the same three styles (`VRCPlayerApi` keeps its acronym in
+Pascal). `wasdon nodes names --style … [--overloads plain] [--markdown]`
+prints the table.
+
 Commands: `nodes search`, `nodes show`, `nodes types`, `nodes events`,
 `nodes catalog [--raw]`.
 

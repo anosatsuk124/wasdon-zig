@@ -18,6 +18,8 @@ Node (one extern):
     property    "position" for getters/setters, else None
     member_name identifier unique among the owner's members ("get_position",
                 "GetComponent_SystemType", "GetComponent_T", ...)
+    plain / unique  readable names per style: node.unique["snake"] == "get_value_int32_int32"
+    signature   "Array.GetValue(Int32 index1, Int32 index2) -> Object", for doc comments
     static      True when there is no receiver port
     generic     True when a hidden SystemType argument is present
     params      ports passed as WASM parameters, in order (receiver first)
@@ -65,6 +67,17 @@ class Node:
         self.arguments = [p for p in self.params if p.role != "receiver"]
         self.wasm_params = [p.wasm for p in self.params]
         self.wasm_result = self.result.wasm if self.result else None
+        names = raw.get("names", {})
+        # Readable names, computed once by the CLI for every pack:
+        #   plain[style]   the member's own name; overloads share it (C++, Swift, C#, Kotlin…)
+        #   unique[style]  unique within the owner (C, Zig, Rust, Go…): the primary overload
+        #                  keeps the plain name, the others add their parameter types
+        #   signature      "Array.GetValue(Int32 index1, Int32 index2) -> Object" for doc comments
+        # style is "snake", "camel" or "pascal".
+        self.plain = names.get("plain", {})
+        self.unique = names.get("unique", {})
+        self.signature = names.get("signature", self.name)
+        self.primary = names.get("primary", True)
 
     def __repr__(self):
         return f"Node({self.name})"
@@ -79,6 +92,8 @@ class Type:
         self.element = raw["element"]
         self.extern_count = raw["externs"]
         self.is_handle = self.passing == "handle"
+        # {"snake": "vrc_player_api", "camel": "vrcPlayerApi", "pascal": "VRCPlayerApi"}
+        self.names = raw.get("names", {"snake": self.short, "camel": self.short, "pascal": self.short})
 
     def __repr__(self):
         return f"Type({self.name})"

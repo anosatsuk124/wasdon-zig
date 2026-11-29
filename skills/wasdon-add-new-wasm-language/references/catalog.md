@@ -94,8 +94,18 @@ same way):
 - `symbol`: unique across the whole catalog; a valid C identifier. Use it
   for raw-layer names.
 - `static`: no receiver port.
+- `names`: readable names for every naming convention, computed once so all
+  packs agree: `plain` and `unique`, each `{"snake", "camel", "pascal"}`,
+  `primary` (this overload keeps the plain name), `overloads` (how many
+  share it) and `signature` (`"Array.GetValue(Int32 index1, Int32 index2)
+  -> Object"`). `unique` names never collide within an owner in any style
+  (a getter `get_Length` and a method `GetLength(dimension)` become
+  `get_length` and `get_length_int32`). `wasdon nodes names --style
+  snake|camel|pascal [--overloads unique|plain] [--markdown] [query]`
+  prints the table.
 
-Type fields: `short` drops a namespace prefix (`UnityEngine`, `System`,
+Types also carry `names` (`{"snake": "vrc_player_api", "camel":
+"vrcPlayerApi", "pascal": "VRCPlayerApi"}`). Type fields: `short` drops a namespace prefix (`UnityEngine`, `System`,
 `VRCSDKBase`, `VRCSDK3Components`, `TMPro`, …) when the result is unique,
 otherwise it is the full name (`SystemObject` and `UnityEngineObject` stay
 long). `element` names the element type of array types. `passing: value`

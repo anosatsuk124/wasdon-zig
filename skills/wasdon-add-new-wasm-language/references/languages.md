@@ -92,6 +92,10 @@ accessors in `lang/build.py` (a `go generate`-like step) or keep
 `wasdon.meta.json`. Go `int` is 32-bit on wasm in TinyGo; use `int32`
 explicitly in bindings.
 
+TinyGo's `wasm-unknown` target runs Binaryen's `wasm-opt` even with
+`-scheduler=none -gc=leaking`: install a pinned Binaryen release as part of
+`setup` and pass it with `WASMOPT=/path/to/wasm-opt`.
+
 ## Faust (and other DSP / domain-specific languages)
 
 Faust compiles a `.dsp` signal processor to C or C++ (`faust -lang c

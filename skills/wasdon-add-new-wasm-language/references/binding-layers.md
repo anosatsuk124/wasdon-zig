@@ -46,15 +46,19 @@ callable from it.
 1. **Handle types.** For every `t in catalog.types` with `t.is_handle`,
    declare a distinct nominal type wrapping one `i32` (Rust/Swift/C++
    struct/newtype, Zig `enum(i32)`, Go named type, C `typedef struct
-   { int32_t h; }`). Name it `t.short` (or `t.name` if your language prefers
-   explicit namespaces). Give every handle type:
+   { int32_t h; }`). Name it `t.names["pascal"]` (`VRCPlayerApi`) or the
+   style your language uses for types (or `t.name` if you prefer explicit
+   namespaces). Give every handle type:
    - construction from and access to the raw `i32` (for Layer 1 interop),
    - conversion to the `SystemObject` handle type (implicitly where the
      language allows, else a method `object()` / `asObject()`),
    - an unchecked cast to any other handle type (`cast<T>()`, `as(T)`) —
      Udon's catalog has no inheritance data, so upcasts and downcasts are the
      user's responsibility,
-   - `isValid()` via `VRCSDKBaseUtilities.__IsValid__SystemObject__SystemBoolean`.
+   - `isValid()` via `VRCSDKBaseUtilities.__IsValid__SystemObject__SystemBoolean`
+     (three types — `UnityEnginePhysicsScene`, `UnityEnginePhysicsScene2D`,
+     `VRCSDKBaseVRCPlayerApi` — already have an `IsValid` member; let the
+     generated member win there).
    Scalars (`passing: value`) are native types: `SystemInt32` → 32-bit int,
    `SystemInt64` → 64-bit, `SystemSingle` → 32-bit float, `SystemDouble` →
    64-bit float, `SystemBoolean` → bool, `SystemUInt32/64` → unsigned
@@ -68,10 +72,23 @@ callable from it.
    the owner (`Int32Ops`, `SystemMath`) or make them free functions prefixed
    with the owner; instance members of such owners take the receiver as an
    explicit first parameter.
-   - name: `node.member_name` mechanically converted to your style
-     (`snake_case`, `lower_camel`), using `wasdon_pack.unique()` so a
-     converted name never collides inside one owner; fall back to the
-     sanitized original on collision. Escape keywords.
+   - name: take it from the names the CLI computed — do not invent a
+     scheme. Pick the style of your language's conventions (`"snake"`,
+     `"camel"` or `"pascal"`), then:
+     - languages that overload on parameter types (C++, Swift, C#,
+       Kotlin, D…): `node.plain[style]` (`GetValue`, `getValue`) and let
+       the parameter types tell the overloads apart;
+     - languages without overloading (C, Zig, Rust, Go, Nim…):
+       `node.unique[style]` — the primary overload (fewest, simplest
+       parameters) keeps the plain name (`get_value`), the others add
+       their parameter types (`get_value_int32_int32_int32`), unique
+       within the owner;
+     - escape your keywords with a trailing `_`; for C-style free
+       functions prefix the owner's `type.names[style]`.
+     `wasdon nodes names --style snake` prints the whole table, so users
+     can look names up. Every generated member gets a doc comment with
+     `node.signature` (`Array.GetValue(Int32 index1, Int32 index2) ->
+     Object`) and the exact Udon node name.
    - properties: where the language has computed properties, a non-overloaded
      getter/setter pair may become `node.property`; otherwise keep
      `get_x`/`set_x` methods. Never let a property shadow a method.

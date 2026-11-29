@@ -75,6 +75,106 @@ def short_names(types):
     return result
 
 
+# ------------------------------------------------------------ naming styles
+WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
+
+
+def words(name):
+    """GetComponentInChildren -> [get, component, in, children]; UTF8String -> [utf8, string]."""
+    parts = []
+    for chunk in re.split(r"_+", name):
+        found = WORD.findall(chunk)
+        # Keep digits with the word before them (Vector3, UTF8, Int32).
+        merged = []
+        for w in found:
+            if w.isdigit() and merged:
+                merged[-1] += w
+            else:
+                merged.append(w)
+        parts += [w.lower() for w in merged]
+    return parts or [name.lower()]
+
+
+def styles(name, pascal=None):
+    w = words(name)
+    return {"snake": "_".join(w), "camel": w[0] + "".join(x.capitalize() for x in w[1:]),
+            "pascal": pascal or "".join(x[:1].upper() + x[1:] for x in re.split(r"_+", name) if x)}
+
+
+def short_port_type(port, shorts):
+    t = port["type"]
+    base = shorts.get(t, t)
+    base = base[len("System"):] if base.startswith("System") and base[6:7].isupper() else base
+    return base + ("Ref" if port["passing"] == "cell" else "")
+
+
+def add_names(nodes, shorts):
+    """Per-extern names for every naming convention (see docs/language-packs.md).
+
+    plain:  the member's own name in snake/camel/Pascal form; overloads share
+            it, so it suits languages that overload on parameter types.
+    unique: plain for the primary overload (fewest, simplest parameters) and
+            plain + parameter type names for the others, unique within the
+            owner type in every style; for languages without overloading.
+    """
+    groups = {}
+    for n in nodes:
+        if n["kind"] != "extern":
+            continue
+        base = n.get("property") or n["method"]
+        if n["member"] in ("getter", "setter"):
+            base = n["method"][:4] + base          # get_x / set_x stay distinct from a method x
+        groups.setdefault((n["owner"], base), []).append(n)
+    owners = {}
+    for (owner, base), group in groups.items():
+        args_of = {id(n): [p for p in n["ports"] if p["role"] in ("argument", "generic")] for n in group}
+
+        def complexity(n):
+            args = args_of[id(n)]
+            return (len(args), n["generic"], sum(len(short_port_type(p, shorts)) for p in args), n["name"])
+        primary = min(group, key=complexity)
+        for n in group:
+            args = args_of[id(n)]
+            plain = styles(base)
+            if n is primary:
+                unique = plain
+            else:
+                suffix = "Generic" if n["generic"] else ""
+                types = "".join(short_port_type(p, shorts) for p in args if p["role"] == "argument")
+                suffix = (suffix + types) or "Void"
+                unique = styles(f"{base}_{suffix}", pascal=plain["pascal"] + suffix)
+            params = ", ".join(f"{short_port_type(p, shorts)} {p['name'] or f'arg{i}'}" for i, p in enumerate(args))
+            result = n.get("result")
+            sig = (f"{shorts.get(owner, owner)}.{n.get('property') or n['method']}({params})"
+                   + (f" -> {short_port_type(result, shorts)}" if result else "")
+                   + (" [static]" if n["static"] else ""))
+            n["names"] = {"base": base, "overloads": len(group), "primary": n is primary,
+                          "plain": plain, "unique": unique, "signature": sig}
+            owners.setdefault(owner, []).append(n)
+    # A getter get_Length and a method GetLength(dim) meet as get_length: keep the
+    # first (catalog order, so properties win over later methods) and extend the rest.
+    for owner, members in owners.items():
+        taken = set()
+        for n in sorted(members, key=lambda n: (not n["names"]["primary"], n["member"] not in ("getter", "setter"), n["name"])):
+            u = n["names"]["unique"]
+            if u["snake"] in taken or u["camel"].lower() in taken:
+                result = n.get("result")
+                extra = (short_port_type(result, shorts) if result else "Void")
+                args = "".join(short_port_type(p, shorts) for p in n["ports"] if p["role"] == "argument") or "Void"
+                tail = args
+                u = styles(f"{n['names']['base']}_{tail}", pascal=n["names"]["plain"]["pascal"] + tail)
+                if u["snake"] in taken:
+                    tail = args + "To" + extra
+                    u = styles(f"{n['names']['base']}_{tail}", pascal=n["names"]["plain"]["pascal"] + tail)
+                i = 2
+                while u["snake"] in taken:
+                    u = styles(f"{n['names']['base']}_{tail}{i}", pascal=n["names"]["plain"]["pascal"] + tail + str(i))
+                    i += 1
+                n["names"]["unique"] = u
+            taken.add(u["snake"])
+            taken.add(u["camel"].lower())
+
+
 def enrich(catalog):
     nodes = catalog["nodes"]
     type_names = sorted(n["name"][5:] for n in nodes if n["kind"] == "type")
@@ -139,6 +239,9 @@ def enrich(catalog):
                      for p in n["ports"] if p["direction"] == "out"]
         n.update(label=label, variables=variables)
         events.append({"name": event, "label": label, "variables": variables})
+    add_names(nodes, shorts)
+    for t in types:
+        t["names"] = styles(t["short"], pascal=t["short"])
     catalog["types"] = types
     catalog["events"] = events
     catalog["typeParameters"] = sorted(TYPE_PARAMETERS)

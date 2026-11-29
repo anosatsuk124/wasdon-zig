@@ -296,6 +296,12 @@ def parser():
     types.add_argument("query", nargs="?", default="")
     events = sub(nodes, "events", "List standard events, their labels and argument variables")
     events.add_argument("query", nargs="?", default="")
+    names = sub(nodes, "names", "Table of Udon node names and readable member names in one naming style")
+    names.add_argument("query", nargs="?", default="")
+    names.add_argument("--style", choices=("snake", "camel", "pascal"), default="snake")
+    names.add_argument("--overloads", choices=("unique", "plain"), default="unique",
+                       help="unique: one name per node (languages without overloading); plain: overloads share a name")
+    names.add_argument("--markdown", action="store_true", help="print a Markdown table instead of JSON")
     return root
 
 
@@ -349,6 +355,17 @@ def dispatch(core, sdk, args):
     if args.action == "types":
         data = catalog(core)
         return {"types": [t for t in data["types"] if args.query.lower() in t["name"].lower()]}
+    if args.action == "names":
+        data = catalog(core)
+        rows = [{"node": n["name"], "owner": n["owner"], "type": next((t["names"][args.style] for t in data["types"] if t["name"] == n["owner"]), n["owner"]),
+                 "member": n["names"][args.overloads][args.style], "signature": n["names"]["signature"]}
+                for n in data["nodes"] if n["kind"] == "extern" and args.query.lower() in n["name"].lower()]
+        if args.markdown:
+            lines = ["| Udon node | type | member | signature |", "|---|---|---|---|"]
+            lines += [f"| `{r['node']}` | `{r['type']}` | `{r['member']}` | {r['signature']} |" for r in rows]
+            sys.stdout.write("\n".join(lines) + "\n")
+            sys.exit(0)
+        return {"style": args.style, "overloads": args.overloads, "names": rows}
     if args.action == "events":
         data = catalog(core)
         return {"events": [e for e in data["events"] if args.query.lower() in e["name"].lower()]}
