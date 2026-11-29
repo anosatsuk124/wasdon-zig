@@ -44,9 +44,11 @@ then `main` runs as the Start event.
 
 **Multi-value / reference types slipped in.** LLVM's `generic` or `bleeding-
 edge` CPUs enable multi-value and reference types; Rust's
-`wasm32-unknown-unknown` enables some by default since 1.82. Use
-`-mcpu=mvp` (plus `+bulk-memory,+sign-ext,+nontrapping-fptoint`) or
-`wasm32v1-none`. `wasdon inspect` names the first offending construct.
+`wasm32-unknown-unknown` enables some by default since 1.82. Use an MVP
+CPU plus the three cheap features — clang: `-mcpu=mvp -mbulk-memory
+-msign-ext -mnontrapping-fptoint`; `zig cc` / `zig build-exe`:
+`-mcpu=mvp+bulk_memory+sign_ext+nontrapping_fptoint` (underscores; zig
+rejects the hyphenated names) — or Rust's `wasm32v1-none`. `wasdon inspect` names the first offending construct.
 
 **Handles in memory.** A handle stored in a global, a struct passed by
 pointer, an array, or a closure environment ends up in linear memory and

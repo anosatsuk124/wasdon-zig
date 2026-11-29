@@ -103,7 +103,14 @@ an Udon `float[]` (`SystemSingleArray`) or used as data. Faust
 `ffunction(float udonSin(float), "udon.h", "")` can reach numeric externs
 from DSP code. The conformance programs may be mostly harness code where the
 DSP language cannot express strings or events; say so in the pack README,
-and keep the Julia kernel or an audio kernel in Faust where it can.
+and keep the Julia kernel or an audio kernel in Faust where it can (a
+stateful iterator built with Faust's `~` recursion operator works for it;
+Faust's `/` is floating point, so integer truncating division needs an
+`ffunction`). Faust's generated C includes `<math.h>` and `<stdlib.h>`:
+with `-nostdlib` ship small shim headers in the pack's library. Do not name
+the generated class `dsp` (`-cn dsp` collides with a local variable of that
+name in Faust's output); derive it from the file stem, e.g. `<stem>_dsp`.
+Allocate DSP structs statically (there is no heap).
 
 ## WasmGC-only languages
 
