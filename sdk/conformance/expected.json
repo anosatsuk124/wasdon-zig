@@ -1,0 +1,26 @@
+{
+  "abi": {
+    "events": ["_start", "_interact", "_interact", "Ping"],
+    "logs": [
+      "[info] Hello from Wasdon",
+      "[info] sum=5050",
+      "[info] fib(20)=6765",
+      "[info] divrem=7,3",
+      "[info] sqrt=42",
+      "[info] len=5",
+      "[info] empty=1",
+      "[info] i64=1099511627776",
+      "[info] f64=1414214",
+      "[info] count=3",
+      "[info] switch=1 count=4",
+      "[info] switch=0 count=5",
+      "[info] ping",
+      "[info] pong"
+    ]
+  },
+  "julia": {
+    "events": ["SelfTest"],
+    "logs": ["[info] julia 064x064 iter=032 fnv=0xb24c8a2f"],
+    "interface": ["Load", "Step", "Run", "Read", "SelfTest"]
+  }
+}
