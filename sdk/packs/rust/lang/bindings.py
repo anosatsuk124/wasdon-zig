@@ -47,7 +47,7 @@ def member(node, catalog, name):
 
 def generate(catalog, out):
     raw = ['#[link(wasm_import_module="wasdon.v1")]', 'extern "C" {']
-    typed = ["use super::sys;", """pub trait Handle: Copy {
+    typed = ["use super::sys;", "use core::clone::Clone;", """pub trait Handle: Copy {
     fn from_raw(value: i32) -> Self;
     fn raw(self) -> i32;
     #[inline(always)] fn object(self) -> SystemObject { SystemObject(self.raw()) }
@@ -95,7 +95,15 @@ impl Handle for {ty} {{
             '#[link_name="SystemString.__Copy__SystemString__SystemString"] pub fn utf8_string(ptr: *const u8, len: usize) -> i32;', '}']
     write(out / "sys.rs", "\n".join(raw) + "\n")
     write(out / "typed.rs", "\n".join(typed) + "\n")
-    write(out / "mod.rs", "#![allow(dead_code, non_snake_case)]\npub mod sys;\npub mod typed;\n")
+    write(out / "mod.rs", "#![no_std]\n#![allow(dead_code, non_snake_case, non_camel_case_types)]\npub mod sys;\npub mod typed;\npub mod fields;\npub use typed::*;\npub use fields::*;\n")
+    write(out / "Cargo.toml", """[package]
+name = "wasdon"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+path = "mod.rs"
+""")
 
 
 def describe(node, catalog):

@@ -1,6 +1,5 @@
 #![no_std]
-mod bindings;
-use bindings::*;
+use wasdon::*;
 
 fn apply() {
     let go = target::get();

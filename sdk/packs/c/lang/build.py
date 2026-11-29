@@ -24,7 +24,8 @@ def sources(project):
     return found
 
 
-def build(project, out, pack):
+def build(project, out, pack, profile="release"):
+    """profile: "release" (fewest Udon instructions) or "debug" (faster builds, debug checks)."""
     zig = toolchain.find_zig()
     if not zig:
         raise RuntimeError("Zig is not installed: run `wasdon language setup <pack>`")
@@ -33,7 +34,7 @@ def build(project, out, pack):
         raise RuntimeError("no .c source in the project")
     wasm = out / "program.wasm"
     dep = out / "program.d"
-    args = [zig, "cc", "-target", "wasm32-freestanding", CPU, "-Oz", "-std=gnu11",
+    args = [zig, "cc", "-target", "wasm32-freestanding", CPU, "-O1" if profile == "debug" else "-Oz", *(["-fno-sanitize=undefined"] if profile == "debug" else []), "-std=gnu11",
             "-nostdlib", "-ffreestanding", "-fno-builtin", "-fno-stack-protector",
             "-Wall", "-Wno-unused-function", "-I", str(project),
             "-MMD", "-MF", str(dep),

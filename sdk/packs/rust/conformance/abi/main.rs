@@ -1,6 +1,5 @@
 #![no_std]
-mod bindings;
-use bindings::*;
+use wasdon::*;
 
 #[inline(never)]
 fn fib(n: i32) -> i32 {

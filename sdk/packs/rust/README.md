@@ -15,7 +15,23 @@ wasdon build MyWorld --json
 
 Setup reuses a complete Rust 1.94.0 toolchain when available. Otherwise it installs the minimal toolchain and `wasm32v1-none` target in Wasdon’s per-user toolchain directory. When rustup itself is missing, it downloads rustup 1.29.0 from the Rust distribution server and verifies the pinned host SHA-256. Rustup verifies the compiler and target component hashes. Bootstrap supports Apple Silicon and Intel macOS, ARM64 and x86-64 GNU/Linux, and ARM64 and x86-64 Windows. The pack was exercised on Apple Silicon macOS.
 
-Edit `MyWorld/main.rs`. Rustc builds a Rust 2021 `#![no_std]` cdylib directly with size optimization, LTO, aborting panics and bulk memory. The generated `MyWorld/bindings/` directory contains the raw Wasm imports in `sys.rs`, nominal Rust types and their methods in `typed.rs`, and the Udon library in `mod.rs`, `fields.rs` and `cell_elements.rs`. Add local modules with Rust's usual `mod` declaration. This build uses rustc directly and does not resolve Cargo dependencies.
+Edit `MyWorld/main.rs`. A project is an ordinary Cargo package: `Cargo.toml` declares a `cdylib` whose `[lib] path` is `main.rs`, depends on the generated `wasdon` crate in `bindings/`, and is built by `cargo build --target wasm32v1-none` — with `--release` for `wasdon build --profile release` (the default; size-optimized, LTO, aborting panics) and without it for `--profile debug`. Unity's Debug/Release setting on the program asset selects the same profile and rebuilds on save. Cargo's build cache lives in `MyWorld/.wasdon/cargo-target`. The generated `MyWorld/bindings/` crate contains the raw Wasm imports in `sys.rs`, nominal Rust types and their methods in `typed.rs`, and the Udon library in `mod.rs`, `fields.rs` and `cell_elements.rs`.
+
+### Using crates
+
+Any `no_std` crate that compiles for `wasm32v1-none` works as a normal dependency:
+
+```toml
+[dependencies]
+wasdon = { path = "bindings" }
+libm = "0.2"
+```
+
+```rust
+if libm::sqrtf(1764.0) as i32 == 42 { log("libm sqrtf(1764) = 42"); }
+```
+
+Every source file Cargo compiles (including registry crates) is reported as a dependency, so Unity rebuilds when any of them changes. Crates that need `std`, threads, SIMD or exceptions do not translate; `wasdon inspect` names the first unsupported construct.
 
 ## Declare fields and events
 
