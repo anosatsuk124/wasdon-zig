@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 216" width="900" height="216" role="img" aria-labelledby="title desc">
+<title id="title">Wasdon</title>
+<desc id="desc">WebAssembly to Udon. A cyan square becomes an amber ring.</desc>
+<defs><clipPath id="frame"><rect width="900" height="216" rx="12"/></clipPath></defs>
+<g clip-path="url(#frame)"><rect x=".5" y=".5" width="899" height="215" rx="12" fill="#0C0B12" stroke="#322E3D"/>
+<g fill="none" stroke-width="1.2">
+  <path stroke="#1B3640" d="M-20 22 35-9M-8 60 75 12V-8M-8 97 107 31V-8M-8 135 137 52V-8"/>
+  <g stroke="#3C302B" transform="matrix(.72 -.38 0 1 947 188)">
+    <circle r="71"/><circle r="92"/><circle r="117"/><circle r="145"/><circle r="176"/>
+  </g>
+</g></g>
+<g transform="translate(137 41)"><g stroke-linejoin="round">
+<g transform="matrix(.72 -.38 0 1 42 57)" fill="#0C0B12" stroke="#67E8F9"><rect x="-38" y="-38" width="76" height="76" rx="1" stroke-width="7" vector-effect="non-scaling-stroke"/></g>
+<g transform="matrix(.72 -.38 0 1 64 65)" fill="#0C0B12" stroke="#83B8ED"><rect x="-38" y="-38" width="76" height="76" rx="8" stroke-width="4" vector-effect="non-scaling-stroke"/></g>
+<g transform="matrix(.72 -.38 0 1 84 72)" fill="#0C0B12" stroke="#B59AFF"><rect x="-38" y="-38" width="76" height="76" rx="17" stroke-width="5" vector-effect="non-scaling-stroke"/></g>
+<g transform="matrix(.72 -.38 0 1 104 79)" fill="#0C0B12" stroke="#CA9BC7"><rect x="-38" y="-38" width="76" height="76" rx="28" stroke-width="3" vector-effect="non-scaling-stroke"/></g>
+<g transform="matrix(.72 -.38 0 1 124 86)" fill="#0C0B12" stroke="#FFBE69"><rect x="-38" y="-38" width="76" height="76" rx="38" stroke-width="7" vector-effect="non-scaling-stroke"/></g>
+<ellipse cx="0" cy="0" rx="18" ry="18" transform="matrix(.72 -.38 0 1 124 86)" fill="none" stroke="#FFBE69" stroke-width="3"/>
+</g></g>
+<g transform="translate(326 55) scale(1.22)"><g fill="#F8F5FA" fill-rule="evenodd">
+<path d="M0 0H13L24 47 37 9H47L60 47 71 0H84L67 64H54L42 28 30 64H17Z"/>
+<path transform="translate(83)" d="M24 15C31 15 36 18 39 22V16H50V64H39V58C35 63 30 65 23 65 10 65 1 54 1 40S11 15 24 15ZM26 25C18 25 13 31 13 40S18 55 26 55 39 49 39 40 34 25 26 25Z"/>
+<path transform="translate(140)" d="M38 29C34 26 29 24 23 24 17 24 14 26 14 29 14 32 17 33 25 35 36 37 43 41 43 49 43 59 35 65 22 65 13 65 5 62 0 57L6 49C11 53 17 56 23 56 29 56 32 54 32 51 32 48 29 47 21 45 10 43 3 39 3 31 3 21 12 15 24 15 31 15 38 17 43 21Z"/>
+<path transform="translate(187)" d="M24 15C31 15 36 18 39 22V0H50V64H39V58C35 63 30 65 23 65 10 65 1 54 1 40S11 15 24 15ZM26 25C18 25 13 31 13 40S18 55 26 55 39 49 39 40 34 25 26 25Z"/>
+<path transform="translate(244)" d="M26 15C41 15 52 26 52 40S41 65 26 65 0 54 0 40 11 15 26 15ZM26 25C18 25 12 31 12 40S18 55 26 55 40 49 40 40 34 25 26 25Z"/>
+<path transform="translate(302)" d="M0 16H11V23C15 18 21 15 28 15 41 15 48 23 48 36V64H36V38C36 30 32 26 25 26 17 26 12 31 12 39V64H0Z"/>
+</g></g>
+<g font-family="ui-monospace, Menlo, Consolas, monospace" font-size="18">
+  <text x="328" y="161" fill="#67E8F9">WebAssembly</text>
+  <path d="M458 155h30m-6-5 6 5-6 5" fill="none" stroke="#B59AFF" stroke-width="2"/>
+  <text x="507" y="161" fill="#FFBE69">Udon</text>
+</g>
+</svg>
