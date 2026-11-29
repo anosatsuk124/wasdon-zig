@@ -12,6 +12,8 @@ const catalog = @embedFile("udon_nodes");
 const header_end = std.mem.indexOfScalar(u8, catalog, '\n').?;
 pub const sdk_version = catalog["# wasdon-nodes-v1\t".len..header_end];
 const list = catalog[header_end + 1 ..];
+/// The whole node list as `docs/udon_nodes.txt` has it, header included.
+pub const list_text = catalog;
 
 fn nodeName(row: []const u8) []const u8 {
     return row[0 .. std.mem.indexOfScalar(u8, row, '\t') orelse row.len];

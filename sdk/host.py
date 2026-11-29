@@ -1,28 +1,44 @@
-"""Language-pack client used by the wasdon executable and Unity."""
+"""Language-pack client used by the wasdon executable and Unity.
+
+The Zig executable translates, checks and runs Udon Assembly. Everything
+that concerns language packs, projects, the node catalog and the agent
+skills is here; the executable starts this script with itself as the first
+argument (`wasdon <command> …` -> `python host.py <exe> <command> …`).
+"""
 import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import sys
 import tempfile
 import zipfile
 
+import catalog as node_catalog
+import conformance
+import skills
 from registry import (MANIFEST, LOCK, VERSION, ID, Pack, PackError, add, input_files, installed,
                       locked, member, read_json, records, registry_root, save_json)
 
 
 PROJECT = "wasdon.json"
+TEMPLATES = ("native", "text")
 
 
 def execute(argv, **options):
+    status, output = execute_status(argv, **options)
+    if status:
+        raise PackError(f"{Path(str(argv[0])).name} exited {status}\n{output[-16000:].strip()}")
+    return output
+
+
+def execute_status(argv, **options):
     proc = subprocess.run([str(arg) for arg in argv], capture_output=True, encoding="utf-8",
                           errors="replace", **options)
-    if proc.returncode:
-        raise PackError(f"{Path(argv[0]).name} exited {proc.returncode}\n{(proc.stderr or proc.stdout)[-16000:].strip()}")
-    return proc.stdout
+    return proc.returncode, proc.stdout if not proc.returncode else (proc.stderr + "\n" + proc.stdout)
 
 
 def invoke(pack, action, **fields):
@@ -33,12 +49,12 @@ def invoke(pack, action, **fields):
         prefix = [sys.executable, "-B", "-X", "utf8"]
     request = dict(interfaceVersion=VERSION, action=action, language=pack.id,
                    packRoot=str(pack.root), **fields)
-    env = dict(os.environ, WASDON_SDK=str(Path(__file__).resolve().parent))
+    env = dict(os.environ, WASDON_SDK=str(Path(__file__).resolve().parent), WASDON_CLI=str(CORE or ""))
     raw = execute([*prefix, script, *args], cwd=pack.root, input=json.dumps(request), env=env)
     try:
         reply = json.loads(raw)
     except ValueError as exc:
-        raise PackError(f"{pack.id} {action} returned invalid JSON: {exc}") from exc
+        raise PackError(f"{pack.id} {action} returned invalid JSON: {exc}\n{raw[-2000:]}") from exc
     if not isinstance(reply, dict) or type(reply.get("interfaceVersion")) is not int or reply["interfaceVersion"] != VERSION:
         raise PackError(f"{pack.id} {action}: incompatible response interfaceVersion")
     if "error" in reply:
@@ -57,13 +73,12 @@ def ensure_tools(pack):
 
 
 def catalog(core, query="", limit=0):
-    return json.loads(execute([core, "node-catalog", query, str(limit)]))
+    return node_catalog.load(core, query, limit)
 
 
 def bindings(core, pack, dest):
     dest.mkdir(parents=True, exist_ok=True)
-    data = catalog(core)
-    return invoke(pack, "bindings", mode="generate", outputDir=str(dest), **data)
+    return invoke(pack, "bindings", mode="generate", outputDir=str(dest), **catalog(core))
 
 
 def init_project(core, pack, dest, registry, regenerate=False):
@@ -163,77 +178,150 @@ def build(core, pack, project, output, registry):
 
 
 def validate(core, pack):
-    spec = pack.manifest["test"]
-    with tempfile.TemporaryDirectory() as temp:
-        project = Path(temp) / "sample"
-        init_project(core, pack, project, project, regenerate=True)
-        result = build(core, pack, project, Path(temp) / "build", project)
-        output = execute([core, "run", result["assembly"], "--events", ",".join(spec["events"])])
-        if not spec["events"] or "(not exported)" in output:
-            raise PackError(f"{pack.id} validation requested a missing event")
-        for line in spec["logs"]:
-            if line not in output.splitlines():
-                raise PackError(f"Missing expected Udon log {line!r} in {output!r}")
-        return {"language": pack.id, "events": spec["events"], "output": output.strip()}
+    """The quick check: template, switch and, when present, the reference programs."""
+    cases = ["bindings", "template"]
+    if pack.manifest["test"].get("switch", True):
+        cases.append("switch")
+    cases += [c for c in ("abi", "julia") if (pack.root / "conformance" / c).is_dir()]
+    report = conformance.run(sys.modules[__name__], core, pack, cases, coverage=0)
+    if not report["passed"]:
+        failed = next(c for c in report["cases"] if not c["passed"])
+        raise PackError(f"{pack.id} validation failed in case {failed['name']}: {failed['error']}")
+    return report
+
+
+def new_pack(sdk, ident, output, template):
+    if not ID.fullmatch(ident):
+        raise PackError("Use a lowercase language id such as my-lang")
+    dest = (output or Path(ident)).resolve()
+    if dest.exists():
+        raise PackError(f"Destination already exists: {dest}")
+    shutil.copytree(sdk / "scaffold" / template, dest, ignore=shutil.ignore_patterns("__pycache__"))
+    manifest = read_json(dest / MANIFEST)
+    manifest.update(id=ident, displayName=manifest["displayName"] if template == "text" else ident)
+    save_json(dest / MANIFEST, manifest)
+    for readme in dest.rglob("*.md"):
+        readme.write_text(readme.read_text(encoding="utf-8").replace("{{id}}", ident), encoding="utf-8")
+    return dict(Pack(dest).info(), path=str(dest), template=template)
+
+
+def doctor(core, sdk, registry):
+    cwd = Path.cwd()
+    project = project_dir(cwd)
+    try:
+        languages = [dict(p.info(), source=s, root=str(p.root)) for p, s in installed(sdk, registry).values()]
+        problem = None
+    except PackError as exc:
+        languages, problem = [], str(exc)
+    return {
+        "version": execute([core, "version"]).strip(),
+        "executable": str(core),
+        "sdk": str(sdk),
+        "python": sys.executable,
+        "platform": f"{platform.system()} {platform.machine()}",
+        "sdkVersion": json.loads(execute([core, "node-catalog", "", "1"]))["sdkVersion"],
+        "registry": str(registry),
+        "project": str(project / PROJECT) if (project / PROJECT).is_file() else None,
+        "languages": languages,
+        "languageError": problem,
+        "skills": skills.status(sdk, skills.project_root(cwd)),
+    }
 
 
 def parser():
     root = argparse.ArgumentParser(prog="wasdon")
     commands = root.add_subparsers(dest="command", required=True)
-    langs = commands.add_parser("language").add_subparsers(dest="action", required=True)
+
     def sub(group, name, help_text):
         cmd = group.add_parser(name, help=help_text, description=help_text)
         cmd.add_argument("--json", action="store_true", help="emit one JSON document")
         cmd.add_argument("--registry", type=Path, help="directory containing the project language lock")
         return cmd
+
+    sub(commands, "doctor", "Report this installation, its packs, skills and the current project")
+    skill_cmd = commands.add_parser("skills").add_subparsers(dest="action", required=True)
+    sub(skill_cmd, "list", "List the agent skills bundled with this CLI")
+    install = sub(skill_cmd, "install", "Copy the bundled agent skills into a project or your home directory")
+    install.add_argument("--agent", choices=("claude", "agents", "all"), default="all",
+                         help="claude: .claude/skills (Claude Code); agents: .agents/skills (Codex, Cursor, …)")
+    install.add_argument("--project", type=Path, help="project root (default: the Unity project or git root above)")
+    install.add_argument("--global", dest="global_", action="store_true", help="install into ~/.claude and ~/.agents")
+    install.add_argument("--force", action="store_true", help="also replace files you edited")
+
+    langs = commands.add_parser("language").add_subparsers(dest="action", required=True)
     sub(langs, "list", "List installed language packs")
     sub(langs, "add", "Register a development directory or a ZIP URL").add_argument("source")
-    new = sub(langs, "new", "Create a working, independently runnable language pack")
+    new = sub(langs, "new", "Create a language pack from a template")
     new.add_argument("id")
     new.add_argument("--output", type=Path)
-    for name in ("validate", "setup", "doctor", "bindings"):
+    new.add_argument("--template", choices=TEMPLATES, default="native",
+                     help="native: the binding-generator framework for a compiled language (default); "
+                          "text: a tiny working example language")
+    for name in ("validate", "conformance", "setup", "doctor", "bindings"):
         p = sub(langs, name, f"Run {name} for a pack id or directory (defaults to this directory)")
         p.add_argument("pack", nargs="?", default=".")
         if name == "bindings":
             p.add_argument("--output", type=Path, required=True)
+        if name == "conformance":
+            p.add_argument("--case", action="append", choices=conformance.CASES,
+                           help="run only these cases (repeatable); default: all")
+            p.add_argument("--coverage", default="1024",
+                           help="externs to probe in the coverage case: a number, 'all', or 0 to skip")
+            p.add_argument("--shard", type=int, default=2048, help="externs per probe build")
+
     init = sub(commands, "init", "Create a project from an installed language template")
     init.add_argument("directory", nargs="?", type=Path, default=Path("."))
     init.add_argument("--lang", required=True)
     compile_cmd = sub(commands, "build", "Build WASM, translate and check Udon Assembly")
     compile_cmd.add_argument("project", nargs="?", type=Path, default=Path("."))
     compile_cmd.add_argument("--output", type=Path)
+
     nodes = commands.add_parser("nodes").add_subparsers(dest="action", required=True)
     search = sub(nodes, "search", "Find SDK nodes and their language-specific declarations")
     search.add_argument("query")
     search.add_argument("--lang")
     search.add_argument("--limit", type=int, default=30)
+    show = sub(nodes, "show", "Show one node by its exact name")
+    show.add_argument("name")
+    show.add_argument("--lang")
+    dump = sub(nodes, "catalog", "Write the whole catalog the bindings action receives")
+    dump.add_argument("--output", type=Path, help="file to write (default: stdout)")
+    dump.add_argument("--raw", action="store_true", help="the plain udon_nodes.txt rows instead of JSON")
+    types = sub(nodes, "types", "List Udon types (handles and scalars)")
+    types.add_argument("query", nargs="?", default="")
+    events = sub(nodes, "events", "List standard events, their labels and argument variables")
+    events.add_argument("query", nargs="?", default="")
     return root
 
 
 def dispatch(core, sdk, args):
     cwd = Path.cwd()
     start = project_dir(args.project) if args.command == "build" else cwd
-    registry = args.registry.resolve() if args.registry else registry_root(start)
+    registry = args.registry.resolve() if getattr(args, "registry", None) else registry_root(start)
+    if args.command == "doctor":
+        return doctor(core, sdk, registry)
+    if args.command == "skills":
+        if args.action == "list":
+            return {"skills": skills.bundled(sdk)}
+        return skills.install(sdk, args.project, args.agent, args.global_, args.force)
     if args.command == "language":
         if args.action == "add":
             return add(sdk, registry, args.source)
         if args.action == "list":
             return {"languages": [dict(p.info(), source=source) for p, source in installed(sdk, registry).values()]}
         if args.action == "new":
-            if not ID.fullmatch(args.id):
-                raise PackError("Use a lowercase language id such as my-lang")
-            dest = (args.output or Path(args.id)).resolve()
-            if dest.exists():
-                raise PackError(f"Destination already exists: {dest}")
-            shutil.copytree(sdk / "scaffold", dest)
-            m = read_json(dest / MANIFEST)
-            m.update(id=args.id, displayName=args.id)
-            save_json(dest / MANIFEST, m)
-            return dict(Pack(dest).info(), path=str(dest))
+            return new_pack(sdk, args.id, args.output, args.template)
         path = Path(args.pack)
         pack = Pack(path) if (path / MANIFEST).is_file() else get_pack(sdk, registry, args.pack)
         if args.action == "validate":
             return validate(core, pack)
+        if args.action == "conformance":
+            coverage = -1 if args.coverage == "all" else int(args.coverage)
+            report = conformance.run(sys.modules[__name__], core, pack, args.case or conformance.CASES, coverage, args.shard)
+            if not report["passed"]:
+                print(json.dumps(report, indent=None if args.json else 2))
+                sys.exit(1)
+            return report
         if args.action == "bindings":
             return bindings(core, pack, args.output.resolve())
         return invoke(pack, args.action)
@@ -245,9 +333,29 @@ def dispatch(core, sdk, args):
             raise PackError(f"Unsupported project version at {start / PROJECT}")
         return build(core, get_pack(sdk, registry, config["language"]), start,
                      (args.output or start / ".wasdon" / "build").resolve(), registry)
-    if args.limit <= 0:
-        raise PackError("--limit must be positive")
-    data = catalog(core, args.query, args.limit)
+    # nodes
+    if args.action == "catalog":
+        text = execute([core, "node-list"]) if args.raw else json.dumps(catalog(core), indent=None if args.json else 1)
+        if args.output:
+            args.output.write_text(text if text.endswith("\n") else text + "\n", encoding="utf-8")
+            return {"path": str(args.output.resolve()), "raw": args.raw}
+        sys.stdout.write(text if text.endswith("\n") else text + "\n")
+        sys.exit(0)
+    if args.action == "types":
+        data = catalog(core)
+        return {"types": [t for t in data["types"] if args.query.lower() in t["name"].lower()]}
+    if args.action == "events":
+        data = catalog(core)
+        return {"events": [e for e in data["events"] if args.query.lower() in e["name"].lower()]}
+    if args.action == "show":
+        data = catalog(core, args.name, 0)
+        data["nodes"] = [n for n in data["nodes"] if n["name"] == args.name]
+        if not data["nodes"]:
+            raise PackError(f"No node named {args.name!r}. Try wasdon nodes search.")
+    else:
+        if args.limit <= 0:
+            raise PackError("--limit must be positive")
+        data = catalog(core, args.query, args.limit)
     ident = args.lang
     config = project_dir(cwd) / PROJECT
     if not ident and config.exists():
@@ -258,14 +366,19 @@ def dispatch(core, sdk, args):
     return data
 
 
+CORE = None
+
+
 def main():
+    global CORE
     core = Path(sys.argv[1]).resolve()
+    CORE = core
     sdk = core.parent.parent / "share" / "wasdon"
     args = parser().parse_args(sys.argv[2:])
     try:
         result = dispatch(core, sdk, args)
         print(json.dumps(result, ensure_ascii=True, indent=None if args.json else 2))
-    except (PackError, OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as exc:
+    except (PackError, OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile, subprocess.CalledProcessError) as exc:
         print(json.dumps({"error": str(exc)}) if args.json else f"error: {exc}", file=sys.stderr)
         sys.exit(1)
 
