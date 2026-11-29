@@ -7,6 +7,20 @@
 //!   *.meta            with GUIDs derived from the paths, so references
 //!                     between the files survive regeneration
 //!
+//! and, into `Examples/Julia/`, one lane of the Julia gallery per program
+//! that implements `sdk/conformance/reference/julia.zig`'s interface:
+//!
+//!   julia-<id>.uasm.txt, julia-<id>.asset   as above
+//!   julia-<id>.source.txt                   the language's display name on
+//!                                           the first line, then the
+//!                                           program's source files
+//!
+//! The `reference` lane is that file itself. `--langpacks <ids|all>` and
+//! `--langpack-dirs <dirs>` add a lane per language pack, built by the CLI
+//! (`--cli`) from a staged copy of `<pack>/conformance/julia` with fresh
+//! bindings, the way `wasdon language conformance` builds it. Every lane
+//! is checked and run against the reference kernel before it is written.
+//!
 //! The integration tests compare the `.uasm.txt` files with a fresh
 //! translation, so a translator change that alters an example's output
 //! fails until this has been run again.
@@ -14,57 +28,371 @@
 const std = @import("std");
 const wasdon = @import("wasdon_zig");
 const fixtures = @import("fixtures");
-const linux_boot = @import("linux_boot.zig");
+const linux_boot = @import("linux_boot");
 
 /// GUID of `unity/Wasdon/Editor/WasdonProgramAsset.cs` (from its .meta).
 const program_asset_script = "db8885294ebd4dce1bbd53442e33630b";
 
+const usage =
+    \\usage: unity_assets <unity/Wasdon/Examples directory>
+    \\         [--cli <wasdon> --packs-root <sdk/packs> --scratch=<dir>
+    \\          [--langpacks <id,id,…|all>] [--langpack-dirs <dir,dir,…>]]
+    \\
+;
+
+const Options = struct {
+    dir: []const u8,
+    check_lanes: bool = false,
+    cli: ?[]const u8 = null,
+    packs_root: ?[]const u8 = null,
+    langpacks: ?[]const u8 = null,
+    langpack_dirs: ?[]const u8 = null,
+    scratch: ?[]const u8 = null,
+};
+
 pub fn main(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    if (args.len != 2) {
-        std.debug.print("usage: unity_assets <unity/Wasdon/Examples directory>\n", .{});
+    const options = parseArgs(args) orelse {
+        std.debug.print(usage, .{});
         return 2;
-    }
-    const dir = args[1];
+    };
+    const dir = options.dir;
+    const io = init.io;
 
+    const julia = try std.fs.path.join(arena, &.{ dir, "Julia" });
+    if (options.check_lanes) {
+        _ = try buildPackLanes(init, arena, options, julia);
+        return 0;
+    }
     var count: usize = 0;
     for (fixtures.examples) |ex| {
         if (!fixtures.hasUnityAsset(ex)) continue;
         var text: std.Io.Writer.Allocating = .init(arena);
         _ = try wasdon.translateBytes(arena, ex.wasm, &text.writer, .{});
 
-        try writeExample(init.io, arena, dir, ex.name, text.written());
+        try writeExample(io, arena, dir, ex.name, text.written());
         count += 1;
     }
     if (fixtures.find("linux")) |ex| {
-        var raw: std.Io.Writer.Allocating = .init(init.gpa);
-        defer raw.deinit();
-        _ = try wasdon.translateWithMeta(init.gpa, ex.wasm, ex.meta, &raw.writer, .{ .disable = .{ .stack_return = true } });
         var sliced: std.Io.Writer.Allocating = .init(init.gpa);
         defer sliced.deinit();
-        try linux_boot.write(init.gpa, raw.written(), &sliced.writer);
-        try writeExample(init.io, arena, dir, "linux-boot", sliced.written());
+        try linux_boot.translate(init.gpa, ex.wasm, ex.meta, &sliced.writer);
+        try writeExample(io, arena, dir, "linux-boot", sliced.written());
         count += 1;
+    }
+
+    // The Julia gallery: the reference lane, then one per language pack.
+    try std.Io.Dir.cwd().createDirPath(io, julia);
+    try write(io, arena, dir, "Examples/Julia.meta", try std.fmt.allocPrint(arena, folder_meta, .{guid("Examples/Julia")}));
+    const reference = fixtures.find("julia-reference").?;
+    {
+        var text: std.Io.Writer.Allocating = .init(arena);
+        _ = try wasdon.translateWithMeta(arena, reference.wasm, reference.meta, &text.writer, .{});
+        const source = try std.fmt.allocPrint(arena, "Reference (Zig)\n=== sdk/conformance/reference/julia.zig ===\n{s}", .{@embedFile("julia-reference.source")});
+        try writeJuliaLane(init.gpa, io, arena, julia, "reference", text.written(), source);
+        count += 1;
+    }
+    if (options.langpacks != null or options.langpack_dirs != null) {
+        count += buildPackLanes(init, arena, options, julia) catch |e| {
+            std.debug.print("Julia gallery lanes from language packs failed: {t}\n", .{e});
+            return 1;
+        };
     }
     std.debug.print("wrote {d} examples to {s}\n", .{ count, dir });
     return 0;
 }
 
+fn parseArgs(args: []const [:0]const u8) ?Options {
+    if (args.len < 2) return null;
+    var options: Options = .{ .dir = args[1] };
+    var i: usize = 2;
+    while (i < args.len) : (i += 1) {
+        const a: []const u8 = args[i];
+        if (std.mem.eql(u8, a, "--check-lanes")) {
+            options.check_lanes = true;
+            continue;
+        }
+        if (std.mem.startsWith(u8, a, "--scratch=")) {
+            options.scratch = a["--scratch=".len..];
+            continue;
+        }
+        if (i + 1 == args.len) return null;
+        const value: []const u8 = args[i + 1];
+        if (std.mem.eql(u8, a, "--cli")) {
+            options.cli = value;
+        } else if (std.mem.eql(u8, a, "--packs-root")) {
+            options.packs_root = value;
+        } else if (std.mem.eql(u8, a, "--langpacks")) {
+            options.langpacks = value;
+        } else if (std.mem.eql(u8, a, "--langpack-dirs")) {
+            options.langpack_dirs = value;
+        } else return null;
+        i += 1;
+    }
+    return options;
+}
+
 fn writeExample(io: std.Io, arena: std.mem.Allocator, dir: []const u8, name: []const u8, assembly: []const u8) !void {
     const uasm = try std.fmt.allocPrint(arena, "Examples/{s}.uasm.txt", .{name});
     const asset = try std.fmt.allocPrint(arena, "Examples/{s}.asset", .{name});
+    try writeProgram(io, arena, dir, name, uasm, asset, assembly);
+}
+
+fn writeProgram(io: std.Io, arena: std.mem.Allocator, dir: []const u8, name: []const u8, uasm: []const u8, asset: []const u8, assembly: []const u8) !void {
     try write(io, arena, dir, uasm, assembly);
     try write(io, arena, dir, try meta(arena, uasm), try std.fmt.allocPrint(arena, text_meta, .{guid(uasm)}));
     try write(io, arena, dir, asset, try std.fmt.allocPrint(arena, asset_yaml, .{ program_asset_script, name, guid(uasm) }));
     try write(io, arena, dir, try meta(arena, asset), try std.fmt.allocPrint(arena, asset_meta, .{guid(asset)}));
 }
 
+/// One gallery lane, after it has passed the checker and the reference
+/// kernel in the emulator.
+fn writeJuliaLane(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, julia: []const u8, id: []const u8, assembly: []const u8, source: []const u8) !void {
+    try verifyJuliaLane(gpa, id, assembly);
+    const name = try std.fmt.allocPrint(arena, "julia-{s}", .{id});
+    const uasm = try std.fmt.allocPrint(arena, "Examples/Julia/{s}.uasm.txt", .{name});
+    const asset = try std.fmt.allocPrint(arena, "Examples/Julia/{s}.asset", .{name});
+    const text = try std.fmt.allocPrint(arena, "Examples/Julia/{s}.source.txt", .{name});
+    try writeProgram(io, arena, julia, name, uasm, asset, assembly);
+    try write(io, arena, julia, text, source);
+    try write(io, arena, julia, try meta(arena, text), try std.fmt.allocPrint(arena, text_meta, .{guid(text)}));
+}
+
+fn verifyJuliaLane(gpa: std.mem.Allocator, id: []const u8, assembly: []const u8) !void {
+    var program = try wasdon.udon.program.parse(gpa, assembly, null);
+    defer program.deinit();
+    var report = try wasdon.udon.check.check(gpa, &program);
+    defer report.deinit();
+    if (!report.ok()) {
+        for (report.errors[0..@min(report.errors.len, 20)]) |e| std.debug.print("julia-{s}:{d}: {s}\n", .{ id, e.line, e.message });
+        return error.JuliaLaneInvalid;
+    }
+    const vm = try wasdon.udon.vm.Vm.init(gpa, &program, .{ .strict_stack = true });
+    defer vm.deinit();
+    if (!try vm.runEvent("SelfTest")) return error.JuliaLaneMissingSelfTest;
+    const log = try vm.logText();
+    if (!std.mem.eql(u8, log, fixtures.julia_self_test)) {
+        std.debug.print("julia-{s}: SelfTest logged {s}, expected {s}", .{ id, log, fixtures.julia_self_test });
+        return error.JuliaLaneWrongChecksum;
+    }
+    fixtures.juliaVerify(vm) catch |e| {
+        std.debug.print("julia-{s}: the gallery interface differs from the reference: {t}\n", .{ id, e });
+        return error.JuliaLaneWrongInterface;
+    };
+}
+
+// ---------------------------------------------------------------------
+//  Language pack lanes
+// ---------------------------------------------------------------------
+
+const Pack = struct { dir: []const u8, id: []const u8, display_name: []const u8 };
+
+/// Directories never copied from or listed in a pack's project, as
+/// `wasdon language conformance` stages it.
+const ignored_dirs = [_][]const u8{ ".wasdon", "target", ".zig-cache", "zig-out", "bindings", ".build" };
+
+fn buildPackLanes(init: std.process.Init, arena: std.mem.Allocator, options: Options, julia: []const u8) !usize {
+    const io = init.io;
+    const cli = options.cli orelse return error.MissingCli;
+    const scratch = options.scratch orelse return error.MissingScratch;
+    var packs: std.ArrayList(Pack) = .empty;
+    if (options.langpacks) |list| {
+        const root = options.packs_root orelse return error.MissingPacksRoot;
+        if (std.mem.eql(u8, std.mem.trim(u8, list, " "), "all")) {
+            try collectPacks(io, arena, root, &packs, false);
+        } else {
+            var ids = std.mem.tokenizeAny(u8, list, ", ");
+            while (ids.next()) |id| try addPack(io, arena, try std.fs.path.join(arena, &.{ root, id }), &packs, true);
+        }
+    }
+    if (options.langpack_dirs) |list| {
+        var dirs = std.mem.tokenizeScalar(u8, list, ',');
+        while (dirs.next()) |raw| {
+            const path = try std.Io.Dir.cwd().realPathFileAlloc(io, std.mem.trim(u8, raw, " "), arena);
+            if (isFile(io, try std.fs.path.join(arena, &.{ path, "wasdon-language.json" })))
+                try addPack(io, arena, path, &packs, true)
+            else
+                try collectPacks(io, arena, path, &packs, true);
+        }
+    }
+    if (packs.items.len == 0) {
+        std.debug.print("no language pack with a conformance/julia project was found\n", .{});
+        return error.NoPacks;
+    }
+    // The CLI resolves packs it does not bundle through a language lock.
+    const share = std.fs.path.dirname(std.fs.path.dirname(cli) orelse ".") orelse ".";
+    for (packs.items) |pack| {
+        std.debug.print("julia-{s}: building {s}/conformance/julia\n", .{ pack.id, pack.dir });
+        const stage = try std.fs.path.join(arena, &.{ scratch, pack.id });
+        std.Io.Dir.cwd().deleteTree(io, stage) catch {};
+        const project = try std.fs.path.join(arena, &.{ stage, "julia" });
+        const source_dir = try std.fs.path.join(arena, &.{ pack.dir, "conformance", "julia" });
+        try copyTree(io, arena, source_dir, project);
+        _ = try runCli(init, arena, &.{ cli, "language", "bindings", pack.dir, "--output", try std.fs.path.join(arena, &.{ project, "bindings" }), "--json" });
+        // `wasdon.json`, version 1, as `wasdon init` writes it.
+        try std.Io.Dir.cwd().writeFile(io, .{
+            .sub_path = try std.fs.path.join(arena, &.{ project, "wasdon.json" }),
+            .data = try std.fmt.allocPrint(arena, "{{\"version\": 1, \"language\": \"{s}\"}}\n", .{pack.id}),
+        });
+        const bundled = try std.fs.path.join(arena, &.{ share, "share", "wasdon", "packs", pack.id, "wasdon-language.json" });
+        if (!isFile(io, bundled)) {
+            _ = try runCli(init, arena, &.{ cli, "language", "add", pack.dir, "--registry", stage, "--json" });
+        }
+        const reply = try runCli(init, arena, &.{ cli, "build", project, "--output", try std.fs.path.join(arena, &.{ stage, "out" }), "--json" });
+        const parsed = std.json.parseFromSliceLeaky(struct { assembly: []const u8 }, arena, reply, .{ .ignore_unknown_fields = true }) catch {
+            std.debug.print("julia-{s}: unexpected reply from wasdon build: {s}\n", .{ pack.id, reply });
+            return error.UnexpectedBuildReply;
+        };
+        const assembly = try std.Io.Dir.cwd().readFileAlloc(io, parsed.assembly, arena, .limited(256 << 20));
+        const source = try sourceText(io, arena, pack, source_dir);
+        if (options.check_lanes) {
+            for ([_][]const u8{ "uasm.txt", "source.txt" }, [_][]const u8{ assembly, source }) |suffix, fresh| {
+                const path = try std.fmt.allocPrint(arena, "{s}/julia-{s}.{s}", .{ julia, pack.id, suffix });
+                const checked_in = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(256 << 20));
+                if (!std.mem.eql(u8, fresh, checked_in)) {
+                    std.debug.print("{s} is out of date: regenerate this lane with zig build unity\n", .{path});
+                    return error.StaleJuliaLane;
+                }
+            }
+        } else try writeJuliaLane(init.gpa, io, arena, julia, pack.id, assembly, source);
+    }
+    return packs.items.len;
+}
+
+/// Every pack under `root` that has a `conformance/julia` project.
+fn collectPacks(io: std.Io, arena: std.mem.Allocator, root: []const u8, packs: *std.ArrayList(Pack), required: bool) !void {
+    var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch |e| {
+        std.debug.print("cannot read the pack directory {s}: {t}\n", .{ root, e });
+        return e;
+    };
+    defer dir.close(io);
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind == .directory) try names.append(arena, try arena.dupe(u8, entry.name));
+    }
+    std.mem.sort([]const u8, names.items, {}, lessThan);
+    const before = packs.items.len;
+    for (names.items) |name| try addPack(io, arena, try std.fs.path.join(arena, &.{ root, name }), packs, false);
+    if (required and packs.items.len == before) {
+        std.debug.print("{s} holds no language pack with a conformance/julia project\n", .{root});
+        return error.NoPacks;
+    }
+}
+
+fn addPack(io: std.Io, arena: std.mem.Allocator, dir: []const u8, packs: *std.ArrayList(Pack), required: bool) !void {
+    const manifest_path = try std.fs.path.join(arena, &.{ dir, "wasdon-language.json" });
+    const julia = try std.fs.path.join(arena, &.{ dir, "conformance", "julia" });
+    if (!isFile(io, manifest_path) or !isDir(io, julia)) {
+        if (!required) return;
+        std.debug.print("{s} is not a language pack with a conformance/julia project\n", .{dir});
+        return error.NotAJuliaPack;
+    }
+    const json = try std.Io.Dir.cwd().readFileAlloc(io, manifest_path, arena, .limited(1 << 20));
+    const manifest = try std.json.parseFromSliceLeaky(struct { id: []const u8, displayName: ?[]const u8 = null }, arena, json, .{ .ignore_unknown_fields = true });
+    for (manifest.id) |c| {
+        if (!(std.ascii.isLower(c) or std.ascii.isDigit(c) or c == '-')) return error.InvalidPackId;
+    }
+    if (manifest.id.len == 0 or std.mem.eql(u8, manifest.id, "reference")) return error.InvalidPackId;
+    for (packs.items) |p| if (std.mem.eql(u8, p.id, manifest.id)) {
+        std.debug.print("language pack {s} is listed twice ({s} and {s})\n", .{ manifest.id, p.dir, dir });
+        return error.DuplicatePack;
+    };
+    const absolute = try std.Io.Dir.cwd().realPathFileAlloc(io, dir, arena);
+    try packs.append(arena, .{ .dir = absolute, .id = manifest.id, .display_name = manifest.displayName orelse manifest.id });
+}
+
+/// The display name, then every file of the project except JSON
+/// (metadata, manifests) and build directories, each under its path.
+fn sourceText(io: std.Io, arena: std.mem.Allocator, pack: Pack, source_dir: []const u8) ![]const u8 {
+    var files: std.ArrayList([]const u8) = .empty;
+    try listFiles(io, arena, source_dir, "", &files);
+    std.mem.sort([]const u8, files.items, {}, lessThan);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try out.writer.print("{s}\n", .{pack.display_name});
+    for (files.items) |rel| {
+        if (std.mem.endsWith(u8, rel, ".json")) continue;
+        const text = try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(arena, &.{ source_dir, rel }), arena, .limited(1 << 20));
+        if (std.mem.indexOfScalar(u8, text, 0) != null) continue; // binary
+        try out.writer.print("=== {s}/conformance/julia/{s} ===\n{s}", .{ pack.id, rel, text });
+        if (!std.mem.endsWith(u8, text, "\n")) try out.writer.writeByte('\n');
+    }
+    return out.written();
+}
+
+fn listFiles(io: std.Io, arena: std.mem.Allocator, root: []const u8, rel: []const u8, files: *std.ArrayList([]const u8)) !void {
+    const path = if (rel.len == 0) root else try std.fs.path.join(arena, &.{ root, rel });
+    var dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        const child = if (rel.len == 0) try arena.dupe(u8, entry.name) else try std.fmt.allocPrint(arena, "{s}/{s}", .{ rel, entry.name });
+        switch (entry.kind) {
+            .file => try files.append(arena, child),
+            .directory => if (!isIgnored(entry.name)) try listFiles(io, arena, root, child, files),
+            else => {},
+        }
+    }
+}
+
+fn copyTree(io: std.Io, arena: std.mem.Allocator, from: []const u8, to: []const u8) !void {
+    var files: std.ArrayList([]const u8) = .empty;
+    try listFiles(io, arena, from, "", &files);
+    try std.Io.Dir.cwd().createDirPath(io, to);
+    for (files.items) |rel| {
+        const dest = try std.fs.path.join(arena, &.{ to, rel });
+        if (std.fs.path.dirname(dest)) |parent| try std.Io.Dir.cwd().createDirPath(io, parent);
+        const data = try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(arena, &.{ from, rel }), arena, .limited(64 << 20));
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dest, .data = data });
+    }
+}
+
+fn isIgnored(name: []const u8) bool {
+    for (ignored_dirs) |d| if (std.mem.eql(u8, name, d)) return true;
+    return false;
+}
+
+fn runCli(init: std.process.Init, arena: std.mem.Allocator, argv: []const []const u8) ![]const u8 {
+    const result = std.process.run(arena, init.io, .{ .argv = argv }) catch |e| {
+        std.debug.print("cannot run {s}: {t}\n", .{ argv[0], e });
+        return e;
+    };
+    const ok = switch (result.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (!ok) {
+        std.debug.print("`{s}` failed:\n{s}{s}\n", .{ try std.mem.join(arena, " ", argv), result.stderr, result.stdout });
+        return error.CliFailed;
+    }
+    return result.stdout;
+}
+
+fn isFile(io: std.Io, path: []const u8) bool {
+    const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+    return stat.kind == .file;
+}
+
+fn isDir(io: std.Io, path: []const u8) bool {
+    var dir = std.Io.Dir.cwd().openDir(io, path, .{}) catch return false;
+    dir.close(io);
+    return true;
+}
+
+fn lessThan(_: void, l: []const u8, r: []const u8) bool {
+    return std.mem.lessThan(u8, l, r);
+}
+
+// ---------------------------------------------------------------------
+//  Unity files
+// ---------------------------------------------------------------------
+
 fn meta(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
     return std.fmt.allocPrint(arena, "{s}.meta", .{path});
 }
 
-/// `path` is relative to `unity/Wasdon/`; `dir` is its `Examples` folder.
+/// `path` is relative to `unity/Wasdon/`; `dir` is the folder it is in.
 fn write(io: std.Io, arena: std.mem.Allocator, dir: []const u8, path: []const u8, data: []const u8) !void {
     const full = try std.fs.path.join(arena, &.{ dir, std.fs.path.basename(path) });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = full, .data = data });
@@ -80,6 +408,18 @@ fn guid(path: []const u8) [32]u8 {
     md5.final(&digest);
     return std.fmt.bytesToHex(digest, .lower);
 }
+
+const folder_meta =
+    \\fileFormatVersion: 2
+    \\guid: {s}
+    \\folderAsset: yes
+    \\DefaultImporter:
+    \\  externalObjects: {{}}
+    \\  userData:
+    \\  assetBundleName:
+    \\  assetBundleVariant:
+    \\
+;
 
 const text_meta =
     \\fileFormatVersion: 2

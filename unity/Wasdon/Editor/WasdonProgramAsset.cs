@@ -12,6 +12,7 @@ using VRC.Udon.Editor;
 using VRC.Udon.Editor.ProgramSources;
 using VRC.Udon.Editor.ProgramSources.Attributes;
 using VRC.Udon.EditorBindings;
+using VRC.Udon.ProgramSources;
 using VRC.Udon.UAssembly.Assembler;
 using VRC.Udon.UAssembly.Interfaces;
 using Wasdon;
@@ -50,15 +51,83 @@ namespace Wasdon
         [SerializeField, HideInInspector] private string projectGuid;
         internal bool HasProject => projectSource != null || !string.IsNullOrEmpty(projectGuid);
         internal string ProjectPath => AssetDatabase.GetAssetPath(projectSource);
-        public bool BuildSucceeded => program != null && string.IsNullOrEmpty(assemblyError);
+        public enum Profile { Release, Debug }
+        [SerializeField] private Profile buildProfile;
+        [SerializeField] private string lastBuildUtc;
+        [SerializeField] private string wasmPath;
+        [SerializeField, HideInInspector] private bool importedWasm;
+
+        public Profile BuildProfile { get => buildProfile; set => buildProfile = value; }
+        public string LastBuildUtc => lastBuildUtc;
+        public string WasmPath => wasmPath;
+        internal bool HasExternalWasm => !importedWasm && !string.IsNullOrWhiteSpace(wasmPath);
+        internal bool ImportedWasm => importedWasm;
+        internal bool HasBuildInputs => HasProject || HasExternalWasm;
+        public bool BuildSucceeded => string.IsNullOrEmpty(assemblyError) &&
+            (program != null || (importedWasm && serializedUdonProgramAsset != null));
+        public override AbstractSerializedUdonProgramAsset SerializedProgramAsset =>
+            importedWasm ? serializedUdonProgramAsset : base.SerializedProgramAsset;
         public string BuildError => assemblyError;
         internal VRC.SDKBase.Networking.SyncType SyncMode { get; private set; }
 
         public void SetProject(TextAsset source)
         {
+            wasmPath = null;
             projectSource = source;
             projectGuid = source == null ? null : AssetDatabase.AssetPathToGUID(AssetDatabase.GetAssetPath(source));
             assembledRevision = default;
+        }
+
+        public void SetWasmPath(string path)
+        {
+            SetProject(null);
+            wasmPath = path;
+        }
+
+        internal void ImportWasm(string path, SerializedUdonProgramAsset runtimeAsset)
+        {
+            // Keep the executable subasset and its local ID stable across reimports.
+            // The SDK's default accessor creates a separate .asset and refreshes
+            // the AssetDatabase, which cannot run inside a ScriptedImporter.
+            importedWasm = true;
+            serializedUdonProgramAsset = runtimeAsset;
+            try
+            {
+                CompileWasm(path);
+                runtimeAsset.StoreProgram(program, null);
+            }
+            catch (Exception e)
+            {
+                program = null;
+                assemblyError = path + "\n" + e.GetBaseException().Message;
+            }
+        }
+
+        private void CompileWasm(string source)
+        {
+            string input = Path.GetFullPath(source);
+            string metadata = Path.ChangeExtension(input, ".udon_meta.json");
+            if (!importedWasm)
+                WasdonSourceWatch.Track(AssetDatabase.GetAssetPath(this), new[] { input, metadata });
+            Directory.CreateDirectory(WasdonSdk.Root);
+            string output = Path.Combine(WasdonSdk.Root, Guid.NewGuid().ToString("N") + ".uasm");
+            try
+            {
+                if (File.Exists(metadata)) WasdonSdk.Run("translate", input, "--meta", metadata, "-o", output);
+                else WasdonSdk.Run("translate", input, "-o", output);
+                WasdonSdk.Run("check", output);
+                AssembleOutput(File.ReadAllText(output));
+            }
+            finally { if (File.Exists(output)) File.Delete(output); }
+        }
+
+        private void AssembleOutput(string generated)
+        {
+            uint required = RequiredHeapSize(generated);
+            if (required > MaximumHeapSize) throw new InvalidDataException("Udon heap exceeds its capacity.");
+            heapSize = Math.Max(required, DefaultHeapSize);
+            program = Assemble(generated, heapSize);
+            assemblyError = null;
         }
 
         [SerializeField, HideInInspector]
@@ -72,18 +141,25 @@ namespace Wasdon
 
         protected override void RefreshProgramImpl()
         {
-            if (HasProject)
+            if (importedWasm)
+            {
+                if (program == null && string.IsNullOrEmpty(assemblyError))
+                    program = serializedUdonProgramAsset?.RetrieveProgram();
+                return;
+            }
+            if (HasBuildInputs)
             {
                 string path = AssetDatabase.GetAssetPath(this);
                 try
                 {
-                    var build = WasdonSdk.Build(projectSource, path);
-                    string generated = File.ReadAllText(build.assembly);
-                    uint required = RequiredHeapSize(generated);
-                    if (required > MaximumHeapSize) throw new InvalidDataException("Udon heap exceeds its capacity.");
-                    heapSize = Math.Max(required, DefaultHeapSize);
-                    program = Assemble(generated, heapSize);
-                    assemblyError = null;
+                    lastBuildUtc = DateTime.UtcNow.ToString("u");
+                    if (HasExternalWasm)
+                    {
+                        CompileWasm(wasmPath);
+                        return;
+                    }
+                    var build = WasdonSdk.Build(projectSource, path, buildProfile.ToString().ToLowerInvariant());
+                    AssembleOutput(File.ReadAllText(build.assembly));
                     var mode = build.metadata == null ? null :
                         JsonUtility.FromJson<WasdonSdk.Metadata>(File.ReadAllText(build.metadata)).behaviour?.syncMode;
                     SyncMode = mode == "manual" ? VRC.SDKBase.Networking.SyncType.Manual :
@@ -92,7 +168,8 @@ namespace Wasdon
                 catch (Exception e)
                 {
                     program = null;
-                    assemblyError = ProjectPath + "\n" + e.GetBaseException().Message;
+                    assemblyError = (HasExternalWasm ? wasmPath : ProjectPath) + "\n" + e.GetBaseException().Message;
+                    EditorUtility.SetDirty(this);
                     Debug.LogError(assemblyError, this);
                 }
                 return;
@@ -249,6 +326,12 @@ namespace Wasdon
         protected override void DrawAssemblyTextArea(bool allowEditing, ref bool dirty)
         {
             EditorGUILayout.LabelField("Wasdon Assembly", EditorStyles.boldLabel);
+            if (importedWasm)
+            {
+                EditorGUILayout.LabelField("WebAssembly module", AssetDatabase.GetAssetPath(this));
+                EditorGUILayout.LabelField("Heap size", heapSize + " slots");
+                return;
+            }
             using (new EditorGUI.DisabledScope(!allowEditing))
             {
                 EditorGUI.BeginChangeCheck();
@@ -263,12 +346,45 @@ namespace Wasdon
             }
             if (HasProject)
             {
+                using (new EditorGUI.DisabledScope(!allowEditing))
+                {
+                    EditorGUI.BeginChangeCheck();
+                    var profile = (Profile)EditorGUILayout.EnumPopup("Build profile", buildProfile);
+                    if (EditorGUI.EndChangeCheck())
+                    {
+                        Undo.RecordObject(this, "Change Wasdon build profile");
+                        buildProfile = profile;
+                        dirty = true;
+                        UdonEditorManager.Instance.QueueAndRefreshProgram(this);
+                    }
+                }
+                EditorGUILayout.LabelField("Last build (UTC)", lastBuildUtc ?? "No build yet");
                 if (GUILayout.Button("Rebuild project")) UdonEditorManager.Instance.QueueAndRefreshProgram(this);
                 return;
             }
 
             using (new EditorGUI.DisabledScope(!allowEditing))
             {
+                EditorGUI.BeginChangeCheck();
+                string newPath = EditorGUILayout.DelayedTextField("WebAssembly path", wasmPath ?? "");
+                if (GUILayout.Button("Choose .wasm file…"))
+                {
+                    string chosen = EditorUtility.OpenFilePanel("WebAssembly module", "", "wasm");
+                    if (!string.IsNullOrEmpty(chosen)) newPath = chosen;
+                }
+                if (newPath != (wasmPath ?? ""))
+                {
+                    Undo.RecordObject(this, "Change WebAssembly path");
+                    SetWasmPath(newPath);
+                    dirty = true;
+                    UdonEditorManager.Instance.QueueAndRefreshProgram(this);
+                }
+                EditorGUI.EndChangeCheck();
+                if (HasExternalWasm)
+                {
+                    if (GUILayout.Button("Rebuild WebAssembly")) UdonEditorManager.Instance.QueueAndRefreshProgram(this);
+                    return;
+                }
                 EditorGUI.BeginChangeCheck();
                 var newSource = (TextAsset)EditorGUILayout.ObjectField("Assembly Source", assemblySource, typeof(TextAsset), false);
                 if (EditorGUI.EndChangeCheck())
@@ -320,6 +436,9 @@ namespace Wasdon
         }
     }
 
+    [CustomEditor(typeof(WasdonProgramAsset))]
+    internal sealed class WasdonProgramAssetEditor : UdonProgramAssetEditor { }
+
     /// Reassembles a WasdonProgramAsset when it, or the text file it reads,
     /// is imported or changed.
     internal sealed class WasdonAssetPostprocessor : AssetPostprocessor
@@ -341,7 +460,8 @@ namespace Wasdon
                     string path = AssetDatabase.GUIDToAssetPath(guid);
                     var asset = AssetDatabase.LoadAssetAtPath<WasdonProgramAsset>(path);
                     if (asset == null) continue;
-                    if (asset.HasProject)
+                    if (asset.ImportedWasm) continue;
+                    if (asset.HasBuildInputs)
                     {
                         if (WasdonSourceWatch.Changed(asset, changed)) asset.RefreshProgram();
                         continue;

@@ -98,7 +98,104 @@ const zig_examples = [_]Example{
     },
     .{ .name = "sort-bench-zig", .wasm = @embedFile("sort-bench-zig.wasm"), .scenario = "Load,Step,Read,Sort,Read", .setup = sortSetup, .verify = sortVerify },
     .{ .name = "grid-bench", .wasm = @embedFile("grid-bench.wasm"), .scenario = "Load,Step,Read,Run,Read", .setup = gridSetup, .verify = gridVerify },
+    .{
+        .name = "julia-reference",
+        .wasm = @embedFile("julia-reference.wasm"),
+        .meta = @embedFile("julia-reference.meta.json"),
+        .scenario = "SelfTest",
+        .expected_log = julia_self_test,
+        .verify = juliaVerify,
+    },
 };
+
+// ---------------------------------------------------------------------
+//  Julia gallery lanes
+// ---------------------------------------------------------------------
+
+/// What every language pack's `conformance/julia` logs for `SelfTest`
+/// (`sdk/conformance/expected.json`).
+pub const julia_self_test = "julia 064x064 iter=032 fnv=0xb24c8a2f\n";
+
+/// The kernel of `sdk/conformance/reference/julia.zig`: escape iterations
+/// of pixel (x, y), with c in Q12 fixed point.
+pub fn juliaPixel(side: i32, cre: i32, cim: i32, max_iter: i32, x: i32, y: i32) u8 {
+    var zr = @divTrunc((2 * x + 1 - side) * 6144, side);
+    var zi = @divTrunc((2 * y + 1 - side) * 6144, side);
+    var n: i32 = 0;
+    while (n < max_iter) : (n += 1) {
+        const zr2 = (zr * zr) >> 12;
+        const zi2 = (zi * zi) >> 12;
+        if (zr2 + zi2 > 16384) break;
+        zi = ((zr * zi) >> 11) + cim;
+        zr = zr2 - zi2 + cre;
+    }
+    return @intCast(n);
+}
+
+const JuliaCase = struct { side: i32, cre: i32, cim: i32, max_iter: i32, rows: i32 = 8 };
+
+/// Sizes, constants and clamps the gallery's controls produce.
+const julia_cases = [_]JuliaCase{
+    .{ .side = 31, .cre = -3277, .cim = 639, .max_iter = 64, .rows = 4 },
+    .{ .side = 24, .cre = -3200, .cim = 640, .max_iter = 255 },
+    .{ .side = 17, .cre = 1167, .cim = 2273, .max_iter = 0 }, // clamps to 1
+    .{ .side = 20, .cre = 1167, .cim = 2273, .max_iter = 999 }, // clamps to 255
+    .{ .side = 9, .cre = -3337, .cim = 0, .max_iter = 48, .rows = 0 }, // one row per Step
+    .{ .side = 1, .cre = 0, .cim = 0, .max_iter = 16 },
+};
+
+/// The gallery interface of a Julia lane: `Load`, `Step` (in bands of
+/// `rowsPerStep`, reporting `finished`), `Run`, `Read` into `data`, pixel
+/// for pixel against `juliaPixel`. Any language's lane must pass it.
+pub fn juliaVerify(vm: *Vm) !void {
+    for (julia_cases) |case| {
+        const side = @max(1, @min(case.side, 256));
+        const max_iter = @max(1, @min(case.max_iter, 255));
+        const count: usize = @intCast(side * side);
+        var expected: [256 * 256]u8 = undefined;
+        for (0..count) |i| expected[i] = juliaPixel(side, case.cre, case.cim, max_iter, @intCast(i % @as(usize, @intCast(side))), @intCast(i / @as(usize, @intCast(side))));
+        for ([_]bool{ true, false }) |stepped| {
+            const data = try vm.newArray("SystemByteArray", @intCast(count));
+            @memset(data.bytes, 0xAA);
+            try std.testing.expect(vm.setVar("data", .{ .array = data }));
+            try std.testing.expect(vm.setVar("side", .{ .int32 = case.side }));
+            try std.testing.expect(vm.setVar("cre", .{ .int32 = case.cre }));
+            try std.testing.expect(vm.setVar("cim", .{ .int32 = case.cim }));
+            try std.testing.expect(vm.setVar("maxIter", .{ .int32 = case.max_iter }));
+            try std.testing.expect(vm.setVar("rowsPerStep", .{ .int32 = case.rows }));
+            try std.testing.expect(try vm.runEvent("Load"));
+            try std.testing.expectEqual(@as(i32, 0), vm.getVar("finished").?.int32);
+            if (stepped) {
+                const band: usize = @intCast(@max(1, case.rows));
+                var steps: usize = 0;
+                while (vm.getVar("finished").?.int32 == 0) : (steps += 1) {
+                    if (steps > count) return error.JuliaNeverFinished;
+                    try std.testing.expect(try vm.runEvent("Step"));
+                    try std.testing.expect(try vm.runEvent("Read"));
+                    // The rows done so far are final; the rest is untouched
+                    // work in progress, which Read copies as it is.
+                    const done = @min((steps + 1) * band, @as(usize, @intCast(side))) * @as(usize, @intCast(side));
+                    try std.testing.expectEqualSlices(u8, expected[0..done], data.bytes[0..done]);
+                }
+                try std.testing.expectEqual((@as(usize, @intCast(side)) + band - 1) / band, steps);
+                // Step after the end changes nothing.
+                try std.testing.expect(try vm.runEvent("Step"));
+            } else try std.testing.expect(try vm.runEvent("Run"));
+            try std.testing.expect(try vm.runEvent("Read"));
+            try std.testing.expectEqual(@as(i32, 1), vm.getVar("finished").?.int32);
+            try std.testing.expectEqualSlices(u8, expected[0..count], data.bytes);
+        }
+    }
+    // A destination too small for the image is left alone.
+    try std.testing.expect(vm.setVar("side", .{ .int32 = 9 }));
+    try std.testing.expect(try vm.runEvent("Load"));
+    try std.testing.expect(try vm.runEvent("Run"));
+    const small = try vm.newArray("SystemByteArray", 80);
+    @memset(small.bytes, 7);
+    try std.testing.expect(vm.setVar("data", .{ .array = small }));
+    try std.testing.expect(try vm.runEvent("Read"));
+    try std.testing.expect(std.mem.allEqual(u8, small.bytes, 7));
+}
 
 const grid_side = 31;
 const grid_cells = grid_side * grid_side;
@@ -631,7 +728,15 @@ pub const Result = struct {
 
 /// The shipped Unity assets (`unity/Wasdon/Examples/`).
 pub fn hasUnityAsset(ex: Example) bool {
+    if (juliaLane(ex) != null) return false;
     return ex.uasm == null and (!ex.optional or std.mem.eql(u8, ex.name, "sort-bench-rs") or std.mem.eql(u8, ex.name, "grid-bench-rs"));
+}
+
+/// The Julia gallery lane (`unity/Wasdon/Examples/Julia/julia-<id>.*`) an
+/// example is written to, if any.
+pub fn juliaLane(ex: Example) ?[]const u8 {
+    if (!std.mem.startsWith(u8, ex.name, "julia-")) return null;
+    return ex.name["julia-".len..];
 }
 
 /// Translate an example, check the output against the Udon Assembly rules,

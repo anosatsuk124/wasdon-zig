@@ -84,6 +84,7 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
     if (std.mem.eql(u8, cmd, "switch-test")) return runSwitchTest(&cli, rest);
+    if (std.mem.eql(u8, cmd, "linux-boot")) return runLinuxBoot(&cli, rest);
     if (std.mem.eql(u8, cmd, "version") or std.mem.eql(u8, cmd, "--version")) {
         try cli.out.interface.print("{s}\n", .{build_options.version});
         return 0;
@@ -384,5 +385,37 @@ fn runSwitchTest(cli: *Cli, args: []const []const u8) !u8 {
     };
     S.scenario(cli.arena, &prog) catch |e| return cli.fail("{s}: shared switch scenario failed: {t}", .{ args[0], e });
     try cli.out.interface.print("{s}: shared switch scenario passed\n", .{args[0]});
+    return 0;
+}
+
+/// `linux-boot <vmlinux.wasm> -o <out.uasm>` (not in the usage text): the
+/// Unity Linux example's program, exactly what `zig build unity -Dlinux=`
+/// writes. The Unity editor runs it to prepare the example locally, since
+/// the GPL kernel image is not redistributed with the package.
+fn runLinuxBoot(cli: *Cli, args: []const []const u8) !u8 {
+    var input: ?[]const u8 = null;
+    var output: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "-o") and i + 1 < args.len) {
+            i += 1;
+            output = args[i];
+        } else if (input == null and !std.mem.startsWith(u8, args[i], "-")) {
+            input = args[i];
+        } else return cli.fail("usage: linux-boot <vmlinux.wasm> -o <out.uasm>", .{});
+    }
+    const in_path = input orelse return cli.fail("usage: linux-boot <vmlinux.wasm> -o <out.uasm>", .{});
+    const out_path = output orelse return cli.fail("linux-boot requires -o <out.uasm>", .{});
+    const gpa = cli.init.gpa;
+    const io = cli.init.io;
+    const wasm = std.Io.Dir.cwd().readFileAlloc(io, in_path, gpa, .limited(1 << 30)) catch |e|
+        return cli.fail("cannot read {s}: {t}", .{ in_path, e });
+    defer gpa.free(wasm);
+    var text: Io.Writer.Allocating = .init(gpa);
+    defer text.deinit();
+    @import("linux_boot").translate(gpa, wasm, null, &text.writer) catch |e|
+        return cli.fail("{s}: {t}", .{ in_path, e });
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_path, .data = text.written() }) catch |e|
+        return cli.fail("cannot write {s}: {t}", .{ out_path, e });
     return 0;
 }
