@@ -207,12 +207,22 @@ dependency reporting, an external directory and ZIP pack, skills install
 and the catalog commands. `python tools/test_bindings.py zig-out/bin/wasdon`
 runs the coverage case with all externs for every bundled pack.
 
-For the Unity acceptance test, use a disposable Worlds 3.10.6 project, install
-the VPM package, run `wasdon language new fourth --template text` outside the
-project and register its directory in the project root. Copy
-`tools/unity-tests/WasdonSdkSmoke.cs` to `Assets/Editor`, set `WASDON_CLI`
-and `WASDON_PROBE_DIR`, and run the Editor with `-batchmode -nographics
+For Unity acceptance, install the VPM package in a disposable Worlds 3.10.6
+project. Create a pack outside the Unity project with
+`wasdon language new fourth --template text`, then run
+`wasdon language add /path/to/fourth` from the Unity project root. Copy
+`tools/unity-tests/WasdonSdkSmoke.cs` into `Assets/Editor`. Set `WASDON_CLI`
+to the matching executable and `WASDON_PROBE_DIR` to the checkout's
+`tools/unity-tests` directory. Run Unity with `-batchmode -nographics
 -projectPath <project> -executeMethod WasdonSdkSmoke.Run`.
+
+The test runs the C, Zig and Cargo Rust starters. To include C++, Swift, Go
+and Faust, register each `examples/langpacks/<id>` with `wasdon language add`
+from the Unity project root, install its toolchain, and set
+`WASDON_TEST_EXAMPLE_PACKS=cpp,swift,go,faust` (or a comma-separated subset).
+Each starter must toggle its indicator and log `string OK`, `generic OK`,
+`multiple out OK` and `raycast OK` from Play Mode. The fourth pack exercises
+the world-build guard and recovery after a source error.
 
 ### Unity gallery and binary imports
 

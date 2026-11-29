@@ -1,0 +1,28 @@
+
+//export Probe
+func Probe() {
+	object := GetGameObject()
+	tr := object.Get_transform()
+	found := object.GetComponent_T(udon.TypeOf(tr))
+	if udon.Str("abc").Get_Length() == 3 {
+		udon.LogStr("string OK")
+	}
+	if udon.UnityEngineObject_Op_Equality(found, udon.UnityEngineObject(tr)) {
+		udon.LogStr("generic OK")
+	}
+
+	position := udon.NewVector3Cell()
+	rotation := udon.QuaternionArray_Ctor(1)
+	tr.GetPositionAndRotation(position, rotation)
+	if position.Get(0).Get_x() == 2 && rotation.Get(0).Get_w() == 1 {
+		udon.LogStr("multiple out OK")
+	}
+
+	origin := udon.Vector3_Ctor_SystemSingle_SystemSingle_SystemSingle(40, 0, 0)
+	forward := udon.Vector3_Ctor_SystemSingle_SystemSingle_SystemSingle(0, 0, 1)
+	hits := udon.NewRaycastHitCell()
+	if udon.Physics_Raycast_UnityEngineVector3_UnityEngineVector3_UnityEngineRaycastHitRef(origin, forward, hits) &&
+		hits.Get(0).Get_distance() == 4.5 {
+		udon.LogStr("raycast OK")
+	}
+}

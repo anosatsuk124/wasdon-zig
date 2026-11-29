@@ -16,11 +16,39 @@ using Wasdon;
 public static class WasdonSdkSmoke
 {
     private const string State = "WasdonSdkSmoke";
-    private static readonly string[] Languages = { "c", "zig", "rust" };
+    private static readonly Dictionary<string, string> EntryFiles = new Dictionary<string, string>
+    {
+        { "c", "main.c" }, { "zig", "main.zig" }, { "rust", "main.rs" }, { "cpp", "main.cpp" },
+        { "swift", "Main.swift" }, { "go", "main.go" }, { "faust", "main.c" }
+    };
+    private static IEnumerable<string> Languages => new[] { "c", "zig", "rust" }.Concat(
+        (Environment.GetEnvironmentVariable("WASDON_TEST_EXAMPLE_PACKS") ?? "")
+        .Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries).Select(id => id.Trim())).Distinct();
     private static string World(string lang) => lang + "World" + SessionState.GetString(State + ".run", "");
     private static string Text => "Assets/" + World("fourth") + "/message.txt";
     private static int stage;
     private static double deadline;
+
+    private static void AddProbe(string lang, string path)
+    {
+        string source = File.ReadAllText(path);
+        // These three packs derive their event metadata from a declaration in the starter.
+        string anchor = null, registration = null;
+        switch (lang)
+        {
+            case "zig": anchor = "._start = start"; registration = ".Probe = probe, "; break;
+            case "rust": anchor = "fn _start()"; registration = "fn Probe() { probe(); }\n        "; break;
+            case "cpp": anchor = "X(start, _start)"; registration = "X(probe, Probe) "; break;
+        }
+        if (anchor != null)
+        {
+            int at = source.IndexOf(anchor, StringComparison.Ordinal);
+            if (at < 0) throw new InvalidDataException("Cannot find the " + lang + " starter event list in " + path);
+            source = source.Insert(at, registration);
+        }
+        string probe = Path.Combine(Environment.GetEnvironmentVariable("WASDON_PROBE_DIR"), lang + ".txt");
+        File.WriteAllText(path, source + File.ReadAllText(probe));
+    }
 
     static WasdonSdkSmoke()
     {
@@ -40,6 +68,12 @@ public static class WasdonSdkSmoke
 
     public static void Run()
     {
+        try { CreateTestScene(); }
+        catch (Exception e) { Debug.LogException(e); EditorApplication.Exit(1); }
+    }
+
+    private static void CreateTestScene()
+    {
         CheckVpmSkill();
         SessionState.SetString(State + ".run", Guid.NewGuid().ToString("N").Substring(0, 8));
         if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WASDON_RELEASE_BASE")))
@@ -47,7 +81,10 @@ public static class WasdonSdkSmoke
         EditorSceneManager.NewScene(NewSceneSetup.EmptyScene);
         var legacy = AssetDatabase.LoadAssetAtPath<WasdonProgramAsset>(
             AssetDatabase.GUIDToAssetPath("82cf8c4563e98f187d0f2e0bb3463775"));
-        if (legacy == null || legacy.assemblySource == null) throw new Exception("Legacy assembly reference is missing");
+        var module = legacy == null ? null : AssetDatabase.LoadAssetAtPath<WasdonProgramAsset>(
+            Path.ChangeExtension(AssetDatabase.GetAssetPath(legacy), ".wasm"));
+        if (module == null || new SerializedObject(legacy).FindProperty("wasmSource").objectReferenceValue != module)
+            throw new Exception("Legacy example GUID did not resolve to the packaged WASM program");
         legacy.RefreshProgram();
         if (!legacy.BuildSucceeded) throw new Exception(legacy.BuildError);
         foreach (var lang in Languages)
@@ -55,12 +92,14 @@ public static class WasdonSdkSmoke
             var a = WasdonSetup.Create(lang, World(lang));
             var go = Selection.activeGameObject;
             go.transform.position = new Vector3(2, 3, 4);
-            var main = lang == "rust" ? "src/lib.rs" : "main." + lang;
-            var path = "Assets/" + World(lang) + "/" + main;
-            File.AppendAllText(path, File.ReadAllText(Path.Combine(Environment.GetEnvironmentVariable("WASDON_PROBE_DIR"), lang + ".txt")));
+            var path = "Assets/" + World(lang) + "/" + EntryFiles[lang];
+            if (!File.Exists(path)) throw new FileNotFoundException("Missing " + lang + " starter entry", path);
+            AddProbe(lang, path);
             AssetDatabase.ImportAsset(path);
             a.RefreshProgram();
             if (!a.BuildSucceeded) throw new Exception(a.BuildError);
+            if (!a.SerializedProgramAsset.RetrieveProgram().EntryPoints.HasExportedSymbol("Probe"))
+                throw new Exception(lang + " program did not export the Probe event");
         }
         WasdonSetup.Create("fourth", World("fourth"));
         GameObject.CreatePrimitive(PrimitiveType.Cube).transform.position = new Vector3(40, 0, 5);
@@ -118,6 +157,7 @@ public static class WasdonSdkSmoke
                 b.RunProgram("Probe");
                 foreach (var expected in new[] { "Hello from Wasdon", "string OK", "generic OK", "multiple out OK", "raycast OK" })
                     if (!logs.Any(l => l.Contains(expected))) throw new Exception(lang + " missing " + expected + "\n" + string.Join("\n", logs));
+                Debug.Log("WASDON SDK PROBE " + lang + " passed: string OK, generic OK, multiple out OK, raycast OK");
             }
             var fourth = GameObject.Find(World("fourth")).GetComponent<UdonBehaviour>();
             fourth.InitializeUdonContent();
