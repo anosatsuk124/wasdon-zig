@@ -27,7 +27,7 @@ jobs:
         with:
           python-version: '3.12'
       - uses: jdx/mise-action@v5
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@v10.4.0
       # The packs install their pinned compilers into the per-user toolchain cache
       # (`wasdon language setup`); keep it between runs.
       - uses: actions/cache@v6
