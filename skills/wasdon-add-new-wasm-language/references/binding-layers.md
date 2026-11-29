@@ -48,7 +48,8 @@ callable from it.
    struct/newtype, Zig `enum(i32)`, Go named type, C `typedef struct
    { int32_t h; }`). Name it `t.names["pascal"]` (`VRCPlayerApi`) or the
    style your language uses for types (or `t.name` if you prefer explicit
-   namespaces). Give every handle type:
+   namespaces). Short names can shadow your standard library (`String`,
+   `Array`, `Type`, `Object`): use the full name (`SystemString`) for those. Give every handle type:
    - construction from and access to the raw `i32` (for Layer 1 interop),
    - conversion to the `SystemObject` handle type (implicitly where the
      language allows, else a method `object()` / `asObject()`),
@@ -66,12 +67,11 @@ callable from it.
 
 2. **Members.** For every node, add a member to its owner type
    `catalog.type(node.owner)`. If the owner is not a handle type (scalars
-   such as `SystemInt32`) or has no `Type_` entry at all (about 34 static
-   classes such as `SystemMath`, `SystemBuffer`, `SystemConvert`,
-   `UnityEngineMathf`), put its members in a namespace/struct named after
-   the owner (`Int32Ops`, `SystemMath`) or make them free functions prefixed
-   with the owner; instance members of such owners take the receiver as an
-   explicit first parameter.
+   such as `SystemInt32`) or has no `Type_` entry at all (34 owners), put
+   static members in a namespace/struct named after the owner (`Int32Ops`,
+   `SystemMath`, `UnityEngineMathf`). Some of those 34 owners also have
+   instance members (`VRCSDKBaseVRCShader`, `VRCSDKBaseVRCRenderTexture`
+   inherit `System.Object` methods): give such an owner a handle type too.
    - name: take it from the names the CLI computed — do not invent a
      scheme. Pick the style of your language's conventions (`"snake"`,
      `"camel"` or `"pascal"`), then:

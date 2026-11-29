@@ -119,8 +119,11 @@ UdonBehaviour and send it a custom event.
 
 ## Language packs
 
-The CLI bundles Zig, Rust and C. To try C++ from a checkout, run
-`wasdon language add examples/langpacks/cpp`, then `wasdon init CppWorld --lang cpp`.
+The CLI bundles Zig, Rust (Cargo projects, crates.io `no_std` crates work) and C. The C++, Swift,
+Go and Faust packs are examples: from a checkout run `wasdon language add examples/langpacks/swift`
+(or `cpp`, `go`, `faust`), then `wasdon init MyWorld --lang swift`. Every pack builds with
+`wasdon build --profile release|debug`, and the CLI names members by each language's conventions
+(`wasdon nodes names --style snake|camel|pascal`).
 
 Each measured pack passed `wasdon language conformance . --coverage all`. Its generated raw bindings
 reach all **33,291 Udon externs** in translated assembly. The Julia `SelfTest` computes the same 64
@@ -131,14 +134,18 @@ reach all **33,291 Udon externs** in translated assembly. The Julia `SelfTest` c
 
 | Language | Distribution | Pack author | Julia instructions | EXTERNs |
 |---|---|---|---:|---:|
-| Zig | [Bundled](sdk/packs/zig/) | Codex | 2,782,187 | 639,577 |
-| Rust | [Bundled](sdk/packs/rust/) | Codex | 2,360,299 | 538,500 |
-| C | [Bundled](sdk/packs/c/) | Claude Sonnet | 2,734,665 | 635,153 |
+| Swift | [Example](examples/langpacks/swift/) (Embedded Swift 6.4) | Antigravity agy | 2,264,423 | 516,052 |
+| Rust | [Bundled](sdk/packs/rust/) (Cargo) | Codex | 2,279,320 | 523,107 |
 | C++ | [Example](examples/langpacks/cpp/) | Codex | 2,315,165 | 530,281 |
+| Go | [Example](examples/langpacks/go/) (TinyGo) | Antigravity agy | 2,386,787 | 538,713 |
+| C | [Bundled](sdk/packs/c/) | Claude Sonnet | 2,734,665 | 635,153 |
+| Zig | [Bundled](sdk/packs/zig/) | Codex | 2,782,187 | 639,577 |
 | Faust | [Example](examples/langpacks/faust/) | Antigravity agy | 2,785,271 | 648,210 |
-| Swift | Example in progress | Antigravity agy | Pending | Pending |
-| Go | Example in progress | Antigravity agy | Pending | Pending |
 | Zig reference | [Bare ABI](sdk/conformance/reference/julia.zig) | Hand-written | 2,782,187 | 639,576 |
+
+In Unity (**Tools → Wasdon → Create Julia Gallery**) every lane renders the same pixels next to its
+source; the median of nine timed runs was 53.36 ms for Rust, 57.24 ms for C++ and 57.82 ms for the
+UdonSharp version of the same kernel.
 
 ### Add a language in an afternoon
 

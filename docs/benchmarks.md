@@ -18,15 +18,20 @@ that could read only the `wasdon-add-new-wasm-language` skill and the CLI.
 | Pack | Written by | Compiler, release profile | Instructions | EXTERNs | Heap slots | Code bytes |
 |---|---|---|---:|---:|---:|---:|
 | Zig reference (bare ABI) | hand-written | Zig 0.16.0 `-OReleaseSmall` | 2,782,187 | 639,576 | 168 | 6,276 |
-| Rust (bundled) | Codex (medium) | Cargo, rustc 1.94.0 `wasm32v1-none` `--release` | 2,279,320 | 523,107 | | |
+| Swift (example) | Antigravity, Gemini 4 Neon (medium) | Embedded Swift 6.4.3 `wasm32-unknown-none-wasm` `-O` | 2,264,423 | 516,052 | 208 | 13,500 |
+| Rust (bundled) | Codex (medium) | Cargo, rustc 1.94.0 `wasm32v1-none` `--release` | 2,279,320 | 523,107 | 158 | 6,676 |
 | C++ (example) | Codex (medium) | `zig c++` C++20 `-Oz` | 2,315,165 | 530,281 | 148 | 6,744 |
 | C (bundled) | Claude Sonnet (medium) | `zig cc` C11 `-Oz` | 2,734,665 | 635,153 | 150 | 6,648 |
 | Zig (bundled) | Codex (medium) | Zig 0.16.0 `-OReleaseSmall` | 2,782,187 | 639,577 | 171 | 6,320 |
-| Faust (example) | Antigravity, Gemini 4 Neon (medium) | Faust 2.81.2 → C, `zig cc -O2` | 2,785,271 | 648,210 | | |
-| Swift, Go (examples) | Antigravity, Gemini 4 Neon (medium) | in progress | | | | |
+| Go (example) | Antigravity, Gemini 4 Neon (medium) | TinyGo 0.44 `-opt=z`, Binaryen `wasm-opt` | 2,386,787 | 538,713 | 196 | 7,688 |
+| Faust (example) | Antigravity, Gemini 4 Neon (medium) | Faust 2.81.2 → C, `zig cc -O2` | 2,785,271 | 648,210 | 206 | 12,940 |
 
-The Rust and C++ packs execute about 18 % fewer instructions than the
-Zig reference for the same kernel; the reason has not been measured per
+In Unity 2022.3 (median of nine timed `Load` + `Run` at 64 × 64) the
+Rust lane took 53.36 ms, C++ 57.24 ms, the UdonSharp version of the same
+kernel 57.82 ms, Faust 66.67 ms, C 67.79 ms and Zig 70.92 ms
+(`Tools → Wasdon → Create Julia Gallery`). The Swift, Rust and C++ packs
+execute about 18 % fewer instructions than the Zig reference for the same
+kernel; the reason has not been measured per
 extern yet (`wasdon run … --profile` on the `julia` program shows it).
 The Faust kernel is a stateful iterator written with Faust's recursion
 operator and called per iteration from the C harness, and lands within

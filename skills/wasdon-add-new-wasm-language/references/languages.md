@@ -16,7 +16,7 @@ if possible, build without an entry point and export only events.
 | C / C++ (clang, `zig cc`) | `__attribute__((import_module("wasdon.v1"), import_name("Owner.__m__…"))) extern int32_t sym(int32_t);` | `__attribute__((export_name("_start"))) void start(void) {…}` |
 | Rust | `#[link(wasm_import_module = "wasdon.v1")] unsafe extern "C" { #[link_name = "Owner.__m__…"] fn sym(p0: i32) -> i32; }` | `#[unsafe(no_mangle)] pub extern "C" fn _start() {…}` |
 | Zig | `const sym = @extern(*const fn (i32) callconv(.c) i32, .{ .library_name = "wasdon.v1", .name = "Owner.__m__…" });` | `export fn _start() void {…}` |
-| Swift (Embedded) | `@_extern(wasm, module: "wasdon.v1", name: "Owner.__m__…") func sym(_ p0: Int32) -> Int32` (needs `-enable-experimental-feature Extern`) | `@_expose(wasm, "_start") @_cdecl("_start") public func start() {…}` |
+| Swift (Embedded) | `@_extern(c) @_extern(wasm, module: "wasdon.v1", name: "Owner.__m__…") func sym(_ p0: Int32) -> Int32` (needs `-enable-experimental-feature Extern`; without `@_extern(c)` Swift's calling convention adds hidden parameters) | `@_expose(wasm, "_start") @_cdecl("_start") public func start() {…}` |
 | Go (TinyGo) | `//go:wasmimport wasdon.v1 Owner.__m__…` above `func sym(p0 int32) int32` | `//export _start` (TinyGo) or `//go:wasmexport _start` (Go ≥ 1.24) |
 | AssemblyScript | `@external("wasdon.v1", "Owner.__m__…") declare function sym(p0: i32): i32;` | `export function _start(): void {…}` |
 
@@ -77,6 +77,18 @@ variant. Embedded Swift has no existentials or reflection; generics are
 specialized, which is ideal for zero-cost handle structs. Swift macros need
 a host-built compiler plugin; prefer plain code or result builders for
 Layer 3. Integer overflow traps: use `&+`, `&*` where wrapping is intended.
+
+Flags that turned out to be required with Swift 6.4: `-Xcc -mcpu=mvp -Xcc
+-mbulk-memory -Xcc -msign-ext -Xcc -mnontrapping-fptoint` (otherwise
+swiftc enables multi-value and reference types), `-Xfrontend
+-disable-stack-protector` (stack buffers otherwise need
+`__stack_chk_guard`), and linking with `--gc-sections` but without
+`--export-dynamic` (which pulls in allocator symbols). Keep the 33k Layer
+1/2 declarations `internal` so whole-module optimization drops unused ones
+before code generation. On macOS the swift.org toolchain `.pkg` can be
+unpacked without sudo (`pkgutil --expand` + extract the payload) into
+`data_dir()`. Swift macros need a host-built plugin; a build step that
+generates field accessors from `wasdon.meta.json` works instead.
 
 ## Go
 

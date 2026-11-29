@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "fields": {
+    "count": {
+      "source": {"kind": "import", "module": "wasdon.field", "name": "count", "setter": "set_count"},
+      "type": "int", "export": true, "default": 3
+    },
+    "switchOn": {
+      "source": {"kind": "import", "module": "wasdon.field", "name": "switchOn", "setter": "set_switchOn"},
+      "type": "bool", "export": true, "sync": {"enabled": true, "mode": "none"}
+    },
+    "behaviour": {
+      "source": {"kind": "import", "module": "wasdon.field", "name": "behaviour"},
+      "type": "VRCUdonUdonBehaviour", "export": false, "default": "this"
+    }
+  }
+}
