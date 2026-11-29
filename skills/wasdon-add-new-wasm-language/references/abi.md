@@ -99,7 +99,10 @@ element 0 after the call with `<T>Array.__Get__SystemInt32__<T>(cell, 0)`
 (`__Set__…` to provide an input value for `ref`). Wasdon copies element 0 in
 and out around the call. Example: `SystemMath.__DivRem__SystemInt32_SystemInt32_SystemInt32Ref__SystemInt32(31, 4, cell)`
 returns 7 and leaves 3 in the cell. The same works for structs such as
-`UnityEngineRaycastHit` (`UnityEngineRaycastHitArray`).
+`UnityEngineRaycastHit` (`UnityEngineRaycastHitArray`). A few cell element
+types have no matching array type in the catalog (ref-to-array ports, some
+particle-system structs); type those parameters as a cell that wraps a
+caller-supplied handle of a compatible array instead of allocating one.
 
 ## 6. Fields: Udon variables
 

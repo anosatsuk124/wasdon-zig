@@ -82,7 +82,11 @@ Before generating anything, write the smallest module in your language that
 imports `UnityEngineDebug.__Log__SystemObject__SystemVoid` from `wasdon.v1`
 and `SystemString.__Copy__SystemString__SystemString` from `udon.static`
 (abi.md §3), exports `_start`, and logs `Hello from Wasdon`. Implement
-`lang/build.py` for it and put it in `template/` temporarily:
+`lang/build.py` for it and put it in `template/` temporarily. It declares no
+fields, so move `template/wasdon.meta.json` aside until Step 6 (the
+translator rejects declared fields whose imports are missing). The
+scaffold's `generate()` writes nothing until Step 4, so the template case
+can run now:
 
 ```sh
 wasdon language conformance . --case template

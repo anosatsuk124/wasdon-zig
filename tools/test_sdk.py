@@ -113,7 +113,7 @@ def test(cli, root, packs, coverage):
     call("language", "new", "sixth", "--output", native)
     assert (native / "lang/bindings.py").is_file() and (native / "conformance/julia/wasdon.meta.json").is_file()
     assert "TODO(lang)" in call("language", "doctor", native, "--json")["missing"]
-    assert "NotImplementedError" in call("language", "conformance", native, "--case", "bindings", "--json", fail=True)
+    assert "wrote nothing" in call("language", "conformance", native, "--case", "bindings", "--json", fail=True)
 
     # ZIP distribution pinned by digest.
     zip_root = root / "zip-registry"

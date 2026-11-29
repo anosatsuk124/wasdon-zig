@@ -51,7 +51,10 @@ KEYWORDS = set()
 
 
 def generate(catalog, out):
-    raise NotImplementedError("TODO(lang): write the raw and typed layers into out")
+    # TODO(lang): write the raw and typed layers into out (Step 4). Until then
+    # this writes nothing, so Step 3's hand-written hello-world can be built;
+    # the `bindings` conformance case fails until files are written.
+    return
 
 
 def describe(node, catalog):

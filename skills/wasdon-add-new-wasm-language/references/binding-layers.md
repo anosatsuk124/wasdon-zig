@@ -61,9 +61,13 @@ callable from it.
    32/64-bit, narrow ints → the narrow native type or 32-bit int.
 
 2. **Members.** For every node, add a member to its owner type
-   `catalog.type(node.owner)` (if the owner is not a handle type, e.g.
-   `SystemInt32`, put the member in a namespace/struct named after the owner
-   such as `Int32Ops`, or make it a free function prefixed with the owner).
+   `catalog.type(node.owner)`. If the owner is not a handle type (scalars
+   such as `SystemInt32`) or has no `Type_` entry at all (about 34 static
+   classes such as `SystemMath`, `SystemBuffer`, `SystemConvert`,
+   `UnityEngineMathf`), put its members in a namespace/struct named after
+   the owner (`Int32Ops`, `SystemMath`) or make them free functions prefixed
+   with the owner; instance members of such owners take the receiver as an
+   explicit first parameter.
    - name: `node.member_name` mechanically converted to your style
      (`snake_case`, `lower_camel`), using `wasdon_pack.unique()` so a
      converted name never collides inside one owner; fall back to the
