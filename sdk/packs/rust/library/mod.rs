@@ -1,3 +1,4 @@
+#![no_std]
 //! Wasdon bindings for a single-threaded Udon behaviour.
 #![allow(dead_code, non_snake_case, non_camel_case_types, unused_imports)]
 pub mod sys;

@@ -19,7 +19,8 @@ def _is_ignored(rel_parts):
     return any(p in ignored for p in rel_parts)
 
 
-def build(project, out, pack):
+def build(project, out, pack, profile="release"):
+    """profile: "release" (fewest Udon instructions) or "debug" (faster builds, debug checks)."""
     faust = find_faust()
     if not faust:
         raise RuntimeError("faust compiler not found; run `wasdon language setup`")
@@ -56,7 +57,7 @@ def build(project, out, pack):
         zig, "cc",
         "-target", "wasm32-freestanding",
         "-mcpu=mvp+bulk_memory+sign_ext+nontrapping_fptoint",
-        "-O2",
+        "-Og" if profile == "debug" else "-O2", *(["-fno-sanitize=undefined"] if profile == "debug" else []),
         "-nostdlib",
         "-ffunction-sections",
         "-fdata-sections",

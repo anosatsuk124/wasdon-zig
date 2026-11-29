@@ -5,6 +5,33 @@ translator versions. The Unity benchmarks below include their measurement
 conditions. Reproduce static sizes and emulator instruction counts with
 `zig build stats` as described in “How the numbers are produced” at the end.
 
+## Language packs: the conformance Julia kernel
+
+Every language pack must implement the same integer Julia-set kernel
+(`sdk/conformance/reference/julia.zig`: 64 × 64 pixels, Q12 fixed point,
+32 iterations, FNV-1a checksum `0xb24c8a2f` in every language), so the
+executed Udon instructions of its `SelfTest` event compare languages and
+compilers directly. `wasdon language conformance <pack>` reports them in the
+`julia` case. Each pack was written by an agent in an isolated directory
+that could read only the `wasdon-add-new-wasm-language` skill and the CLI.
+
+| Pack | Written by | Compiler, release profile | Instructions | EXTERNs | Heap slots | Code bytes |
+|---|---|---|---:|---:|---:|---:|
+| Zig reference (bare ABI) | hand-written | Zig 0.16.0 `-OReleaseSmall` | 2,782,187 | 639,576 | 168 | 6,276 |
+| Rust (bundled) | Codex (medium) | Cargo, rustc 1.94.0 `wasm32v1-none` `--release` | 2,279,320 | 523,107 | | |
+| C++ (example) | Codex (medium) | `zig c++` C++20 `-Oz` | 2,315,165 | 530,281 | 148 | 6,744 |
+| C (bundled) | Claude Sonnet (medium) | `zig cc` C11 `-Oz` | 2,734,665 | 635,153 | 150 | 6,648 |
+| Zig (bundled) | Codex (medium) | Zig 0.16.0 `-OReleaseSmall` | 2,782,187 | 639,577 | 171 | 6,320 |
+| Faust (example) | Antigravity, Gemini 4 Neon (medium) | Faust 2.81.2 → C, `zig cc -O2` | 2,785,271 | 648,210 | | |
+| Swift, Go (examples) | Antigravity, Gemini 4 Neon (medium) | in progress | | | | |
+
+The Rust and C++ packs execute about 18 % fewer instructions than the
+Zig reference for the same kernel; the reason has not been measured per
+extern yet (`wasdon run … --profile` on the `julia` program shows it).
+The Faust kernel is a stateful iterator written with Faust's recursion
+operator and called per iteration from the C harness, and lands within
+0.2 % of the Zig reference.
+
 ## Large grid benchmarks
 
 Three Unity panels compare Wasdon-translated Zig and Rust workers with a

@@ -33,10 +33,12 @@ def doctor(pack):
             env = {"RUSTUP_HOME": str(home)} if home else {}
             try:
                 compiler = run([manager, "which", "--toolchain", VERSION, "rustc"], env=env).strip()
+                cargo = run([manager, "which", "--toolchain", VERSION, "cargo"], env=env).strip()
+                if not Path(cargo).is_file(): continue
                 version = run([compiler, "--version"]).split()[1]
                 lib = Path(run([compiler, "--target", TARGET, "--print", "target-libdir"]).strip())
                 if version == VERSION and any(lib.glob("libcore-*.rlib")):
-                    return dict(ready=True, compiler=compiler, version=version, target=TARGET)
+                    return dict(ready=True, compiler=compiler, cargo=cargo, version=version, target=TARGET)
             except RuntimeError:
                 continue
     return dict(ready=False, missing=f"rustup with Rust {VERSION} and {TARGET}")
