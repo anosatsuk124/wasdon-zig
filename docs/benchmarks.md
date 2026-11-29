@@ -25,12 +25,12 @@ that could read only the `wasdon-add-new-wasm-language` skill and the CLI.
 | Faust (example) | Antigravity, Gemini 4 Neon (medium) | Faust 2.81.2 → C, `zig cc -O2` | 2,785,271 | 648,210 | | |
 | Swift, Go (examples) | Antigravity, Gemini 4 Neon (medium) | in progress | | | | |
 
-The spread is the compilers' code generation for the same source-level
-kernel: the C++ and Rust packs write `escape` so that LLVM keeps the
-complex value in locals across the loop and folds the shift-and-add pairs,
-which removes about one EXTERN in six. The Faust kernel is a stateful
-iterator written with Faust's recursion operator and called per iteration
-from the C harness, and still lands within 0.2 % of the Zig reference.
+The Rust and C++ packs execute about 18 % fewer instructions than the
+Zig reference for the same kernel; the reason has not been measured per
+extern yet (`wasdon run … --profile` on the `julia` program shows it).
+The Faust kernel is a stateful iterator written with Faust's recursion
+operator and called per iteration from the C harness, and lands within
+0.2 % of the Zig reference.
 
 ## Large grid benchmarks
 
