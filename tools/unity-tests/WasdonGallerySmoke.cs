@@ -245,6 +245,11 @@ public static class WasdonGallerySmoke
         Canvas.ForceUpdateCanvases();
         Bounds panel = gallery.transform.Find("Panel").GetComponent<Renderer>().bounds;
         var camera = new GameObject("Gallery camera").AddComponent<Camera>();
+        // Keep the ClientSim player and its cameras out of the panel render.
+        const int galleryLayer = 30;
+        foreach (var child in gallery.GetComponentsInChildren<Transform>(true))
+            child.gameObject.layer = galleryLayer;
+        camera.cullingMask = 1 << galleryLayer;
         camera.orthographic = true;
         camera.orthographicSize = panel.extents.y + 0.12f;
         camera.transform.position = panel.center + new Vector3(0, 0, -8);

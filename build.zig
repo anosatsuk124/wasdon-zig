@@ -57,7 +57,7 @@ pub fn build(b: *std.Build) void {
     const with_mruby = b.option(bool, "mruby", "Also build and run the mruby interpreter benchmark (needs make, ruby with rake, a host C compiler and git)") orelse false;
     const linux_wasm = b.option([]const u8, "linux", "Path to a vmlinux.wasm (examples/linux): also translate it and boot it as far as one thread goes");
     const with_rhai = b.option(bool, "rhai", "Also build and run the Rhai interpreter benchmark (needs cargo, the wasm32-wasip1 target and the rhai crate)") orelse false;
-    const langpacks = b.option([]const u8, "langpacks", "`zig build unity`: also write Julia gallery lanes for these sdk/packs ids (comma separated, or \"all\")");
+    const langpacks = b.option([]const u8, "langpacks", "Julia gallery lanes from sdk/packs and examples/langpacks (comma-separated ids or \"all\")");
     const langpack_dirs = b.option([]const u8, "langpack-dirs", "`zig build unity`: also write Julia gallery lanes for the packs in these directories (comma separated; a pack or a directory of packs)");
 
     // ---- library modules ----
@@ -309,6 +309,7 @@ pub fn build(b: *std.Build) void {
             run.step.dependOn(b.getInstallStep());
             run.addArgs(&.{ "--cli", b.getInstallPath(.bin, if (target.result.os.tag == .windows) "wasdon.exe" else "wasdon") });
             run.addArgs(&.{ "--packs-root", b.pathFromRoot("sdk/packs") });
+            run.addArgs(&.{ "--example-packs", b.pathFromRoot("examples/langpacks") });
             if (langpacks) |list| run.addArgs(&.{ "--langpacks", list });
             if (langpack_dirs) |list| run.addArgs(&.{ "--langpack-dirs", list });
             run.has_side_effects = true;

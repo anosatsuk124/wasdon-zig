@@ -12,7 +12,7 @@ const program_asset_script = "db8885294ebd4dce1bbd53442e33630b";
 
 const usage =
     \\usage: unity_assets <unity/Wasdon/Examples directory>
-    \\         [--cli <wasdon> --packs-root <sdk/packs>
+    \\         [--cli <wasdon> --packs-root <sdk/packs> --example-packs <examples/langpacks>
     \\          [--langpacks <id,id,…|all>] [--langpack-dirs <dir,dir,…>]]
     \\
 ;
@@ -22,6 +22,7 @@ const Options = struct {
     check_lanes: bool = false,
     cli: ?[]const u8 = null,
     packs_root: ?[]const u8 = null,
+    example_packs: ?[]const u8 = null,
     langpacks: ?[]const u8 = null,
     langpack_dirs: ?[]const u8 = null,
 };
@@ -93,6 +94,8 @@ fn parseArgs(args: []const [:0]const u8) ?Options {
             options.cli = value;
         } else if (std.mem.eql(u8, a, "--packs-root")) {
             options.packs_root = value;
+        } else if (std.mem.eql(u8, a, "--example-packs")) {
+            options.example_packs = value;
         } else if (std.mem.eql(u8, a, "--langpacks")) {
             options.langpacks = value;
         } else if (std.mem.eql(u8, a, "--langpack-dirs")) {
@@ -183,26 +186,31 @@ fn buildPackLanes(init: std.process.Init, arena: std.mem.Allocator, options: Opt
     var packs: std.ArrayList(Pack) = .empty;
     if (options.langpacks) |list| {
         const root = options.packs_root orelse return error.MissingPacksRoot;
+        const examples = options.example_packs orelse return error.MissingPacksRoot;
         if (std.mem.eql(u8, std.mem.trim(u8, list, " "), "all")) {
-            try collectPacks(io, arena, root, &packs, false);
+            for ([_][]const u8{ root, examples }) |dir|
+                if (isDir(io, dir)) try collectPacks(io, arena, dir, &packs, false);
         } else {
             var ids = std.mem.tokenizeAny(u8, list, ", ");
-            while (ids.next()) |id| try addPack(io, arena, try std.fs.path.join(arena, &.{ root, id }), &packs, true);
+            while (ids.next()) |id| {
+                const bundled = try std.fs.path.join(arena, &.{ root, id });
+                const dir = if (isDir(io, bundled)) bundled else try std.fs.path.join(arena, &.{ examples, id });
+                _ = try addPack(io, arena, dir, &packs, true);
+            }
         }
     }
     if (options.langpack_dirs) |list| {
         var dirs = std.mem.tokenizeScalar(u8, list, ',');
         while (dirs.next()) |raw| {
             const path = try std.Io.Dir.cwd().realPathFileAlloc(io, std.mem.trim(u8, raw, " "), arena);
-            if (isFile(io, try std.fs.path.join(arena, &.{ path, "wasdon-language.json" })))
-                try addPack(io, arena, path, &packs, true)
-            else
-                try collectPacks(io, arena, path, &packs, true);
+            if (isFile(io, try std.fs.path.join(arena, &.{ path, "wasdon-language.json" }))) {
+                _ = try addPack(io, arena, path, &packs, true);
+            } else try collectPacks(io, arena, path, &packs, true);
         }
     }
     if (packs.items.len == 0) {
         std.debug.print("no language pack with a conformance/julia project was found\n", .{});
-        return error.NoPacks;
+        return 0;
     }
     // Stand-alone pack projects must not inherit this repository's Cargo
     // workspace (or comparable toolchain settings) from a parent directory.
@@ -271,19 +279,21 @@ fn collectPacks(io: std.Io, arena: std.mem.Allocator, root: []const u8, packs: *
         if (entry.kind == .directory) try names.append(arena, try arena.dupe(u8, entry.name));
     }
     std.mem.sort([]const u8, names.items, {}, lessThan);
-    const before = packs.items.len;
-    for (names.items) |name| try addPack(io, arena, try std.fs.path.join(arena, &.{ root, name }), packs, false);
-    if (required and packs.items.len == before) {
+    var found = false;
+    for (names.items) |name| {
+        if (try addPack(io, arena, try std.fs.path.join(arena, &.{ root, name }), packs, false)) found = true;
+    }
+    if (required and !found) {
         std.debug.print("{s} holds no language pack with a conformance/julia project\n", .{root});
         return error.NoPacks;
     }
 }
 
-fn addPack(io: std.Io, arena: std.mem.Allocator, dir: []const u8, packs: *std.ArrayList(Pack), required: bool) !void {
+fn addPack(io: std.Io, arena: std.mem.Allocator, dir: []const u8, packs: *std.ArrayList(Pack), required: bool) !bool {
     const manifest_path = try std.fs.path.join(arena, &.{ dir, "wasdon-language.json" });
     const julia = try std.fs.path.join(arena, &.{ dir, "conformance", "julia" });
     if (!isFile(io, manifest_path) or !isDir(io, julia)) {
-        if (!required) return;
+        if (!required) return false;
         std.debug.print("{s} is not a language pack with a conformance/julia project\n", .{dir});
         return error.NotAJuliaPack;
     }
@@ -293,12 +303,14 @@ fn addPack(io: std.Io, arena: std.mem.Allocator, dir: []const u8, packs: *std.Ar
         if (!(std.ascii.isLower(c) or std.ascii.isDigit(c) or c == '-')) return error.InvalidPackId;
     }
     if (manifest.id.len == 0 or std.mem.eql(u8, manifest.id, "reference")) return error.InvalidPackId;
+    const absolute = try std.Io.Dir.cwd().realPathFileAlloc(io, dir, arena);
     for (packs.items) |p| if (std.mem.eql(u8, p.id, manifest.id)) {
+        if (std.mem.eql(u8, p.dir, absolute)) return true;
         std.debug.print("language pack {s} is listed twice ({s} and {s})\n", .{ manifest.id, p.dir, dir });
         return error.DuplicatePack;
     };
-    const absolute = try std.Io.Dir.cwd().realPathFileAlloc(io, dir, arena);
     try packs.append(arena, .{ .dir = absolute, .id = manifest.id, .display_name = manifest.displayName orelse manifest.id });
+    return true;
 }
 
 /// The display name, then every file of the project except JSON

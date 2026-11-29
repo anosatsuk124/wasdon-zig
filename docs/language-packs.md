@@ -204,10 +204,10 @@ and `WASDON_PROBE_DIR`, and run the Editor with `-batchmode -nographics
 ### Unity gallery and binary imports
 
 A pack with `conformance/julia` can contribute a gallery lane.
-`zig build unity -Dlangpacks=all` builds every available bundled lane.
-Select individual IDs with `-Dlangpacks=c,rust,zig` or include a development
-pack with `-Dlangpack-dirs=examples/langpacks/cpp`. Use
-`zig build unity -Dlangpacks=all -Dlangpack-dirs=examples/langpacks` to include both bundled and example packs. The step compiles a
+`zig build unity -Dlangpacks=all` builds every available lane under
+`sdk/packs` and `examples/langpacks`. Select individual IDs with
+`-Dlangpacks=c,cpp,rust` or include a development pack with
+`-Dlangpack-dirs=/path/to/pack`. The step compiles a
 staged project with fresh bindings, checks its Udon assembly and executes
 its exported Julia events before writing the compiled WASM, required sidecar, display source and
 stable Unity GUIDs under `unity/Wasdon/Examples/Julia/`. The reference lane

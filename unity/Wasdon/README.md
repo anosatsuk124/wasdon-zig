@@ -242,8 +242,9 @@ The first Unity import assembles the Linux program. Unity stores the
 resulting SDK program and reuses it when the source file is unchanged.
 
 To generate Julia lanes, run `zig build unity -Dlangpacks=all` or select
-bundled IDs with `zig build unity -Dlangpacks=c,rust,zig`. Include extra packs
-with `-Dlangpack-dirs=examples/langpacks/cpp` (a pack directory, a directory
+IDs with `zig build unity -Dlangpacks=c,cpp,rust`. Both commands discover
+packs in `sdk/packs` and `examples/langpacks`. Include extra packs
+with `-Dlangpack-dirs=/path/to/pack` (a pack directory, a directory
 of packs, or a comma-separated list). The step stages each pack's
 `conformance/julia`, generates fresh bindings and executes the checked Udon
 program against the reference pixels before writing its assets. The base
