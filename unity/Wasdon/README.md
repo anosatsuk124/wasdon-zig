@@ -30,12 +30,18 @@ Select a language, name the project and create the world
 behaviour. The window reads `wasdon language list --json`. New packs can be
 added here using a development directory or distribution ZIP URL.
 
-The project manifest, sources and editable bindings live under `Assets/<name>`.
+Setup creates a project manifest, sources and editable bindings under
+`Assets/<name>`. To use a project you already have, choose **Assets → Create
+→ Wasdon → Program from Project…**, pick the folder containing `wasdon.json`
+(anywhere on disk) and save the program asset inside Assets. This works with
+every bundled or added language pack. Unity stores relative paths when the
+project and the asset are on the same volume. The CLI resolves packs from
+the project's registry or the Unity project's registry.
 On `Program.asset`, choose the **Build profile** (Release by default).
 Saving a source or dependency rebuilds through `wasdon build --profile debug`
 or `--profile release`. The language pack selects the compiler command and
 returns its dependency list, including inputs outside Assets. The Inspector
-shows the last build time in UTC. Compiler diagnostics
+shows the CLI command, UTC timestamp, elapsed time and errors from the last build. Compiler diagnostics
 appear on the asset and in the Console. A world build rechecks its program
 sources and stops on a compilation or assembly error. Existing assembly text
 assets retain their GUIDs and can still be assigned as Assembly Source.
@@ -78,7 +84,7 @@ itself, which for a translated program is megabytes of text.
 
 ### Importing WebAssembly
 
-Drop `foo.wasm` into `Assets/` and assign it directly as an UdonBehaviour's
+Drop `foo.wasm` into `Assets/`, or use **Assets → Create → Wasdon → Program from WASM file…** and select the module. Assign the imported asset directly as an UdonBehaviour's
 **Program Source**. Unity runs `wasdon translate` and `wasdon check`, then
 assembles the result. Translation supports WASI preview 1. To override or
 supply module metadata, put `foo.udon_meta.json` beside the module. Saving
@@ -86,12 +92,13 @@ either file reimports the same program. Import errors appear on the asset
 and in the Console. After fixing the input or installing a missing CLI, use
 **Translate and check again** in the Inspector.
 
-For a compiler output outside Assets, create a **Wasdon Assembly Program
-Asset**, then set **WebAssembly path** or **Choose .wasm file…**. Paths can be
+For a compiler output outside Assets, the same menu creates a program asset
+linked to the file. You can also change **Source** to **Wasm File** on a
+Wasdon program asset and choose the file or set **External module path**. Paths can be
 absolute or relative to the Unity project root, for example
 `../crate/target/wasm32v1-none/release/world.wasm`. With the Editor open,
 Wasdon watches the module and its adjacent sidecar and refreshes that asset
-when either changes. Assign the asset to an UdonBehaviour as usual.
+when either changes. The Inspector shows the translation and check commands, the module’s compiled profile status, build time and errors. Assign the asset to an UdonBehaviour as usual.
 
 In UdonSharp, hold a reference to the UdonBehaviour. For the Julia interface,
 `worker.SetProgramVariable("side", 64)` sets an exported field,
@@ -104,8 +111,9 @@ In UdonSharp, hold a reference to the UdonBehaviour. For the Julia interface,
 
 | File | What it is |
 |---|---|
-| `<name>.uasm.txt` | the translated Udon Assembly |
-| `<name>.asset` | a Wasdon Assembly Program Asset reading that file |
+| `<name>.wasm` | the compiled WebAssembly module, imported with the project CLI |
+| `<name>.udon_meta.json` | translation metadata when the module needs a sidecar |
+| `<name>.asset` | a program asset referencing that module, with the same GUID as earlier releases |
 
 `Tools > Wasdon > Create Example Objects` adds one object per example to the
 open scene, wired up and ready to enter Play mode or build:
@@ -153,7 +161,7 @@ The generated program is large and is built locally.
 ### Julia gallery
 
 **Tools → Wasdon → Create Julia Gallery** discovers the package's
-`Examples/Julia/julia-<id>.asset` lanes. Each shows its escape-count image,
+`Examples/Julia/julia-<id>.asset` lanes. Each ships its compiled `.wasm` and a `.source.txt` view of its source. Each shows its escape-count image,
 scrollable source, EXTERN instruction count and heap size. The reference
 and UdonSharp baseline implement the same integer kernel. Pick one of five
 presets, or interact with a lane image to cycle them. Select **64**, **128**
@@ -165,6 +173,13 @@ Each lane gets a warm-up and nine timed renders. The displayed ratio is the
 UdonSharp median divided by the lane median. Pixel comparison, texture
 upload and UI updates happen outside the timer. **Reset** restores the
 initial size and first preset.
+
+To change a lane, select its `julia-<id>.asset` in the package and choose
+**Create editable Julia lane from installed pack…**. With that pack
+installed, Unity stages its `conformance/julia` sources and fresh bindings
+in `Assets/Wasdon Generated/Julia/<id>/`. Select Debug or Release on the new
+`Program.asset`. Newly created galleries use that local program. Existing
+galleries can use it by assigning it to the lane's UdonBehaviour.
 
 ### Sort Benchmark
 
@@ -217,7 +232,7 @@ Notes:
 
 ## Regenerating the examples
 
-The translated assets were generated with Zig 0.16.0 and Rust 1.94.0. The
+The WebAssembly examples were built with Zig 0.16.0 and Rust 1.94.0. The
 UdonSharp sources were checked with Unity 2022.3.22f1 and Worlds SDK 3.10.6.
 From the repository root, with Zig 0.16.0 on `PATH`:
 
@@ -241,5 +256,5 @@ of packs, or a comma-separated list). The step stages each pack's
 `conformance/julia`, generates fresh bindings and executes the checked Udon
 program against the reference pixels before writing its assets. The base
 `zig build unity` always regenerates the reference lane. Pass the same pack flags to
-`zig build test` to check the generated pack assembly and display sources
+`zig build test` to compare the packaged binaries, sidecars and display sources
 against a fresh build.

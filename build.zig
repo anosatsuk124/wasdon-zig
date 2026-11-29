@@ -251,14 +251,14 @@ pub fn build(b: *std.Build) void {
     for (zig_examples) |ex| {
         // Julia lanes live in Examples/Julia/ and are checked below.
         if (std.mem.startsWith(u8, ex.name, "julia-")) continue;
-        integration.root_module.addAnonymousImport(b.fmt("unity/{s}.uasm.txt", .{ex.name}), .{
-            .root_source_file = b.path(b.fmt("unity/Wasdon/Examples/{s}.uasm.txt", .{ex.name})),
+        integration.root_module.addAnonymousImport(b.fmt("unity/{s}.wasm", .{ex.name}), .{
+            .root_source_file = b.path(b.fmt("unity/Wasdon/Examples/{s}.wasm", .{ex.name})),
         });
     }
     if (with_rust) {
         for ([_][]const u8{ "sort-bench-rs", "grid-bench-rs" }) |name| {
-            integration.root_module.addAnonymousImport(b.fmt("unity/{s}.uasm.txt", .{name}), .{
-                .root_source_file = b.path(b.fmt("unity/Wasdon/Examples/{s}.uasm.txt", .{name})),
+            integration.root_module.addAnonymousImport(b.fmt("unity/{s}.wasm", .{name}), .{
+                .root_source_file = b.path(b.fmt("unity/Wasdon/Examples/{s}.wasm", .{name})),
             });
         }
     }
@@ -268,9 +268,15 @@ pub fn build(b: *std.Build) void {
     const lane_options = b.addOptions();
     lane_options.addOption([]const []const u8, "julia_lanes", julia_lanes);
     integration.root_module.addOptions("build_options", lane_options);
+    const sidecars = b.addWriteFiles();
     for (julia_lanes) |id| {
-        integration.root_module.addAnonymousImport(b.fmt("julia/{s}.uasm.txt", .{id}), .{
-            .root_source_file = b.path(b.fmt("unity/Wasdon/Examples/Julia/julia-{s}.uasm.txt", .{id})),
+        const path = b.fmt("unity/Wasdon/Examples/Julia/julia-{s}.udon_meta.json", .{id});
+        const present = if (b.build_root.handle.access(b.graph.io, path, .{})) |_| true else |_| false;
+        integration.root_module.addAnonymousImport(b.fmt("julia/{s}.json", .{id}), .{
+            .root_source_file = if (present) b.path(path) else sidecars.add(b.fmt("empty-{s}", .{id}), ""),
+        });
+        integration.root_module.addAnonymousImport(b.fmt("julia/{s}.wasm", .{id}), .{
+            .root_source_file = b.path(b.fmt("unity/Wasdon/Examples/Julia/julia-{s}.wasm", .{id})),
         });
     }
     test_step.dependOn(&b.addRunArtifact(integration).step);
@@ -335,7 +341,7 @@ fn tagVersion(b: *std.Build) []const u8 {
 }
 
 /// The ids of the Julia gallery lanes checked in under
-/// `unity/Wasdon/Examples/Julia/` (`julia-<id>.uasm.txt`), sorted.
+/// `unity/Wasdon/Examples/Julia/` (`julia-<id>.wasm`), sorted.
 fn juliaLanes(b: *std.Build) []const []const u8 {
     const io = b.graph.io;
     var lanes: std.ArrayList([]const u8) = .empty;
@@ -344,8 +350,8 @@ fn juliaLanes(b: *std.Build) []const []const u8 {
     var it = dir.iterate();
     while (it.next(io) catch null) |entry| {
         if (entry.kind != .file) continue;
-        if (!std.mem.startsWith(u8, entry.name, "julia-") or !std.mem.endsWith(u8, entry.name, ".uasm.txt")) continue;
-        lanes.append(b.allocator, b.dupe(entry.name["julia-".len .. entry.name.len - ".uasm.txt".len])) catch @panic("OOM");
+        if (!std.mem.startsWith(u8, entry.name, "julia-") or !std.mem.endsWith(u8, entry.name, ".wasm")) continue;
+        lanes.append(b.allocator, b.dupe(entry.name["julia-".len .. entry.name.len - ".wasm".len])) catch @panic("OOM");
     }
     std.mem.sort([]const u8, lanes.items, {}, struct {
         fn lessThan(_: void, l: []const u8, r: []const u8) bool {

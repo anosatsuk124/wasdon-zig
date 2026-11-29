@@ -54,6 +54,28 @@ public static class WasdonGallerySmoke
                 Check(File.ReadAllBytes(file).SequenceEqual(File.ReadAllBytes(Path.Combine(path, file.Substring(skill.Length + 1)))), file);
             }
             Debug.Log("WASDON_GALLERY skills=" + string.Join(",", report.Skills) + " agents=.claude,.agents");
+            const string examples = "Packages/io.github.anosatsuk124.wasdon/Examples";
+            var binaries = AssetDatabase.FindAssets("t:WasdonProgramAsset", new[] { examples })
+                .Select(AssetDatabase.GUIDToAssetPath).Where(path => path.EndsWith(".wasm")).Distinct().ToArray();
+            Check(binaries.Length > 0, "No packaged WASM examples");
+            foreach (string file in binaries)
+            {
+                var asset = AssetDatabase.LoadAssetAtPath<WasdonProgramAsset>(Path.ChangeExtension(file, ".asset"));
+                Check(asset && new SerializedObject(asset).FindProperty("wasmSource").objectReferenceValue ==
+                      AssetDatabase.LoadAssetAtPath<WasdonProgramAsset>(file), "Missing WASM source on " + file);
+                asset.RefreshProgram();
+                Check(asset.BuildSucceeded && asset.SerializedProgramAsset.RetrieveProgram() != null, file + ": " + asset.BuildError);
+            }
+            Debug.Log("WASDON_GALLERY packaged WASM programs=" + binaries.Length);
+            string editable = Environment.GetEnvironmentVariable("WASDON_TEST_EDITABLE_LANE");
+            if (!string.IsNullOrEmpty(editable))
+            {
+                var asset = WasdonExamples.CreateJuliaProject(editable);
+                asset.RefreshProgram();
+                Check(asset.BuildSucceeded && WasdonExamples.FindJuliaLanes().Single(lane => lane.Id == editable).Program == asset,
+                    "Editable lane failed: " + asset.BuildError);
+                Debug.Log("WASDON_GALLERY editable Julia lane=" + editable + " project=" + asset.ProjectPath);
+            }
             var root = WasdonExamples.CreateAll(false);
             string[] names = {"Pi", "Mandelbrot", "Image Codec", "Ragdoll", "Blockfall", "Linux Boot", "Sort Benchmark", "Grid Benchmarks", "Julia Gallery"};
             foreach (string name in names) Check(root.transform.Find(name) != null, "Missing scene example " + name);
@@ -194,7 +216,8 @@ public static class WasdonGallerySmoke
             Check(expected.Distinct().Count() > 4, "Baseline image is blank");
             foreach (var worker in gallery.workers)
                 Check(expected.SequenceEqual((byte[])worker.GetProgramVariable("data")), "Different image for " + worker.name);
-            foreach (var result in gallery.results) Debug.Log("WASDON_GALLERY " + result.name + " " + result.text);
+            for (int i = 0; i < gallery.workers.Length; i++)
+                Debug.Log("WASDON_GALLERY " + gallery.workers[i].name + " " + gallery.results[i].text);
             string screenshot = Environment.GetEnvironmentVariable("WASDON_GALLERY_SCREENSHOT");
             if (!string.IsNullOrEmpty(screenshot)) Capture(gallery, screenshot);
             Debug.Log("WASDON GALLERY UNITY ACCEPTANCE PASSED");
@@ -229,6 +252,74 @@ public static class WasdonGallerySmoke
         UnityEngine.Object.Destroy(image);
         UnityEngine.Object.Destroy(capture);
         UnityEngine.Object.Destroy(camera.gameObject);
+    }
+
+    public static void Bootstrap()
+    {
+        try
+        {
+            string expected = Path.GetFullPath(Path.Combine("Library/Wasdon/SDK/bin",
+                Application.platform == RuntimePlatform.WindowsEditor ? "wasdon.exe" : "wasdon"));
+            Check(WasdonCliBootstrap.Check(false), "Bootstrap did not produce a working CLI");
+            Check(File.Exists(expected) && File.ReadAllText("Library/Wasdon/cli-path.txt").Trim() == expected,
+                "Agent CLI pointer does not identify the installed release");
+            string skill = ".agents/skills/wasdon-worlds/SKILL.md";
+            string saved = File.ReadAllText(skill);
+            File.WriteAllText(skill, "project edit");
+            Check(WasdonProjectSkill.Install().Kept.Contains(skill) && File.ReadAllText(skill) == "project edit",
+                "Agent skill refresh overwrote a local edit");
+            File.WriteAllText(skill, saved);
+            Debug.Log("WASDON CLI BOOTSTRAP AND MANAGED SKILL ACCEPTANCE PASSED");
+            EditorApplication.Exit(0);
+        }
+        catch (Exception e) { Fail(e); }
+    }
+
+    // WASDON_TEST_PROJECT is a disposable text-pack project outside the Unity project.
+    // Register the pack in Unity's registry, leaving the external project without a lock.
+    public static void ExternalProject()
+    {
+        try
+        {
+            string folder = Environment.GetEnvironmentVariable("WASDON_TEST_PROJECT");
+            string input = Path.Combine(folder, "message.txt");
+            external = AssetDatabase.LoadAssetAtPath<WasdonProgramAsset>("Assets/ExternalProject.asset");
+            if (external == null)
+            {
+                external = ScriptableObject.CreateInstance<WasdonProgramAsset>();
+                AssetDatabase.CreateAsset(external, "Assets/ExternalProject.asset");
+            }
+            external.SetProjectPath(folder);
+            Check(!Path.IsPathRooted(external.ProjectPath), "Expected relative external project path");
+            foreach (var profile in new[] { WasdonProgramAsset.Profile.Debug, WasdonProgramAsset.Profile.Release })
+            {
+                external.BuildProfile = profile;
+                external.RefreshProgram();
+                Check(external.BuildSucceeded, external.BuildError);
+                string flag = "--profile " + profile.ToString().ToLowerInvariant();
+                Check(external.LastCommand.Contains(flag), "Missing " + flag);
+                Debug.Log("WASDON_EXTERNAL " + external.LastCommand);
+            }
+            string state = Path.Combine("Library/Wasdon", AssetDatabase.AssetPathToGUID("Assets/ExternalProject.asset"), "build.json");
+            string before = File.ReadAllText(state);
+            File.WriteAllText(input, "External dependency edit " + Guid.NewGuid());
+            deadline = EditorApplication.timeSinceStartup + 120;
+            void Verify()
+            {
+                try
+                {
+                    Check(EditorApplication.timeSinceStartup < deadline, "External project dependency was not rebuilt");
+                    if (File.ReadAllText(state) == before) return;
+                    EditorApplication.update -= Verify;
+                    Check(external.BuildSucceeded, external.BuildError);
+                    Debug.Log("WASDON EXTERNAL PACK PROJECT ACCEPTANCE PASSED");
+                    EditorApplication.Exit(0);
+                }
+                catch (Exception e) { EditorApplication.update -= Verify; Fail(e); }
+            }
+            EditorApplication.update += Verify;
+        }
+        catch (Exception e) { Fail(e); }
     }
 
     public static void Linux()

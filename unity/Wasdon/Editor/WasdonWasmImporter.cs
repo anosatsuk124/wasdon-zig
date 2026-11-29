@@ -35,6 +35,7 @@ namespace Wasdon
             var asset = AssetDatabase.LoadAssetAtPath<WasdonProgramAsset>(importer.assetPath);
             if (asset != null)
             {
+                asset.DrawBuildDetails();
                 if (!string.IsNullOrEmpty(asset.BuildError)) EditorGUILayout.HelpBox(asset.BuildError, MessageType.Error);
                 else EditorGUILayout.LabelField("Udon heap", asset.HeapSize + " slots");
             }

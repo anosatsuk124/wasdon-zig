@@ -15,5 +15,6 @@ MonoBehaviour:
   serializedUdonProgramAsset: {fileID: 0}
   udonAssembly: 
   assemblyError: 
-  assemblySource: {fileID: 4900000, guid: a317f1a3fda6541db629c3f64f70786f, type: 3}
+  sourceKind: 1
+  wasmSource: {fileID: -2686810026668816932, guid: eb50e086876940ab14e9c7afbbcbae98, type: 3}
   heapSize: 0

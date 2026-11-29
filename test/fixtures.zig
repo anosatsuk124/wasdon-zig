@@ -732,6 +732,26 @@ pub fn hasUnityAsset(ex: Example) bool {
     return ex.uasm == null and (!ex.optional or std.mem.eql(u8, ex.name, "sort-bench-rs") or std.mem.eql(u8, ex.name, "grid-bench-rs"));
 }
 
+/// DWARF custom sections contain checkout-specific paths; the VM never
+/// reads them. Preserve all other sections, including names and metadata.
+pub fn packageWasm(allocator: std.mem.Allocator, module: []const u8) ![]const u8 {
+    var reader = wasdon.wasm.Reader.init(module);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    try out.writer.writeAll(try reader.readBytes(8));
+    while (!reader.eof()) {
+        const start = reader.pos;
+        const section = try wasdon.wasm.section.readSection(&reader);
+        if (section.id == .custom) {
+            var payload = wasdon.wasm.Reader.init(section.payload);
+            const name = try payload.readBytes(try wasdon.wasm.readULEB128(u32, &payload));
+            if (std.mem.startsWith(u8, name, ".debug")) continue;
+        }
+        try out.writer.writeAll(module[start..reader.pos]);
+    }
+    return out.toOwnedSlice();
+}
+
 /// The Julia gallery lane (`unity/Wasdon/Examples/Julia/julia-<id>.*`) an
 /// example is written to, if any.
 pub fn juliaLane(ex: Example) ?[]const u8 {

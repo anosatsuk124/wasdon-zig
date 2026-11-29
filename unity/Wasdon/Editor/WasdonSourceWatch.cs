@@ -25,17 +25,32 @@ namespace Wasdon
         {
             Inputs[asset] = paths.Select(Path.GetFullPath).Distinct().ToDictionary(p => p, Stamp);
         }
+        internal static void WatchProject(string asset, string manifest)
+        {
+            manifest = Path.GetFullPath(manifest);
+            if (Inputs.TryGetValue(asset, out var previous) && previous.ContainsKey(manifest)) return;
+            string state = Path.Combine(WasdonSdk.Root, AssetDatabase.AssetPathToGUID(asset), "build.json");
+            string[] dependencies = null;
+            if (File.Exists(state))
+            {
+                try { dependencies = JsonUtility.FromJson<WasdonSdk.BuildResult>(File.ReadAllText(state))?.dependencies; }
+                catch (ArgumentException) { }
+            }
+            Track(asset, (dependencies ?? Array.Empty<string>()).Concat(new[] { manifest, "wasdon.lock.json" }));
+        }
+
         private static void Restore()
         {
             foreach (string guid in AssetDatabase.FindAssets("t:WasdonProgramAsset"))
             {
                 string path = AssetDatabase.GUIDToAssetPath(guid);
                 var asset = AssetDatabase.LoadAssetAtPath<WasdonProgramAsset>(path);
-                if (asset != null && asset.HasBuildInputs) asset.RefreshProgram();
+                if (asset != null && (asset.HasProject || asset.HasExternalWasm)) asset.RefreshProgram();
             }
         }
         internal static bool Changed(WasdonProgramAsset asset, IEnumerable<string> changes)
         {
+            if (!asset.HasProject && !asset.HasExternalWasm) return asset.ImportedSourcePath != null && changes.Contains(asset.ImportedSourcePath);
             if (asset.HasExternalWasm)
             {
                 string source = Path.GetFullPath(asset.WasmPath);

@@ -1,29 +1,6 @@
-//! `zig build unity` — regenerate the Unity assets of the examples.
-//!
-//! For every shipped example this writes, into `unity/Wasdon/Examples/`:
-//!
-//!   <name>.uasm.txt   the translated Udon Assembly, as a Unity TextAsset
-//!   <name>.asset      a Wasdon Assembly Program Asset that reads it
-//!   *.meta            with GUIDs derived from the paths, so references
-//!                     between the files survive regeneration
-//!
-//! and, into `Examples/Julia/`, one lane of the Julia gallery per program
-//! that implements `sdk/conformance/reference/julia.zig`'s interface:
-//!
-//!   julia-<id>.uasm.txt, julia-<id>.asset   as above
-//!   julia-<id>.source.txt                   the language's display name on
-//!                                           the first line, then the
-//!                                           program's source files
-//!
-//! The `reference` lane is that file itself. `--langpacks <ids|all>` and
-//! `--langpack-dirs <dirs>` add a lane per language pack, built by the CLI
-//! (`--cli`) from a staged copy of `<pack>/conformance/julia` with fresh
-//! bindings, the way `wasdon language conformance` builds it. Every lane
-//! is checked and run against the reference kernel before it is written.
-//!
-//! The integration tests compare the `.uasm.txt` files with a fresh
-//! translation, so a translator change that alters an example's output
-//! fails until this has been run again.
+//! Package the examples as importable WebAssembly, preserving program asset GUIDs.
+//! Linux alone needs an additional assembly pass and stays local. Pack gallery
+//! lanes stage conformance/julia with fresh bindings and check its pixels in the VM.
 
 const std = @import("std");
 const wasdon = @import("wasdon_zig");
@@ -68,17 +45,14 @@ pub fn main(init: std.process.Init) !u8 {
     var count: usize = 0;
     for (fixtures.examples) |ex| {
         if (!fixtures.hasUnityAsset(ex)) continue;
-        var text: std.Io.Writer.Allocating = .init(arena);
-        _ = try wasdon.translateBytes(arena, ex.wasm, &text.writer, .{});
-
-        try writeExample(io, arena, dir, ex.name, text.written());
+        try writeWasm(io, arena, dir, "Examples", ex.name, ex.wasm, ex.meta);
         count += 1;
     }
     if (fixtures.find("linux")) |ex| {
         var sliced: std.Io.Writer.Allocating = .init(init.gpa);
         defer sliced.deinit();
         try linux_boot.translate(init.gpa, ex.wasm, ex.meta, &sliced.writer);
-        try writeExample(io, arena, dir, "linux-boot", sliced.written());
+        try writeLinux(io, arena, dir, sliced.written());
         count += 1;
     }
 
@@ -90,7 +64,8 @@ pub fn main(init: std.process.Init) !u8 {
         var text: std.Io.Writer.Allocating = .init(arena);
         _ = try wasdon.translateWithMeta(arena, reference.wasm, reference.meta, &text.writer, .{});
         const source = try std.fmt.allocPrint(arena, "Reference (Zig)\n=== sdk/conformance/reference/julia.zig ===\n{s}", .{@embedFile("julia-reference.source")});
-        try writeJuliaLane(init.gpa, io, arena, julia, "reference", text.written(), source);
+        try verifyJuliaLane(init.gpa, "reference", text.written());
+        try writeJuliaLane(io, arena, julia, "reference", reference.wasm, reference.meta, source);
         count += 1;
     }
     if (options.langpacks != null or options.langpack_dirs != null) {
@@ -133,28 +108,43 @@ fn parseArgs(args: []const [:0]const u8) ?Options {
     return options;
 }
 
-fn writeExample(io: std.Io, arena: std.mem.Allocator, dir: []const u8, name: []const u8, assembly: []const u8) !void {
-    const uasm = try std.fmt.allocPrint(arena, "Examples/{s}.uasm.txt", .{name});
-    const asset = try std.fmt.allocPrint(arena, "Examples/{s}.asset", .{name});
-    try writeProgram(io, arena, dir, name, uasm, asset, assembly);
-}
-
-fn writeProgram(io: std.Io, arena: std.mem.Allocator, dir: []const u8, name: []const u8, uasm: []const u8, asset: []const u8, assembly: []const u8) !void {
+fn writeLinux(io: std.Io, arena: std.mem.Allocator, dir: []const u8, assembly: []const u8) !void {
+    const uasm = "Examples/linux-boot.uasm.txt";
     try write(io, arena, dir, uasm, assembly);
     try write(io, arena, dir, try meta(arena, uasm), try std.fmt.allocPrint(arena, text_meta, .{guid(uasm)}));
-    try write(io, arena, dir, asset, try std.fmt.allocPrint(arena, asset_yaml, .{ program_asset_script, name, guid(uasm) }));
+    try writeAsset(io, arena, dir, "Examples/linux-boot.asset", "linux-boot", try std.fmt.allocPrint(arena, "  assemblySource: {{fileID: 4900000, guid: {s}, type: 3}}", .{guid(uasm)}));
+}
+
+fn writeAsset(io: std.Io, arena: std.mem.Allocator, dir: []const u8, asset: []const u8, name: []const u8, source: []const u8) !void {
+    try write(io, arena, dir, asset, try std.fmt.allocPrint(arena, asset_yaml, .{ program_asset_script, name, source }));
     try write(io, arena, dir, try meta(arena, asset), try std.fmt.allocPrint(arena, asset_meta, .{guid(asset)}));
 }
 
-/// One gallery lane, after it has passed the checker and the reference
-/// kernel in the emulator.
-fn writeJuliaLane(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, julia: []const u8, id: []const u8, assembly: []const u8, source: []const u8) !void {
-    try verifyJuliaLane(gpa, id, assembly);
+fn writeWasm(io: std.Io, arena: std.mem.Allocator, dir: []const u8, prefix: []const u8, name: []const u8, wasm: []const u8, metadata: ?[]const u8) !void {
+    const binary = try std.fmt.allocPrint(arena, "{s}/{s}.wasm", .{ prefix, name });
+    try write(io, arena, dir, binary, try fixtures.packageWasm(arena, wasm));
+    try write(io, arena, dir, try meta(arena, binary), try std.fmt.allocPrint(arena, wasm_meta, .{guid(binary)}));
+    const sidecar = try std.fmt.allocPrint(arena, "{s}/{s}.udon_meta.json", .{ prefix, name });
+    if (metadata) |json| {
+        try write(io, arena, dir, sidecar, json);
+        try write(io, arena, dir, try meta(arena, sidecar), try std.fmt.allocPrint(arena, text_meta, .{guid(sidecar)}));
+    } else {
+        for ([_][]const u8{ sidecar, try meta(arena, sidecar) }) |stale| {
+            const path = try std.fs.path.join(arena, &.{ dir, std.fs.path.basename(stale) });
+            std.Io.Dir.cwd().deleteFile(io, path) catch |err| if (err != error.FileNotFound) return err;
+        }
+    }
+    // WasdonWasmImporter adds the WasdonProgramAsset as "program". Unity uses
+    // this stable local ID for that object in every imported WebAssembly module.
+    const source = try std.fmt.allocPrint(arena, "  sourceKind: 1\n  wasmSource: {{fileID: -2686810026668816932, guid: {s}, type: 3}}", .{guid(binary)});
+    const asset = try std.fmt.allocPrint(arena, "{s}/{s}.asset", .{ prefix, name });
+    try writeAsset(io, arena, dir, asset, name, source);
+}
+
+fn writeJuliaLane(io: std.Io, arena: std.mem.Allocator, julia: []const u8, id: []const u8, wasm: []const u8, metadata: ?[]const u8, source: []const u8) !void {
     const name = try std.fmt.allocPrint(arena, "julia-{s}", .{id});
-    const uasm = try std.fmt.allocPrint(arena, "Examples/Julia/{s}.uasm.txt", .{name});
-    const asset = try std.fmt.allocPrint(arena, "Examples/Julia/{s}.asset", .{name});
     const text = try std.fmt.allocPrint(arena, "Examples/Julia/{s}.source.txt", .{name});
-    try writeProgram(io, arena, julia, name, uasm, asset, assembly);
+    try writeWasm(io, arena, julia, "Examples/Julia", name, wasm, metadata);
     try write(io, arena, julia, text, source);
     try write(io, arena, julia, try meta(arena, text), try std.fmt.allocPrint(arena, text_meta, .{guid(text)}));
 }
@@ -240,22 +230,28 @@ fn buildPackLanes(init: std.process.Init, arena: std.mem.Allocator, options: Opt
             _ = try runCli(init, arena, &.{ cli, "language", "add", pack.dir, "--registry", stage, "--json" });
         }
         const reply = try runCli(init, arena, &.{ cli, "build", project, "--output", try std.fs.path.join(arena, &.{ stage, "out" }), "--json" });
-        const parsed = std.json.parseFromSliceLeaky(struct { assembly: []const u8 }, arena, reply, .{ .ignore_unknown_fields = true }) catch {
+        const parsed = std.json.parseFromSliceLeaky(struct { assembly: []const u8, wasm: []const u8, metadata: ?[]const u8 = null }, arena, reply, .{ .ignore_unknown_fields = true }) catch {
             std.debug.print("julia-{s}: unexpected reply from wasdon build: {s}\n", .{ pack.id, reply });
             return error.UnexpectedBuildReply;
         };
         const assembly = try std.Io.Dir.cwd().readFileAlloc(io, parsed.assembly, arena, .limited(256 << 20));
         const source = try sourceText(io, arena, pack, source_dir);
+        const wasm = try std.Io.Dir.cwd().readFileAlloc(io, parsed.wasm, arena, .limited(64 << 20));
+        const metadata = if (parsed.metadata) |path| try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(4 << 20)) else null;
         if (options.check_lanes) {
-            for ([_][]const u8{ "uasm.txt", "source.txt" }, [_][]const u8{ assembly, source }) |suffix, fresh| {
+            for ([_][]const u8{ "wasm", "source.txt", "udon_meta.json" }, [_]?[]const u8{ try fixtures.packageWasm(arena, wasm), source, metadata }) |suffix, fresh| {
                 const path = try std.fmt.allocPrint(arena, "{s}/julia-{s}.{s}", .{ julia, pack.id, suffix });
-                const checked_in = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(256 << 20));
-                if (!std.mem.eql(u8, fresh, checked_in)) {
-                    std.debug.print("{s} is out of date: regenerate this lane with zig build unity\n", .{path});
-                    return error.StaleJuliaLane;
-                }
+                if (fresh) |expected| {
+                    const checked_in = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(64 << 20));
+                    if (std.mem.eql(u8, expected, checked_in)) continue;
+                } else if (!isFile(io, path)) continue;
+                std.debug.print("{s} is out of date: regenerate this lane with zig build unity\n", .{path});
+                return error.StaleJuliaLane;
             }
-        } else try writeJuliaLane(init.gpa, io, arena, julia, pack.id, assembly, source);
+        } else {
+            try verifyJuliaLane(init.gpa, pack.id, assembly);
+            try writeJuliaLane(io, arena, julia, pack.id, wasm, metadata, source);
+        }
     }
     return packs.items.len;
 }
@@ -421,6 +417,17 @@ const folder_meta =
     \\
 ;
 
+const wasm_meta =
+    \\fileFormatVersion: 2
+    \\guid: {s}
+    \\ScriptedImporter:
+    \\  internalIDToNameTable: []
+    \\  externalObjects: {{}}
+    \\  serializedVersion: 2
+    \\  script: {{fileID: 11500000, guid: 8c911be45f694c8ea3c9677aba7467d8, type: 3}}
+    \\
+;
+
 const text_meta =
     \\fileFormatVersion: 2
     \\guid: {s}
@@ -464,7 +471,7 @@ const asset_yaml =
     \\  serializedUdonProgramAsset: {{fileID: 0}}
     \\  udonAssembly: 
     \\  assemblyError: 
-    \\  assemblySource: {{fileID: 4900000, guid: {s}, type: 3}}
+    \\{s}
     \\  heapSize: 0
     \\
 ;

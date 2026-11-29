@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -16,15 +17,19 @@ namespace Wasdon
         internal const string Package = "io.github.anosatsuk124.wasdon";
         internal static readonly string Root = Path.GetFullPath("Library/Wasdon");
         internal static bool Windows => Application.platform == RuntimePlatform.WindowsEditor;
-        internal static string Executable
+        private static string activeExecutable;
+        internal static string Executable => activeExecutable ?? ConfiguredExecutable;
+        private static string ProjectExecutable => Path.Combine(Root, "SDK", "bin", Windows ? "wasdon.exe" : "wasdon");
+        private static string ConfiguredExecutable
         {
             get
             {
                 var configured = Environment.GetEnvironmentVariable("WASDON_CLI") ??
                     EditorPrefs.GetString(ProjectCliPreference, "");
-                if (!string.IsNullOrEmpty(configured)) return configured;
-                var cached = Path.Combine(Root, "SDK", "bin", Windows ? "wasdon.exe" : "wasdon");
-                return File.Exists(cached) ? cached : EditorPrefs.GetString("Wasdon.Cli", "wasdon");
+                if (!string.IsNullOrEmpty(configured) &&
+                    (!Path.IsPathRooted(configured) || File.Exists(configured) || !File.Exists(ProjectExecutable)))
+                    return configured;
+                return File.Exists(ProjectExecutable) ? ProjectExecutable : EditorPrefs.GetString("Wasdon.Cli", "wasdon");
             }
         }
 
@@ -116,7 +121,15 @@ namespace Wasdon
         /// Ask the configured or project CLI for its version.
         internal static CliStatus Probe()
         {
-            string exe = Executable;
+            var status = Probe(ConfiguredExecutable);
+            if (!status.Ok && File.Exists(ProjectExecutable) && status.Path != ProjectExecutable)
+                status = Probe(ProjectExecutable);
+            activeExecutable = status.Ok ? status.Path : null;
+            return status;
+        }
+
+        internal static CliStatus Probe(string exe)
+        {
             var status = new CliStatus { Path = Resolve(exe) ?? exe };
             try
             {
@@ -195,22 +208,45 @@ namespace Wasdon
         internal static string PackageVersion =>
             UnityEditor.PackageManager.PackageInfo.FindForAssetPath("Packages/" + Package + "/package.json")?.version;
 
-        [Serializable] internal class Language { public string id, displayName; }
+        [Serializable] internal class Language { public string id, displayName, root; }
         [Serializable] internal class LanguageList { public Language[] languages; }
         [Serializable] internal class BuildResult { public string wasm, assembly, metadata; public string[] dependencies; }
         [Serializable] internal class Metadata { public Behaviour behaviour; }
         [Serializable] internal class Behaviour { public string syncMode; }
 
-        internal static BuildResult Build(TextAsset project, string assetPath, string profile)
+        internal static string PhysicalPath(string assetPath)
         {
-            string manifest = AssetDatabase.GetAssetPath(project);
-            if (string.IsNullOrEmpty(manifest) || !File.Exists(manifest))
-                throw new FileNotFoundException("Wasdon project source is missing for " + assetPath);
-            string output = Path.Combine(Root, AssetDatabase.AssetPathToGUID(assetPath));
-            var result = JsonUtility.FromJson<BuildResult>(Run("build", Path.GetFullPath(manifest), "--output", output, "--profile", profile, "--json"));
-            WasdonSourceWatch.Track(assetPath, result.dependencies);
-            return result;
+            if (assetPath.StartsWith("Packages/", StringComparison.Ordinal))
+            {
+                var info = UnityEditor.PackageManager.PackageInfo.FindForAssetPath(assetPath);
+                if (info != null)
+                    return Path.Combine(info.resolvedPath, assetPath.Substring(("Packages/" + info.name + "/").Length));
+            }
+            return Path.GetFullPath(assetPath);
         }
+
+        internal static string RelativePath(string path) =>
+            Path.GetRelativePath(Path.GetFullPath("."), Path.GetFullPath(path)).Replace('\\', '/');
+
+        internal static string FormatCommand(string[] args) =>
+            string.Join(" ", new[] { Executable }.Concat(args).Select(arg => arg.Any(char.IsWhiteSpace) || arg.Contains("\"") ? Quote(arg) : arg));
+
+        internal static string[] ProjectBuildArgs(string manifest, string assetPath, string profile)
+        {
+            string folder = Path.GetDirectoryName(Path.GetFullPath(manifest));
+            var args = new List<string> { "build", RelativePath(folder), "--profile", profile,
+                "--output", RelativePath(Path.Combine(Root, AssetDatabase.AssetPathToGUID(assetPath))), "--json" };
+            // A separately located project may use its own registry. Otherwise
+            // let it use the packs that Setup registered in this Unity project.
+            if (File.Exists("wasdon.lock.json"))
+            {
+                var dir = new DirectoryInfo(folder);
+                while (dir != null && !File.Exists(Path.Combine(dir.FullName, "wasdon.lock.json"))) dir = dir.Parent;
+                if (dir == null) args.AddRange(new[] { "--registry", "." });
+            }
+            return args.ToArray();
+        }
+
     }
 
     public sealed class WasdonSetup : EditorWindow
@@ -289,6 +325,10 @@ namespace Wasdon
                 WasdonSdk.RunWithProgress(title, info, 30, "/bin/sh", Path.Combine(scripts, "install.sh"), "--prefix", dest, "--version", "v" + package.version);
             string exe = Path.Combine(dest, "bin", WasdonSdk.Windows ? "wasdon.exe" : "wasdon");
             if (!File.Exists(exe)) throw new FileNotFoundException("The installer finished without " + exe);
+            var installed = WasdonSdk.Probe(exe);
+            if (!installed.Ok || installed.Version != package.version)
+                throw new InvalidDataException("Expected CLI " + package.version + " at " + exe +
+                    ", received " + (installed.Ok ? installed.Version : installed.Error));
             EditorPrefs.DeleteKey(WasdonSdk.ProjectCliPreference);
             WasdonSdk.RecordCliPath(exe);
         }

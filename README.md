@@ -35,11 +35,11 @@ a Worlds project from **Manage Project**.
 https://github.com/anosatsuk124/wasdon-zig/releases/latest/download/vpm.json
 ```
 
-The VPM package includes the `wasdon-worlds` agent skill. Opening the project
-in Unity installs the project skill for Codex. Invoke it with `$wasdon-worlds`.
+Opening the project installs the package's skills under `.claude/skills/` and
+`.agents/skills/` for Claude Code and Codex. Use `wasdon-worlds` from the project root.
 
-In Unity open **Tools → Wasdon → Setup**, install or choose the CLI, select a
-language and click **Create world behaviour**. Saving a source rebuilds the
+Unity offers to install the matching CLI on first load. Open **Tools → Wasdon →
+Setup**, select a language and click **Create world behaviour**. Saving a source rebuilds the
 program under `Library/Wasdon`. The starter's synced switch toggles a sphere
 above the cube. Assign a different GameObject to its `target` field in the
 Inspector to control it. [Unity setup and multiplayer test](unity/Wasdon/README.md)
@@ -178,11 +178,13 @@ See `examples/README.md` for the full list.
 
 ### In Unity
 
-Copy `unity/Wasdon/` into your project's `Assets/` folder and create a
-**Wasdon Assembly Program Asset**
-(`Create > VRChat > Udon > Wasdon Assembly Program Asset`). It sizes the
-Udon heap from the program; the stock Udon Assembly Program Asset only fits
-programs of up to 512 heap slots (`docs/spec_heap_size.md`).
+Drop a `.wasm` into `Assets/` and assign the imported program to an
+UdonBehaviour. Add an optional sibling `<name>.udon_meta.json` for translation
+metadata. **Assets → Create → Wasdon** can also link a module or a
+`wasdon.json` project anywhere on disk. Project assets delegate Debug and
+Release builds to the selected language pack and rebuild when a reported
+dependency changes. **Tools → Wasdon → Create Example Objects** adds the
+packaged examples, including the interactive Julia gallery. [Unity guide](unity/Wasdon/README.md)
 
 ## Layout
 

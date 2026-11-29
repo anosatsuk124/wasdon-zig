@@ -81,10 +81,68 @@ namespace Wasdon
                     Id = id,
                     Name = newline > 0 ? text.Substring(0, newline).Trim() : id,
                     Source = newline >= 0 ? text.Substring(newline + 1) : "(" + file + ".source.txt is missing)",
-                    Program = AssetDatabase.LoadAssetAtPath<WasdonProgramAsset>(path),
+                    Program = AssetDatabase.LoadAssetAtPath<WasdonProgramAsset>(ProjectVersion(id)) ?? AssetDatabase.LoadAssetAtPath<WasdonProgramAsset>(path),
                 };
             }
             return lanes.Values.OrderBy(l => l.Id == "reference" ? 1 : 0).ThenBy(l => l.Id, StringComparer.Ordinal).ToList();
+        }
+
+        private static string ProjectVersion(string id) => "Assets/Wasdon Generated/Julia/" + id + "/Program.asset";
+
+        internal static void DrawJuliaProjectButton(WasdonProgramAsset asset)
+        {
+            string path = AssetDatabase.GetAssetPath(asset);
+            if (Path.GetDirectoryName(path)?.Replace('\\', '/') != ExamplesFolder + "/Julia" ||
+                !asset.name.StartsWith("julia-", StringComparison.Ordinal) || asset.name == "julia-reference") return;
+            if (!GUILayout.Button("Create editable Julia lane from installed pack…")) return;
+            try { Selection.activeObject = CreateJuliaProject(asset.name.Substring("julia-".Length)); }
+            catch (Exception e) { Debug.LogError(e.Message, asset); EditorUtility.DisplayDialog("Julia project", e.Message, "OK"); }
+        }
+
+        public static WasdonProgramAsset CreateJuliaProject(string id)
+        {
+            // doctor resolves bundled, local and ZIP-installed packs the same way as build.
+            var languages = JsonUtility.FromJson<WasdonSdk.LanguageList>(WasdonSdk.Run("doctor", "--json")).languages;
+            var pack = languages?.FirstOrDefault(language => language.id == id);
+            if (pack == null) throw new InvalidOperationException("Install the " + id + " language pack in Setup to build this lane.");
+            string assetPath = ProjectVersion(id);
+            var existing = AssetDatabase.LoadAssetAtPath<WasdonProgramAsset>(assetPath);
+            if (existing != null) return existing;
+            string dest = Path.GetDirectoryName(assetPath);
+            if (Directory.Exists(dest)) throw new IOException("A directory already exists at " + dest);
+            Directory.CreateDirectory(WasdonSdk.Root);
+            string stage = Path.Combine(WasdonSdk.Root, "Julia-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(stage);
+            try
+            {
+                CopyJuliaProject(Path.Combine(pack.root, "conformance", "julia"), stage);
+                File.WriteAllText(Path.Combine(stage, "wasdon.json"), "{\"version\":1,\"language\":\"" + id + "\"}");
+                WasdonSdk.Run("language", "bindings", id, "--output", Path.Combine(stage, "bindings"), "--json");
+                Directory.CreateDirectory(Path.GetDirectoryName(dest));
+                Directory.Move(stage, dest);
+            }
+            finally { if (Directory.Exists(stage)) Directory.Delete(stage, true); }
+            AssetDatabase.Refresh(ImportAssetOptions.ForceSynchronousImport);
+            var asset = ScriptableObject.CreateInstance<WasdonProgramAsset>();
+            asset.SetProjectPath(dest);
+            AssetDatabase.CreateAsset(asset, assetPath);
+            asset.RefreshProgram();
+            AssetDatabase.SaveAssets();
+            return asset;
+        }
+
+        private static void CopyJuliaProject(string source, string dest)
+        {
+            foreach (string path in Directory.EnumerateFileSystemEntries(source))
+            {
+                var attrs = File.GetAttributes(path);
+                if ((attrs & FileAttributes.ReparsePoint) != 0) continue;
+                string name = Path.GetFileName(path), target = Path.Combine(dest, name);
+                if ((attrs & FileAttributes.Directory) == 0) { File.Copy(path, target); continue; }
+                if (new[] { "bindings", "target", ".wasdon", "zig-out", ".zig-cache", ".build" }.Contains(name)) continue;
+                Directory.CreateDirectory(target);
+                CopyJuliaProject(path, target);
+            }
         }
 
         /// Build the gallery around its centre. `size` is its extent in metres.

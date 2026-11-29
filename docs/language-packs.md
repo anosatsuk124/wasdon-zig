@@ -208,7 +208,7 @@ A pack with `conformance/julia` can contribute a gallery lane.
 Select individual IDs with `-Dlangpacks=c,rust,zig` or include a development
 pack with `-Dlangpack-dirs=examples/langpacks/cpp`. The step compiles a
 staged project with fresh bindings, checks its Udon assembly and executes
-its exported Julia events before writing a program, display source and
+its exported Julia events before writing the compiled WASM, required sidecar, display source and
 stable Unity GUIDs under `unity/Wasdon/Examples/Julia/`. The reference lane
 ships independently of the installed pack toolchains.
 
@@ -216,8 +216,14 @@ Unity imports a dropped `.wasm` as a Wasdon program with its executable
 serialized as a subasset. The importer passes optional `<stem>.udon_meta.json`
 to the CLI translator, checks the output and reports diagnostics on the
 asset. A regular Wasdon asset can also watch an external module by path.
-For pack projects the asset stores the selected build profile and last
-build time, and passes the profile to the CLI on every rebuild.
+**Assets → Create → Wasdon → Program from Project…** accepts any pack project
+folder, including one outside Unity. The program stores a relative manifest
+path where possible, tracks the pack's reported dependencies, passes the
+selected profile to the CLI on every rebuild, and shows the command, duration,
+timestamp and diagnostics. **Program from WASM file…** selects the imported
+asset or creates a link to an external binary. Package examples preserve
+their old program GUIDs and now reference sibling WASM imports. The Linux
+program still uses a separate local assembly pass.
 
 To run the gallery acceptance test, copy `tools/unity-tests/WasdonGallerySmoke.cs`
 into `Assets/Editor/` in a disposable Worlds project containing the VPM

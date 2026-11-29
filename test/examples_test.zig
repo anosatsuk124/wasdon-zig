@@ -91,14 +91,14 @@ test "the Unity Linux console boots in bounded events and reload starts fresh" {
     try testing.expect(std.mem.startsWith(u8, vm.getVar("bootConsole").?.string, "Linux version "));
 }
 
-test "the Unity assets hold what the translator produces now" {
+test "the Unity assets hold the current example binaries" {
     inline for (.{ "wasm-bench", "udon-orbit", "pi", "mandelbrot", "image-codec", "ragdoll", "blockfall", "bench-zig", "wasi-hello", "sort-bench-zig", "grid-bench" }) |name| {
-        try expectUnityAsset(name, @embedFile("unity/" ++ name ++ ".uasm.txt"));
+        try expectUnityAsset(name, @embedFile("unity/" ++ name ++ ".wasm"));
     }
     const with_rust = comptime fixtures.find("sort-bench-rs") != null;
     if (with_rust) {
-        try expectUnityAsset("sort-bench-rs", @embedFile("unity/sort-bench-rs.uasm.txt"));
-        try expectUnityAsset("grid-bench-rs", @embedFile("unity/grid-bench-rs.uasm.txt"));
+        try expectUnityAsset("sort-bench-rs", @embedFile("unity/sort-bench-rs.wasm"));
+        try expectUnityAsset("grid-bench-rs", @embedFile("unity/grid-bench-rs.wasm"));
     }
     // Every example with an asset is in the list above.
     var with_asset: usize = 0;
@@ -110,21 +110,16 @@ test "every Julia gallery lane is valid Udon Assembly and renders the reference 
     const lanes = @import("build_options").julia_lanes;
     comptime var has_reference = false;
     inline for (lanes) |id| {
-        const text = @embedFile("julia/" ++ id ++ ".uasm.txt");
-        expectJuliaLane(text) catch |e| {
-            std.debug.print("unity/Wasdon/Examples/Julia/julia-{s}.uasm.txt failed: {t}\n", .{ id, e });
-            return e;
-        };
+        const binary = @embedFile("julia/" ++ id ++ ".wasm");
+        const metadata = @embedFile("julia/" ++ id ++ ".json");
+        var fresh: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer fresh.deinit();
+        _ = try wasdon.translateWithMeta(testing.allocator, binary, if (metadata.len == 0) null else metadata, &fresh.writer, .{});
+        try expectJuliaLane(fresh.written());
         if (comptime std.mem.eql(u8, id, "reference")) {
             has_reference = true;
-            const ex = fixtures.find("julia-reference").?;
-            var fresh: std.Io.Writer.Allocating = .init(testing.allocator);
-            defer fresh.deinit();
-            _ = try wasdon.translateWithMeta(testing.allocator, ex.wasm, ex.meta, &fresh.writer, .{});
-            if (!std.mem.eql(u8, text, fresh.written())) {
-                std.debug.print("unity/Wasdon/Examples/Julia/julia-reference.uasm.txt is out of date: run `zig build unity`\n", .{});
-                return error.TestUnexpectedResult;
-            }
+            try expectUnityAsset("julia-reference", binary);
+            try testing.expectEqualStrings(fixtures.find("julia-reference").?.meta.?, metadata);
         }
     }
     // The gallery always has the reference lane.
@@ -150,12 +145,10 @@ fn expectJuliaLane(text: []const u8) !void {
 
 fn expectUnityAsset(name: []const u8, asset: []const u8) !void {
     const ex = fixtures.find(name).?;
-    try testing.expect(fixtures.hasUnityAsset(ex));
-    var fresh: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer fresh.deinit();
-    _ = try wasdon.translateBytes(testing.allocator, ex.wasm, &fresh.writer, .{});
-    if (!std.mem.eql(u8, asset, fresh.written())) {
-        std.debug.print("unity/Wasdon/Examples/{s}.uasm.txt is out of date: run `zig build unity` (add `-Drust` for Rust)\n", .{name});
+    const fresh = try fixtures.packageWasm(testing.allocator, ex.wasm);
+    defer testing.allocator.free(fresh);
+    if (!std.mem.eql(u8, asset, fresh)) {
+        std.debug.print("unity/Wasdon/Examples/{s}.wasm is out of date: run `zig build unity` (add `-Drust` for Rust)\n", .{name});
         return error.TestUnexpectedResult;
     }
 }
