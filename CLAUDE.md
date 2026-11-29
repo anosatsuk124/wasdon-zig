@@ -15,6 +15,7 @@ Read the `docs/` specs before designing or changing any translation logic; the W
 - Run the CLI: `zig build run -- <args>` (`inspect`, `translate`, `check`, `run`)
 - Run all tests: `zig build test` (add `-Drust` to include the Rust examples; needs `cargo` + the `wasm32v1-none` and `wasm32-wasip1` targets. `-Drhai` adds `examples/rhai-bench` and `-Dmruby` adds `examples/mruby-bench`, whole interpreters in Rust and C: run them after any change to `lower.zig` — they are the tests that find miscompilations. `-Dlinux=<path to vmlinux.wasm>` translates and boots a Linux kernel, see `examples/linux`)
 - Build the example modules: `zig build examples`
+- SDK: `zig build test-sdk` (bundled packs' conformance, external packs, skills, catalog; needs each bundled pack's toolchain); `python tools/test_bindings.py zig-out/bin/wasdon` (every extern through every bundled pack); `zig-out/bin/wasdon language conformance <pack dir> --coverage all` for one pack
 - Size / executed-instruction table for every example: `zig build stats` (`-- --profile <example>` for an extern profile)
 - Regenerate the examples' Unity assets: `zig build unity` — required after any change to the translator's output; `zig build test` fails while `unity/Wasdon/Examples/*.uasm.txt` is stale
 - There is no separate lint step; rely on `zig fmt` / the compiler.
@@ -27,7 +28,9 @@ Read the `docs/` specs before designing or changing any translation logic; the W
 - `src/udon/` — Udon Assembly. `asm.zig` builds and writes programs; `program.zig` reads the text back; `check.zig` validates it; `vm.zig` + `externs.zig` execute it; `nodes.zig` is the node list and signature parser. Knows nothing about WASM.
 - `src/translator/` — the lowering. `translate.zig` is module level (what exists, events, init); `lower.zig` lowers function bodies; `callgraph.zig` finds recursion; `liveness.zig` finds the locals live at each call and the ones that are only conditions; `threads.zig` rewrites atomics for the one thread there is; `unroll.zig` gives the first levels of small self-recursive functions copies of their own; `wasi.zig` links host interfaces into a module as WebAssembly — WASI preview 1, and the imports `__udon_meta.imports` binds; `inspect.zig` reports what a module needs.
 - `src/root.zig` — the public library module (`@import("wasdon_zig")`).
-- `src/main.zig` — the CLI; the only place that touches `std.process.Init`/stdio.
+- `src/main.zig` — the CLI; the only place that touches `std.process.Init`/stdio. SDK commands (`language`, `init`, `build`, `nodes`, `skills`, `doctor`) are forwarded to the Python host.
+- `sdk/` — the SDK host the CLI runs for projects and language packs (`host.py`, `registry.py`, `catalog.py`, `conformance.py`, `skills.py`), the conformance expectations and Zig reference programs, the `native`/`text` pack scaffolds, and the bundled packs `sdk/packs/<id>` (Zig, Rust, C). Example packs live in `examples/langpacks/<id>`. All packs are produced with the `wasdon-add-new-wasm-language` skill and must pass `wasdon language conformance --coverage all`; do not hand-edit generated bindings. See `docs/language-packs.md`.
+- `skills/` — the agent skills shipped in the CLI, the VPM package, `npx skills add` and the Claude plugin marketplace (`.claude-plugin/`): `wasdon-worlds` and `wasdon-add-new-wasm-language`. They must work without this repository: keep them self-contained, and keep the copies `tools/test_sdk.py` compares (scripts, installers, reference programs) identical.
 
 Unit tests live next to the code. Integration tests live in `test/`: `fixtures.zig` lists the examples (their WASM binaries are built by `build.zig` and imported by name — nothing generated is copied into `src/`), `examples_test.zig` verifies them, `stats.zig` measures them. `tools/unity_assets.zig` writes the examples' translations to `unity/Wasdon/Examples/`, the one place generated output is checked in.
 
@@ -97,3 +100,4 @@ Rule of thumb: if a file appears only because of *your* tool / editor / OS, it's
 - `docs/spec_heap_size.md` — why programs failed with a heap-size error, and how the size is now computed and applied.
 - `docs/producer_guide.md` — producer-side guide: target features, host imports, sharing state, events, recursion, memory, and the build → translate → check → run pipeline.
 - `docs/benchmarks.md` — the running record of output size and executed-instruction counts per example, including the comparison with UdonSharp.
+- `docs/language-packs.md` — the SDK host, pack protocol (interface version 1), enriched catalog, conformance suite, native scaffold, bundled/example packs, skills distribution and release verification.
