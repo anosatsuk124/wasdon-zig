@@ -548,6 +548,9 @@ pub const Vm = struct {
                 },
                 .push => {
                     if (self.sp == self.stack.len) return self.raise("stack overflow", .{});
+                    // Every operand is a heap address; one past the heap would
+                    // be read by whatever consumes it (found by fuzzing).
+                    if (c.param >= heap.len) return self.raise("PUSH 0x{X:0>8}: address outside the heap of {d} slots", .{ c.param, heap.len });
                     self.stack[self.sp] = c.param;
                     self.sp += 1;
                     pc += 8;
@@ -616,6 +619,7 @@ pub const Vm = struct {
                     pc += 8;
                 },
                 .jump_indirect => {
+                    if (c.param >= heap.len) return self.raise("JUMP_INDIRECT 0x{X:0>8}: address outside the heap of {d} slots", .{ c.param, heap.len });
                     const t = heap[c.param];
                     if (t != .uint32) return self.raise("Cannot retrieve heap variable of type '{s}' as type 'UInt32' (JUMP_INDIRECT on {s})", .{
                         t.typeName(), self.slotName(c.param),

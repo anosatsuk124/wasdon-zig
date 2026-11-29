@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "behaviour": { "syncMode": "manual", "comment": "seed" },
+  "fields": {
+    "score": { "source": { "kind": "global", "name": "score" }, "type": "int", "export": true, "sync": { "enabled": true, "mode": "linear" }, "default": 3 },
+    "tex": { "source": { "kind": "import", "module": "env", "name": "udon.texture", "setter": "udon.set_texture" }, "type": "UnityEngineTexture2D" },
+    "radius": { "source": { "kind": "symbol", "name": "radius" }, "type": "float", "udonName": "_radius", "comment": "m" }
+  },
+  "functions": {
+    "tick": { "source": { "kind": "export", "name": "tick" }, "event": "Update" },
+    "poke": { "source": { "kind": "export", "name": "poke" }, "label": "Poke", "event": "custom", "export": true }
+  },
+  "imports": { "env.write": { "as": "write" }, "env.clock": { "as": "clock" }, "env.*": { "returns": -1 } },
+  "options": {
+    "strict": true,
+    "unknownFieldPolicy": "warn",
+    "unknownFunctionPolicy": "error",
+    "recursion": "stack",
+    "callStackSize": 1024,
+    "recursionUnroll": 3,
+    "memory": { "initialPages": 1, "maxPages": 256, "udonName": "_memory" }
+  }
+}

@@ -13,7 +13,7 @@ Read the `docs/` specs before designing or changing any translation logic; the W
 - Zig is pinned via `mise` (`mise.toml`); `build.zig.zon` requires `minimum_zig_version = "0.16.0"`.
 - Build the CLI: `zig build` → `zig-out/bin/wasdon_zig`
 - Run the CLI: `zig build run -- <args>` (`inspect`, `translate`, `check`, `run`)
-- Run all tests: `zig build test` (add `-Drust` to include the Rust examples; needs `cargo` + the `wasm32v1-none` and `wasm32-wasip1` targets. `-Drhai` adds `examples/rhai-bench` and `-Dmruby` adds `examples/mruby-bench`, whole interpreters in Rust and C: run them after any change to `lower.zig` — they are the tests that find miscompilations. `-Dlinux=<path to vmlinux.wasm>` translates and boots a Linux kernel, see `examples/linux`)
+- Run all tests: `zig build test` (includes the fuzz targets' seed runs; `zig build fuzz --fuzz` fuzzes continuously, see `docs/fuzzing.md`) (add `-Drust` to include the Rust examples; needs `cargo` + the `wasm32v1-none` and `wasm32-wasip1` targets. `-Drhai` adds `examples/rhai-bench` and `-Dmruby` adds `examples/mruby-bench`, whole interpreters in Rust and C: run them after any change to `lower.zig` — they are the tests that find miscompilations. `-Dlinux=<path to vmlinux.wasm>` translates and boots a Linux kernel, see `examples/linux`)
 - Build the example modules: `zig build examples`
 - SDK: `zig build test-sdk` (bundled packs' conformance, external packs, skills, catalog; needs each bundled pack's toolchain); `python tools/test_bindings.py zig-out/bin/wasdon` (every extern through every bundled pack); `zig-out/bin/wasdon language conformance <pack dir> --coverage all` for one pack
 - Size / executed-instruction table for every example: `zig build stats` (`-- --profile <example>` for an extern profile)
@@ -99,5 +99,6 @@ Rule of thumb: if a file appears only because of *your* tool / editor / OS, it's
 - `docs/spec_variable_conversion.md` — naming of every variable the translator emits.
 - `docs/spec_heap_size.md` — why programs failed with a heap-size error, and how the size is now computed and applied.
 - `docs/producer_guide.md` — producer-side guide: target features, host imports, sharing state, events, recursion, memory, and the build → translate → check → run pipeline.
+- `docs/fuzzing.md` — the fuzz and property tests (parsers, checker, emulator, translator vs a reference interpreter), how to run them, how to reproduce a failure, and the bugs they found.
 - `docs/benchmarks.md` — the running record of output size and executed-instruction counts per example, including the comparison with UdonSharp.
 - `docs/language-packs.md` — the SDK host, pack protocol (interface version 1), enriched catalog, conformance suite, native scaffold, bundled/example packs, skills distribution and release verification.

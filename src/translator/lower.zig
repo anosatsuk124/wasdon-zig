@@ -789,6 +789,14 @@ const Lowerer = struct {
             return falls;
         }
         if (falls) try self.moveResults(&c);
+        if (c.results.len != c.types.len) {
+            // Every path that reaches the end stores the values (a branch
+            // copies them, a fall-through moves them), allocating the join
+            // slots. None did: an `if` frame starts out targeted, but both
+            // arms left by br/return, so the end is dead (found by fuzzing).
+            try self.truncate(c.height);
+            return false;
+        }
         try self.truncate(c.height);
         self.bindJoin(c.label);
         try self.pushResults(&c);

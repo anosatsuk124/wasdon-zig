@@ -429,7 +429,10 @@ fn parseLiteral(a: std.mem.Allocator, s: []const u8) ParseError!Literal {
     if (s[0] == '"') return .{ .string = try parseString(a, s) };
     if (s[0] == '\'') {
         if (s.len < 3 or s[s.len - 1] != '\'') return error.SyntaxError;
-        const cp = std.unicode.utf8Decode(s[1 .. s.len - 1]) catch return error.SyntaxError;
+        const bytes = s[1 .. s.len - 1];
+        const len = std.unicode.utf8ByteSequenceLength(bytes[0]) catch return error.SyntaxError;
+        if (len != bytes.len) return error.SyntaxError;
+        const cp = std.unicode.utf8Decode(bytes) catch return error.SyntaxError;
         return .{ .char = cp };
     }
 
@@ -439,7 +442,7 @@ fn parseLiteral(a: std.mem.Allocator, s: []const u8) ParseError!Literal {
         negative = body[0] == '-';
         body = body[1..];
     }
-    if (body.len == 0) return error.SyntaxError;
+    if (body.len == 0 or body[0] == '-' or body[0] == '+') return error.SyntaxError;
     const is_hex = std.mem.startsWith(u8, body, "0x") or std.mem.startsWith(u8, body, "0X");
     if (is_hex) {
         var digits = body[2..];
@@ -450,7 +453,7 @@ fn parseLiteral(a: std.mem.Allocator, s: []const u8) ParseError!Literal {
         // A signed hex literal denotes a bit pattern: 0x80000000 is
         // Int32.MinValue (`docs/udon_specs.md` §4.7).
         const signed: i64 = if (v <= 0xFFFF_FFFF) @as(i32, @bitCast(@as(u32, @intCast(v)))) else @bitCast(v);
-        return .{ .int = if (negative) -signed else signed };
+        return .{ .int = if (negative) std.math.negate(signed) catch return error.SyntaxError else signed };
     }
     const last = body[body.len - 1];
     if (last == 'u' or last == 'U') {
@@ -458,8 +461,8 @@ fn parseLiteral(a: std.mem.Allocator, s: []const u8) ParseError!Literal {
         if (negative) return error.SyntaxError;
         return .{ .uint = v };
     }
-    if (std.fmt.parseInt(i64, body, 10)) |v| {
-        return .{ .int = if (negative) -v else v };
+    if (std.fmt.parseInt(i64, s, 10)) |v| {
+        return .{ .int = v };
     } else |_| {}
     var fbody = body;
     if (last == 'f' or last == 'F') fbody = body[0 .. body.len - 1];
@@ -525,6 +528,11 @@ test "literals" {
     try testing.expectEqual(Literal{ .float = 1.5 }, try parseLiteral(a, "1.5"));
     try testing.expectEqualStrings("a\"b", (try parseLiteral(a, "\"a\\\"b\"")).string);
     try testing.expectError(error.SyntaxError, parseLiteral(a, "12abc"));
+    try testing.expectError(error.SyntaxError, parseLiteral(a, "-0x8000000000000000"));
+    try testing.expectEqual(Literal{ .int = std.math.minInt(i64) }, try parseLiteral(a, "-9223372036854775808"));
+    try testing.expectError(error.SyntaxError, parseLiteral(a, "'ab'"));
+    try testing.expectError(error.SyntaxError, parseLiteral(a, "'abcde'"));
+    try testing.expectEqual(Literal{ .char = 'é' }, try parseLiteral(a, "'é'"));
 }
 
 test "comment marker inside a string is not a comment" {

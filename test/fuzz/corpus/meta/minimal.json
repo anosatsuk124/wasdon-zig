@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "fields": {
+    "playerName": {
+      "source": { "kind": "global", "name": "player_name" },
+      "udonName": "_playerName",
+      "type": "string",
+      "export": true,
+      "sync": { "enabled": true, "mode": "none" }
+    }
+  },
+  "functions": {
+    "start": {
+      "source": { "kind": "export", "name": "on_start" },
+      "label": "_start",
+      "export": true,
+      "event": "Start"
+    }
+  }
+}

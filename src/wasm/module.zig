@@ -99,6 +99,7 @@ fn readVec(
     comptime decodeOne: fn (std.mem.Allocator, *Reader) errors.ParseError!T,
 ) errors.ParseError![]T {
     const n = try leb128.readULEB128(u32, r);
+    if (n > r.remaining()) return error.UnexpectedEof;
     const out = try allocator.alloc(T, n);
     errdefer allocator.free(out);
     for (out) |*slot| slot.* = try decodeOne(allocator, r);
