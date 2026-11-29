@@ -1,0 +1,42 @@
+# A hand-written program: every opcode, typed literals, a loop and externs.
+.data_start
+    .export counter
+    .sync counter, none
+    counter: %SystemInt32, 0
+    limit: %SystemInt32, 3
+    one: %SystemInt32, 1
+    cond: %SystemBoolean, false
+    msg: %SystemString, "hello\n"
+    big: %SystemInt64, null
+    f: %SystemSingle, 1.5
+    ra: %SystemUInt32, 0xFFFFFFFCu
+    self: %UnityEngineGameObject, this
+.data_end
+.code_start
+    .export _start
+    _start:
+        PUSH, msg
+        EXTERN, "UnityEngineDebug.__Log__SystemObject__SystemVoid"
+    loop:
+        PUSH, counter
+        PUSH, one
+        PUSH, counter
+        EXTERN, "SystemInt32.__op_Addition__SystemInt32_SystemInt32__SystemInt32"
+        PUSH, counter
+        PUSH, limit
+        PUSH, cond
+        EXTERN, "SystemInt32.__op_GreaterThanOrEqual__SystemInt32_SystemInt32__SystemBoolean"
+        PUSH, cond
+        JUMP_IF_FALSE, loop
+        NOP
+        ANNOTATION, "done"
+        PUSH, msg
+        POP
+        PUSH, ra
+        PUSH, ra
+        COPY
+        JUMP_INDIRECT, ra
+    .export _interact
+    _interact:
+        JUMP, 0xFFFFFFFC
+.code_end

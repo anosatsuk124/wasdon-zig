@@ -302,6 +302,30 @@ pub const Asm = struct {
         };
     }
 
+    /// True once `bind` placed the label.
+    pub fn isBound(self: *const Asm, l: Label) bool {
+        return l == halt or self.labels.items[l].pos != unbound;
+    }
+
+    /// The first label something refers to (a jump, an address variable or
+    /// an address table) that was never placed, or null. Such a reference
+    /// would make the program jump nowhere; the translator reports it as an
+    /// internal error instead of emitting it (found by fuzzing).
+    pub fn unboundReference(self: *const Asm) ?Label {
+        const bound = struct {
+            fn f(a: *const Asm, l: Label) bool {
+                return l == halt or a.labels.items[l].pos != unbound;
+            }
+        }.f;
+        for (self.code.items) |ins| if (isJump(ins.op) and !bound(self, ins.arg)) return ins.arg;
+        for (self.vars.items) |v| switch (v.init) {
+            .address => |l| if (!bound(self, l)) return l,
+            .address_table => |ls| for (ls) |l| if (!bound(self, l)) return l,
+            else => {},
+        };
+        return null;
+    }
+
     // ---- rendering ----
 
     fn labelAddress(self: *const Asm, addrs: []const u32, l: Label) u32 {

@@ -277,6 +277,33 @@ pub fn build(b: *std.Build) void {
     const stats_run = b.addRunArtifact(stats_exe);
     if (b.args) |args| stats_run.addArgs(args);
     b.step("stats", "Translate and run every example; print size and executed-instruction counts").dependOn(&stats_run.step);
+
+    // ---- fuzzing (docs/fuzzing.md) ----
+    // `zig build test` runs every fuzz target over its seed corpus
+    // (test/fuzz/corpus/) and a fixed number of deterministic inputs.
+    // `zig build fuzz` builds the same tests on their own, safety-checked
+    // and optimized: `zig build fuzz --fuzz` fuzzes them until stopped,
+    // `--fuzz=<iterations>` for a bounded run.
+    const fuzz_seeds = b.addTest(.{
+        .name = "fuzz",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/fuzz/fuzz.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "wasdon_zig", .module = lib_mod }},
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(fuzz_seeds).step);
+    const fuzz_tests = b.addTest(.{
+        .name = "fuzz",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/fuzz/fuzz.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .imports = &.{.{ .name = "wasdon_zig", .module = lib_mod }},
+        }),
+    });
+    b.step("fuzz", "Run the fuzz tests (add --fuzz to fuzz continuously, --fuzz=N for N iterations)").dependOn(&b.addRunArtifact(fuzz_tests).step);
 }
 
 /// The version of a release build: the tag on the checked-out commit

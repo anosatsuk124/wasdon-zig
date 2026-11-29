@@ -37,6 +37,12 @@ pub fn lookup(sig: []const u8) ?Impl {
     return registry.get(sig);
 }
 
+/// Every signature with a native implementation (the fuzz tests call them
+/// with arbitrary arguments).
+pub fn implemented() []const []const u8 {
+    return registry.keys();
+}
+
 fn wrap(comptime f: anytype) Impl {
     const info = @typeInfo(@TypeOf(f)).@"fn";
     const skip: usize = if (info.params.len > 0 and info.params[0].type.? == *Vm) 1 else 0;
@@ -681,6 +687,9 @@ const str = struct {
         return std.mem.trimEnd(u8, s, " \t\r\n\x0b\x0c");
     }
     fn substring1(vm: *Vm, s: []const u8, start: i32) Error![]const u8 {
+        // Range-check before subtracting: a very negative start overflows
+        // `len - start` (found by fuzzing).
+        if (start < 0 or start > s.len) return vm.raise("ArgumentOutOfRangeException: Substring", .{});
         return substring2(vm, s, start, @as(i32, @intCast(s.len)) - start);
     }
     fn format1(vm: *Vm, f: []const u8, a: Value) Error![]const u8 {

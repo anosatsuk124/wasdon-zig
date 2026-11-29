@@ -376,8 +376,12 @@ fn readMemArg(r: *Reader) errors.ParseError!MemArg {
     return .{ .@"align" = a, .offset = o };
 }
 
+/// Deepest block/loop/if nesting the decoder accepts.
+pub const max_nesting = 1024;
+
 fn readBrTable(allocator: std.mem.Allocator, r: *Reader) errors.ParseError!BrTable {
     const n = try leb128.readULEB128(u32, r);
+    if (n > r.remaining()) return error.UnexpectedEof;
     const labels = try allocator.alloc(u32, n);
     errdefer allocator.free(labels);
     for (labels) |*l| l.* = try leb128.readULEB128(u32, r);
@@ -389,6 +393,10 @@ fn readBrTable(allocator: std.mem.Allocator, r: *Reader) errors.ParseError!BrTab
 /// recursively decodes the nested body until the matching `end` (0x0B), or
 /// until `else` (0x05) for the `if`-then branch.
 pub fn decodeInstruction(allocator: std.mem.Allocator, r: *Reader) errors.ParseError!Instruction {
+    return decodeAtDepth(allocator, r, 0);
+}
+
+fn decodeAtDepth(allocator: std.mem.Allocator, r: *Reader, depth: usize) errors.ParseError!Instruction {
     const op = try r.readByte();
 
     // 0x05 (else) and 0x0B (end) are terminators; they must never appear as
@@ -473,20 +481,20 @@ pub fn decodeInstruction(allocator: std.mem.Allocator, r: *Reader) errors.ParseE
                 },
                 .block => {
                     const bt = try types.decodeBlockType(r);
-                    const body = try decodeInstrSequenceUntil(allocator, r, .end_only);
+                    const body = try decodeInstrSequenceUntil(allocator, r, .end_only, depth + 1);
                     return @unionInit(Instruction, s.tag, Block{ .bt = bt, .body = body.instrs });
                 },
                 .loop => {
                     const bt = try types.decodeBlockType(r);
-                    const body = try decodeInstrSequenceUntil(allocator, r, .end_only);
+                    const body = try decodeInstrSequenceUntil(allocator, r, .end_only, depth + 1);
                     return @unionInit(Instruction, s.tag, Block{ .bt = bt, .body = body.instrs });
                 },
                 .if_ => {
                     const bt = try types.decodeBlockType(r);
-                    const then_seq = try decodeInstrSequenceUntil(allocator, r, .end_or_else);
+                    const then_seq = try decodeInstrSequenceUntil(allocator, r, .end_or_else, depth + 1);
                     var else_body: ?[]const Instruction = null;
                     if (then_seq.terminator == .else_) {
-                        const else_seq = try decodeInstrSequenceUntil(allocator, r, .end_only);
+                        const else_seq = try decodeInstrSequenceUntil(allocator, r, .end_only, depth + 1);
                         else_body = else_seq.instrs;
                     }
                     return @unionInit(Instruction, s.tag, If{
@@ -512,7 +520,11 @@ fn decodeInstrSequenceUntil(
     allocator: std.mem.Allocator,
     r: *Reader,
     allowed: SequenceTerminator,
+    depth: usize,
 ) errors.ParseError!DecodedSequence {
+    // Real modules nest deeply (the Linux kernel: 226 blocks); the limit only
+    // keeps hostile input from exhausting the decoder's native stack.
+    if (depth > max_nesting) return error.NestingTooDeep;
     var list: std.ArrayList(Instruction) = .empty;
     errdefer list.deinit(allocator);
 
@@ -527,14 +539,14 @@ fn decodeInstrSequenceUntil(
             _ = try r.readByte();
             return .{ .instrs = try list.toOwnedSlice(allocator), .terminator = .else_ };
         }
-        const inst = try decodeInstruction(allocator, r);
+        const inst = try decodeAtDepth(allocator, r, depth);
         try list.append(allocator, inst);
     }
 }
 
 /// Decode an `expr` — an instruction sequence terminated by `end` (0x0B).
 pub fn decodeExpr(allocator: std.mem.Allocator, r: *Reader) errors.ParseError![]const Instruction {
-    const seq = try decodeInstrSequenceUntil(allocator, r, .end_only);
+    const seq = try decodeInstrSequenceUntil(allocator, r, .end_only, 0);
     return seq.instrs;
 }
 

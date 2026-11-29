@@ -376,6 +376,16 @@ pub const Translator = struct {
         try self.emitTrampolines();
         try self.emitEvents();
         try self.emitRuntime();
+        // A function returns `.direct` to the label after its one call site.
+        // Reachability counts calls the lowering then skips as dead code (after
+        // br, br_table, return), so that label can stay unplaced; nothing can
+        // return there at run time (found by fuzzing, docs/fuzzing.md).
+        for (self.funcs) |*f| if (f.import == null and f.reachable and f.ret == .direct and !self.a.isBound(f.ret_label)) {
+            self.a.bind(f.ret_label);
+            try self.a.jump(udon.asm_.halt);
+        };
+        if (self.a.unboundReference()) |l|
+            return self.fail(error.Unsupported, "internal error: label {d} is referenced but never placed", .{l});
         if (self.options.optimize) try self.a.optimize();
     }
 
@@ -1182,6 +1192,7 @@ pub const Translator = struct {
         }
         if (self.empty_segment) |sym| try a.call("SystemByteArray.__ctor__SystemInt32__SystemByteArray", &.{ c0, sym });
 
+        const global_inits = try self.prepareGlobalInits();
         if (self.pool_sym != null or self.pooled.items.len != 0) {
             const pool = try self.poolSym();
             const text = try encodeBase64(self.arena(), self.pool_bytes.items);
@@ -1244,7 +1255,7 @@ pub const Translator = struct {
             }
         }
 
-        try self.emitGlobalInits();
+        for (global_inits) |copy| try a.copy(copy.src, copy.dst);
 
         if (self.mod.start) |s| {
             const f = &self.funcs[s];
@@ -1281,7 +1292,11 @@ pub const Translator = struct {
         return if (std.mem.eql(u8, sf.type_name, "SystemSingle")) .f32 else .i32;
     }
 
-    fn emitGlobalInits(self: *Translator) Error!void {
+    const GlobalInit = struct { src: Sym, dst: Sym };
+
+    // Register constants used only by globals before serializing the pool.
+    fn prepareGlobalInits(self: *Translator) Error![]const GlobalInit {
+        var copies: std.ArrayList(GlobalInit) = .empty;
         const n_imp = self.globals.len - self.mod.globals.len;
         for (self.mod.globals, 0..) |g, def| {
             const dst = self.globals[n_imp + def];
@@ -1294,8 +1309,9 @@ pub const Translator = struct {
                 .global_get => |gi| if (gi < self.globals.len) self.globals[gi].sym else return self.fail(error.Invalid, "global initializer reads global {d}, which does not exist", .{gi}),
                 else => return self.fail(error.Unsupported, "global {d} has a non-constant initializer", .{def}),
             };
-            if (src) |s| try self.a.copy(s, dst.sym);
+            if (src) |s| try copies.append(self.arena(), .{ .src = s, .dst = dst.sym });
         }
+        return copies.items;
     }
 
     fn encodeBase64(a: std.mem.Allocator, bytes: []const u8) ![]const u8 {

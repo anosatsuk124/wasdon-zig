@@ -1751,6 +1751,23 @@ test "unreachable functions are not translated" {
 //  Globals and constants
 // ----------------------------------------------------------------------
 
+test "constant pool includes values used only to initialize globals" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var mod = try simpleModule(arena.allocator(), &.{ .f32, .i64, .f64 }, &.{}, &.{});
+    mod.globals = &.{
+        .{ .ty = .{ .valtype = .f32, .mut = .mutable }, .init = &.{.{ .f32_const = 0.1 }} },
+        .{ .ty = .{ .valtype = .i64, .mut = .mutable }, .init = &.{.{ .i64_const = 42 }} },
+        .{ .ty = .{ .valtype = .f64, .mut = .mutable }, .init = &.{.{ .f64_const = -0.0 }} },
+    };
+    var p = try load(mod, null);
+    defer p.deinit();
+    try testing.expect(try p.vm.runEvent("run"));
+    try testing.expectEqual(@as(f32, 0.1), p.global("__G__g0").single);
+    try testing.expectEqual(@as(i64, 42), p.global("__G__g1").int64);
+    try testing.expectEqual(@as(u64, @bitCast(@as(f64, -0.0))), bitsOf(p.global("__G__g2")));
+}
+
 test "64-bit and float constants and global initializers are exact" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
