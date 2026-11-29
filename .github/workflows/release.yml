@@ -22,12 +22,20 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - uses: jdx/mise-action@v2
-      - uses: astral-sh/setup-uv@v6
+      - uses: jdx/mise-action@v5
+      - uses: astral-sh/setup-uv@v10
+      # The packs install their pinned compilers into the per-user toolchain cache
+      # (`wasdon language setup`); keep it between runs.
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.local/share/wasdon/toolchains
+            ~/AppData/Local/wasdon/toolchains
+          key: wasdon-toolchains-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('sdk/packs/*/wasdon-language.*', 'sdk/packs/*/lang/toolchain.py') }}
       - name: Install producer targets and portable Python
         run: |
           mise bin-paths zig >> "$GITHUB_PATH"
@@ -58,7 +66,7 @@ jobs:
           runtime="$(uv run --no-project --managed-python --python 3.12.13 python -c 'import sys; print(sys.base_prefix)')"
           python tools/release.py binary --runtime "$runtime" --output dist
           python tools/test_install.py dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: wasdon-${{ matrix.platform }}
           path: dist/
@@ -74,8 +82,8 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           pattern: wasdon-*
           path: dist
