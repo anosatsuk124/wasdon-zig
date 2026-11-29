@@ -1,23 +1,22 @@
 {
-  "id": "rust",
-  "displayName": "Rust",
-  "version": "0.1.0",
-  "interfaceVersion": 1,
-  "template": "template",
   "commands": {
-    "doctor": [
-      "pack.py"
-    ],
-    "setup": [
-      "pack.py"
-    ],
     "bindings": [
       "pack.py"
     ],
     "build": [
       "pack.py"
+    ],
+    "doctor": [
+      "pack.py"
+    ],
+    "setup": [
+      "pack.py"
     ]
   },
+  "displayName": "Rust",
+  "id": "rust",
+  "interfaceVersion": 1,
+  "template": "template",
   "test": {
     "events": [
       "_start"
@@ -25,5 +24,6 @@
     "logs": [
       "[info] Hello from Wasdon"
     ]
-  }
+  },
+  "version": "0.2.0"
 }

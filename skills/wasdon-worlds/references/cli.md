@@ -1,0 +1,56 @@
+# wasdon CLI reference
+
+Every SDK command accepts `--json` (one JSON document on stdout; errors as
+`{"error": …}` on stderr with exit status 1) and `--registry <dir>` (the
+directory whose `wasdon.lock.json` lists added packs; default: the nearest
+ancestor that has one).
+
+## Installation and agents
+
+| command | does |
+|---|---|
+| `wasdon version` | prints the CLI version |
+| `wasdon doctor [--json]` | executable, SDK directory, Python, node catalog version, packs, project, skill status |
+| `wasdon skills list` | skills bundled with this CLI |
+| `wasdon skills install [--agent claude\|agents\|all] [--project DIR] [--global] [--force]` | copies the skills into `.claude/skills/` (Claude Code) and/or `.agents/skills/` (Codex, Cursor, Gemini CLI, …) of the Unity/git project, or of your home with `--global`; edited files are kept unless `--force` |
+
+## Projects
+
+| command | does |
+|---|---|
+| `wasdon init [DIR] --lang ID` | new project from the pack's starter, with generated `bindings/` |
+| `wasdon build [PROJECT] [--output DIR]` | compile with the pack, translate (`--strict`), check; prints `wasm`, `assembly`, `metadata`, `dependencies`; outputs are content-addressed under `PROJECT/.wasdon/build` |
+
+## Language packs
+
+| command | does |
+|---|---|
+| `wasdon language list` | bundled (`source: bundled`), local (`local`) and pinned ZIP (`zip`) packs |
+| `wasdon language add PATH\|URL` | register a pack directory or a ZIP URL (pins version + SHA-256 in `wasdon.lock.json`; commit it, ignore `.wasdon/`) |
+| `wasdon language doctor\|setup ID\|DIR` | toolchain status / install |
+| `wasdon language bindings ID\|DIR --output DIR` | regenerate a bindings package |
+| `wasdon language validate ID\|DIR` | quick check: bindings, starter, switch, abi, julia |
+| `wasdon language conformance ID\|DIR [--case …] [--coverage N\|all\|0]` | the full acceptance suite for pack authors |
+| `wasdon language new ID [--output DIR] [--template native\|text]` | scaffold a new pack (see the add-language skill) |
+
+## Udon API discovery
+
+| command | does |
+|---|---|
+| `wasdon nodes search TEXT [--lang ID] [--limit N]` | substring search over externs, types and events; with a pack, its declaration per extern |
+| `wasdon nodes show NAME [--lang ID]` | one node by exact name, with ports |
+| `wasdon nodes types [TEXT]` | Udon types: full and short names, value vs handle |
+| `wasdon nodes events [TEXT]` | standard events: label (`_onPlayerJoined`) and argument variables (`onPlayerJoinedPlayer`) |
+| `wasdon nodes catalog [--raw] [--output FILE]` | the entire catalog as JSON, or the raw `udon_nodes.txt` rows |
+
+## Translator, checker, emulator
+
+| command | does |
+|---|---|
+| `wasdon inspect MODULE.wasm [--meta FILE]` | size, imports, everything the translator does not support |
+| `wasdon translate MODULE.wasm [-o OUT.uasm] [--meta FILE] [--strict] [--stats]` | WebAssembly → Udon Assembly |
+| `wasdon check PROGRAM.uasm` | Udon Assembly rules, node list, heap size (must be 0 errors) |
+| `wasdon run PROGRAM.uasm [--events "_start,_interact*3,_update*60"] [--profile [N]] [--quiet] [--max-steps N]` | run events in the Udon VM emulator; logs, instruction and extern counts |
+
+Modules built for WASI preview 1 (`wasm32-wasi`, `wasm32-wasip1`) translate
+as they are: stdout lines become `Debug.Log`.

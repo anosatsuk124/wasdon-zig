@@ -74,7 +74,8 @@ pub fn build(b: *std.Build) void {
 
     // ---- CLI ----
     const build_options = b.addOptions();
-    build_options.addOption([]const u8, "version", b.option([]const u8, "version", "Version the CLI reports (release tag without v)") orelse "0.0.0-dev");
+    const version = b.option([]const u8, "version", "Version the CLI reports (default: the checked-out vX.Y.Z tag, else 0.0.0-dev)") orelse tagVersion(b);
+    build_options.addOption([]const u8, "version", version);
     const exe = b.addExecutable(.{
         .name = "wasdon_zig",
         .root_module = b.createModule(.{
@@ -88,6 +89,8 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(exe);
     b.getInstallStep().dependOn(&b.addInstallBinFile(exe.getEmittedBin(), if (target.result.os.tag == .windows) "wasdon.exe" else "wasdon").step);
     b.installDirectory(.{ .source_dir = b.path("sdk"), .install_dir = .prefix, .install_subdir = "share/wasdon", .exclude_extensions = &.{".pyc"} });
+    const version_file = b.addWriteFiles().add("VERSION", b.fmt("{s}\n", .{version}));
+    b.getInstallStep().dependOn(&b.addInstallFileWithDir(version_file, .prefix, "share/wasdon/VERSION").step);
     b.installDirectory(.{ .source_dir = b.path("skills"), .install_dir = .prefix, .install_subdir = "share/wasdon/skills" });
     const run_cmd = b.addSystemCommand(&.{b.getInstallPath(.bin, if (target.result.os.tag == .windows) "wasdon.exe" else "wasdon")});
     run_cmd.step.dependOn(b.getInstallStep());
@@ -274,4 +277,13 @@ pub fn build(b: *std.Build) void {
     const stats_run = b.addRunArtifact(stats_exe);
     if (b.args) |args| stats_run.addArgs(args);
     b.step("stats", "Translate and run every example; print size and executed-instruction counts").dependOn(&stats_run.step);
+}
+
+/// The version of a release build: the tag on the checked-out commit
+/// (`v0.3.0` -> `0.3.0`), so tagged CI builds report their release.
+fn tagVersion(b: *std.Build) []const u8 {
+    var code: u8 = 0;
+    const out = b.runAllowFail(&.{ "git", "-C", b.build_root.path orelse ".", "describe", "--tags", "--exact-match", "--match", "v[0-9]*" }, &code, .ignore) catch return "0.0.0-dev";
+    const tag = std.mem.trim(u8, out, " \r\n");
+    return if (tag.len > 1 and tag[0] == 'v') tag[1..] else "0.0.0-dev";
 }

@@ -103,7 +103,9 @@ def case_bindings(host, core, pack, root, bindings_dir, *_):
     if not any(bindings_dir.iterdir()):
         raise CaseFailure("bindings generate wrote nothing to the output directory")
     sample = host.catalog(core, "UnityEngineTransform.__get_position", 0)
-    calls = host.invoke(pack, "bindings", mode="describe", **sample).get("calls")
+    full = host.catalog(core)
+    calls = host.invoke(pack, "bindings", mode="describe",
+                        **dict(sample, types=full["types"], events=full["events"])).get("calls")
     names = [n["name"] for n in sample["nodes"] if n["kind"] == "extern"]
     if not isinstance(calls, dict) or any(not isinstance(calls.get(n), str) or not calls.get(n) for n in names):
         raise CaseFailure("bindings describe must map every extern name to a declaration string")
@@ -167,6 +169,8 @@ def case_coverage(host, core, pack, root, bindings_dir, coverage, shard):
     for first in range(0, len(nodes), shard):
         part = nodes[first:first + shard]
         project = stage_project(host, core, pack, pack.template, root, f"probe-{first}", bindings_dir)
+        # The probe declares no fields or events of the starter.
+        (project / "wasdon.meta.json").unlink(missing_ok=True)
         request = dict(data, nodes=part, projectDir=str(project))
         host.invoke(pack, "bindings", mode="probe", **request)
         result = build(host, core, pack, project, root)

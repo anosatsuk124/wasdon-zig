@@ -1,113 +1,202 @@
-# Wasdon language packs
+# Language packs, the SDK host and the agent skills
 
-Create a working pack in a directory outside the SDK checkout.
+The `wasdon` executable is two programs. The Zig binary translates, checks
+and runs Udon Assembly (`translate`, `inspect`, `check`, `run`, and the
+hidden `node-catalog`, `node-list`, `switch-test`, `version`). Every other
+command — projects, packs, the node catalog, skills — is the Python **SDK
+host** in `sdk/`, which the binary starts as
+`python host.py <exe> <command> …`. Release archives bundle a relocatable
+CPython; source builds use `python3` (3.11+).
 
-```sh
-wasdon language new my-lang
-wasdon language validate ./my-lang
-wasdon language add ./my-lang
-wasdon init World --lang my-lang
-wasdon build World --json
-wasdon nodes search GetComponent --lang my-lang --json
+```
+sdk/
+  host.py            command line, projects, build pipeline
+  registry.py        pack manifest (interface version 1), wasdon.lock.json, ZIP distribution
+  catalog.py         the enriched node catalog (below)
+  conformance.py     `wasdon language conformance`
+  skills.py          `wasdon skills install`, managed copies
+  conformance/       expected.json (the CLI-owned expectations) and reference/ programs
+  scaffold/native/   `wasdon language new` (default): the binding-generator framework
+  scaffold/text/     `--template text`: a tiny working language for protocol tests
+  packs/<id>/        bundled packs (Zig, Rust, C)
+skills/
+  wasdon-worlds/                    build worlds with an installed pack
+  wasdon-add-new-wasm-language/     add a language using only the skill and the CLI
+examples/langpacks/<id>/            example packs (C++, Swift, Go, Faust)
 ```
 
-The scaffold implements a small text language. Its template's `message.txt`
-becomes a WASM module whose `_start` event logs the text. Change the compiler
-and generator in `pack.py`, or point the manifest at your own executables.
-Validation generates fresh bindings, builds a clean project, checks the
-assembly, runs the named events, and matches whole emulator log lines.
+`zig build` installs `sdk/` to `share/wasdon/`, the skills to
+`share/wasdon/skills/`, and the version to `share/wasdon/VERSION`. The
+version is `-Dversion=…`, else the `vX.Y.Z` tag on the checked-out commit,
+else `0.0.0-dev`.
 
-## Manifest and installation
+## The protocol
 
-`wasdon-language.json` declares `id`, `displayName`, a semantic `version`,
-`interfaceVersion: 1`, a `template` directory, the four `commands`, and a
-`test` with `events` and `logs`. Each command is an argument array. Its first
-element names a pack-relative executable or Python script. Further elements
-are literal arguments. Hooks run with the pack as working directory.
-Releases include a Python interpreter for Python hooks.
+A pack is a directory with `wasdon-language.json` (`id`, `displayName`,
+semantic `version`, `interfaceVersion: 1`, `template`, the four
+`commands`, and `test` with `events`, `logs` and optional `switch: false`).
+Each action runs the command's argv (a pack-relative executable or `.py`
+script) with the pack as working directory and the environment variables
+`WASDON_SDK` and `WASDON_CLI`. The request is one JSON object on stdin
+(`interfaceVersion`, `action`, `language`, `packRoot`, …) and the reply one
+JSON object on stdout with `interfaceVersion: 1`, or `error`.
 
-Run `language add` from the consumer project. Directories remain live, so an
-author can edit the generator or compiler and run validation immediately. A
-ZIP can contain the pack at its root or in one enclosing directory. Adding
-its URL records the version and SHA-256 in `wasdon.lock.json`. Commit this
-lock. The CLI restores missing distributions from the pinned URL and digest.
-Ignore the `.wasdon/` cache in version control. The nearest ancestor lock is
-used for nested projects. `--registry <directory>` selects a registry explicitly.
-Installed pack commands execute with the current user's permissions.
-
-## Interface version 1
-
-Read one UTF-8 JSON object from stdin. Write one JSON object with
-`interfaceVersion: 1` to stdout. Send diagnostics to stderr. A nonzero exit
-or a response with an `error` string fails the operation. Every request
-contains `interfaceVersion`, `action`, `language` and absolute `packRoot`.
-
-| Action | Additional request fields | Response fields |
+| action | request | reply |
 |---|---|---|
-| `doctor` | | `ready` boolean and toolchain details |
-| `setup` | | Setup status. Project creation checks `doctor` again after setup. |
-| `bindings` | `mode`, `abi`, `sdkVersion`, parsed `nodes`, and absolute `outputDir` for generation | In `generate` mode write a usable package into the output directory. In `describe` mode return `calls`, a map of exact node names to language declarations or call expressions. |
-| `build` | Absolute `projectDir` and temporary `outputDir` | `wasm` and optional `metadata` are paths relative to the output directory. `dependencies` lists the source and dependency files, relative to the project or absolute. |
+| `doctor` | | `ready`, details |
+| `setup` | | as doctor, after installing |
+| `bindings` `generate` | catalog + `outputDir` | writes the package |
+| `bindings` `describe` | catalog (possibly filtered) | `calls`: node name → declaration |
+| `bindings` `probe` | catalog subset + `projectDir` | rewrites the project to call every given extern |
+| `build` | `projectDir`, `outputDir` | `wasm`, optional `metadata`, `dependencies` |
 
-The host publishes checked output only after successful conversion. A build
-response can refer to external dependencies, including compiler inputs outside
-the Unity Assets directory. Unity watches those paths. The metadata file
-uses the ordinary `__udon_meta` JSON schema. [Fields, events and synchronization](spec_udonmeta_conversion.md)
+The host translates the module with `--strict` (and `--meta` when metadata
+was returned), checks the assembly, and publishes `program.wasm`,
+`program.uasm` and `metadata.json` under the SHA-256 of the three inputs.
+`build.json` records the latest result; Unity watches the dependencies.
+`probe` was added for the coverage case; packs written before it fail only
+that case.
 
-## Bindings and types
+The skill's `references/protocol.md` is the author-facing version of this
+section and must stay consistent with it.
 
-`docs/udon_nodes.txt` records the Worlds SDK version and one ordinally sorted
-row per node. Each row contains its name and tab-separated
-`direction:name:type` ports in VM order. Unity's **Tools → Wasdon → Export SDK
-Node Definitions** regenerates the file. In batch mode set `WASDON_NODE_OUTPUT`
-and invoke `Wasdon.WasdonNodeExporter.Export`. Rebuild the CLI after exporting.
+## The `wasdon.v1` ABI
 
-For `wasdon.v1`, import each extern by its exact node name from module
-`wasdon.v1`. Use the supplied ports in order. `role` identifies receivers,
-arguments, hidden generic type arguments and the result. `wasm` gives its
-WASM type and `passing` is `value`, `handle`, or `cell`. The result becomes the
-WASM return value. The SDK describes both C# `ref` and `out` ports as
-`in_out`. Supply a managed one-element array of the indicated element type.
-Wasdon reads element zero before the call and writes its new value back
-afterwards. This also works for value types such as `UnityEngineRaycastHit`.
+Externs are imported from module `wasdon.v1` by exact node name, with the
+node's receiver/argument/generic ports as parameters in VM order and the
+result port as the return value. `value` ports are numbers (`SystemBoolean`
+as 0/1, narrow and unsigned integers as `i32`/`i64` bits), `handle` ports
+are opaque `i32` heap references, and a `cell` port (C# `ref`/`out`) is a
+handle to a one-element managed array whose element zero Wasdon copies in
+before and out after the call. Strings are handles, made from UTF-8 memory
+with `udon.static` `SystemString.__Copy__SystemString__SystemString`
+(pointer, length). A generic method's hidden `SystemType` is an explicit
+handle. Udon variables are imports from `wasdon.field` declared in
+`__udon_meta` (`docs/spec_udonmeta_conversion.md`); the field with
+`udonName` `__G__memory` is linear memory as a `byte[]`. The author-facing,
+normative text is `skills/wasdon-add-new-wasm-language/references/abi.md`;
+the translator side is `docs/spec_host_import_conversion.md`.
 
-String inputs are managed handles in this ABI. The standard library's
-string helper converts UTF-8 bytes to a handle. Pass an actual `SystemType`
-handle for a generic port. For example, the transform's `GetType` result can
-be used with `GameObject.GetComponent<T>`. Store long-lived handles in bound
-Udon fields. [Host import conventions](spec_host_import_conversion.md)
+## The catalog
 
-Each release includes a Rust crate, a Zig package (module `wasdon`) and
-`wasdon.h` in the respective pack's `bindings/` directory. To regenerate
-one separately, run `wasdon language bindings rust --output ./bindings`.
-The CLI bundles the agent skill at `share/wasdon/skills/wasdon-worlds`. The
-VPM ZIP carries the same source at `Skills~/wasdon-worlds/SKILL.md`. When
-Unity opens the project, it installs the skill in `.agents/skills/wasdon-worlds`.
-Unity updates its own unmodified copy when the VPM package changes.
+`node-catalog` (Zig) lists every node of `docs/udon_nodes.txt` with its
+ports: name, Udon type, direction, `role` (`receiver`, `argument`,
+`generic`, `result`, `event`), WASM type and `passing` (`value`, `handle`,
+`cell`). `sdk/catalog.py` adds, for every extern, `owner`, `method`,
+`member` (`method`, `getter`, `setter`, `constructor`, `operator`),
+`property`, `static`, `generic`, `params`, `result`, a globally unique
+`symbol`, and `memberName`, unique among the owner's members: the method
+name when it is not overloaded, else `method_<argTypes>`, `method_void`,
+`method_T…` for generic overloads, with the result type appended where that
+is still ambiguous. `types` gives each Udon type a `short` name (namespace
+removed when unique), its WASM type, `passing` and array `element`;
+`events` gives each standard event its label and argument variables
+(`onPlayerJoinedPlayer`). A filtered query enriches the full list first, so
+names do not depend on the filter.
+
+Commands: `nodes search`, `nodes show`, `nodes types`, `nodes events`,
+`nodes catalog [--raw]`.
+
+## Conformance
+
+`wasdon language conformance <pack> [--case …] [--coverage N|all|0]`
+stages each project like `wasdon init` (copy, fresh `bindings/`,
+`wasdon.json`) in a temporary directory and checks expectations that live
+in the CLI:
+
+| case | passes when |
+|---|---|
+| `bindings` | generate writes files; describe maps every extern |
+| `template` | the starter builds and logs the manifest's lines |
+| `switch` | `switch-test`: owner toggles, a late joiner receives the synced state and `_onDeserialization` applies it, ownership moves and returns, `target` follows on both VMs |
+| `abi` | `conformance/abi` logs exactly `expected.json`'s 14 lines for `_start,_interact,_interact,Ping` (string handles, `ToString`, recursion, a cell, `f32`/`f64`/`i64` values, fields with setters, a synced bool, `SendCustomEvent` to itself) |
+| `julia` | `conformance/julia` logs `julia 064x064 iter=032 fnv=0xb24c8a2f` and exports `Load`, `Step`, `Run`, `Read`, `SelfTest` |
+| `coverage` | probe programs, one per shard, call the sampled externs through the raw bindings; every one appears as an `EXTERN` in the translated program (`--coverage all` covers all 33,291) |
+
+`wasdon language validate` runs `bindings`, `template`, `switch` (unless
+`test.switch` is false) and `abi`/`julia` when present. The reference
+programs in `sdk/conformance/reference/` are written against the bare ABI
+in Zig; `tools/test_sdk.py` keeps the skill's copies identical. The Julia
+kernel is Q12 fixed point in `i32` with truncating division, so every
+language produces the same bytes; the reference executes 2,782,187 Udon
+instructions (639,576 EXTERNs) for `SelfTest` at `-OReleaseSmall`.
+
+## The native scaffold
+
+`wasdon language new <id>` copies `sdk/scaffold/native`: `pack.py` and
+`wasdon_pack/` (protocol dispatch, a `Catalog`/`Node`/`Port`/`Type` model,
+naming helpers `sanitize`, `escape`, `snake_case`, `unique`, and toolchain
+helpers `which` — which skips mise/asdf shims, since builds run in
+temporary directories where a shim finds no version — `install_archive`,
+`download` with SHA-256, `depfile_inputs`, `project_inputs`) are complete;
+the author writes `lang/toolchain.py`, `lang/bindings.py`, `lang/build.py`,
+`library/`, `template/` and the two conformance programs. The build wrapper
+returns `wasdon.meta.json` automatically and lists every project file as a
+dependency.
+
+## Bundled and example packs
+
+The bundled Zig, Rust and C packs and the example C++, Swift, Go and Faust
+packs were each written by an agent in an isolated directory that could
+not read this repository, from only the `wasdon-add-new-wasm-language`
+skill and a CLI built from this tree, and each passes
+`wasdon language conformance --coverage all`. Releases prebuild every
+bundled pack's `bindings/` (`tools/release.py binary`). Example packs are
+registered with `wasdon language add examples/langpacks/<id>`.
+
+## Installation, lock and distribution
+
+`wasdon language add <dir>` records a relative path in `wasdon.lock.json`
+(edits take effect immediately); a ZIP URL is pinned by version and
+SHA-256 and restored from that digest into `.wasdon/packs`. Commit the
+lock; ignore `.wasdon/`. The nearest ancestor lock is the registry;
+`--registry` overrides. Bundled ids cannot be added. Pack commands run with
+the user's permissions.
+
+## Agent skills
+
+The CLI bundles the skills at `share/wasdon/skills/`. `wasdon skills install
+[--agent claude|agents|all] [--global] [--force]` copies them into
+`.claude/skills/` (Claude Code) and `.agents/skills/` (Codex, Cursor, Gemini
+CLI and the other agents of the `skills` CLI) of the enclosing Unity or git
+project, recording what it wrote in `.wasdon-managed.json`; later installs
+update files nobody edited and keep edited ones. The Unity package installs
+the same folders when the project opens. Other routes: `npx skills add
+anosatsuk124/wasdon-zig` (the `skills` CLI finds `skills/*/SKILL.md`) and
+the Claude Code plugin marketplace in `.claude-plugin/marketplace.json`
+(`/plugin install wasdon --marketplace anosatsuk124/wasdon-zig`). The
+`skills` CLI has no dependency field, so each skill names the other in its
+text and both scripts folders carry the same CLI locator.
+
+`scripts/wasdon` (POSIX) and `scripts/wasdon.ps1` find the CLI —
+`$WASDON_CLI`, the Unity project's `Library/Wasdon/cli-path.txt` and
+`Library/Wasdon/SDK`, PATH, the installer's default prefix — and run it.
+`--install` runs the bundled copy of the release installer (SHA-256
+verified), into `Library/Wasdon/SDK` at the VPM package's version inside a
+Unity project. Nothing downloads without `--install` or
+`WASDON_AUTO_INSTALL=1`. The installers are copies of
+`unity/Wasdon/Tools~/install.*`; `tools/test_sdk.py` checks that they match.
+
+## Node list maintenance
+
+`docs/udon_nodes.txt` records the Worlds SDK version and one ordinally
+sorted row per node. Unity's **Tools → Wasdon → Export SDK Node
+Definitions** regenerates it (batch mode: set `WASDON_NODE_OUTPUT` and call
+`Wasdon.WasdonNodeExporter.Export`). Rebuild the CLI afterwards.
 
 ## Release verification
 
-Pull requests build all four native archives. A pushed `vX.Y.Z` tag publishes
-the verified archives, per-platform SHA-256 files, shell and PowerShell
-installers, the VPM ZIP, `vpm.json` and `SHA256SUMS` to GitHub Releases.
-Stable releases share a single VPM repository URL. The listing retains prior
-package versions. Prerelease tags create prereleases.
-
-`zig build test-sdk` exercises all packs including directory and ZIP installs,
-dependency reporting and build recovery. It runs each shared-switch template in
-two emulated VMs and checks ownership changes, serialization and late-join state.
-`python tools/test_bindings.py zig-out/bin/wasdon` compiles and translates
-every SDK extern call in shards for each official language.
+Pull requests build the four native archives. A pushed `vX.Y.Z` tag
+publishes them with per-platform SHA-256 files, the installers, the VPM ZIP,
+`vpm.json` and `SHA256SUMS`. `zig build test-sdk` runs `tools/test_sdk.py`:
+the full conformance suite of every bundled pack (coverage sampled),
+dependency reporting, an external directory and ZIP pack, skills install
+and the catalog commands. `python tools/test_bindings.py zig-out/bin/wasdon`
+runs the coverage case with all externs for every bundled pack.
 
 For the Unity acceptance test, use a disposable Worlds 3.10.6 project, install
-the VPM package, run `wasdon language new fourth` outside the project and
-register its directory in the project root. Copy
-`tools/unity-tests/WasdonSdkSmoke.cs` to `Assets/Editor`. Set `WASDON_CLI` to
-the installed executable and `WASDON_PROBE_DIR` to the absolute
-`tools/unity-tests` directory. Run the Editor with `-batchmode -nographics
--projectPath <project> -executeMethod WasdonSdkSmoke.Run`. The test enters
-Play Mode, verifies actual generic results and physics write-backs, exercises
-rebuild failure and recovery, then exits with the test status.
-To include Unity's release installer, serve the matching CLI archive and its
-`.sha256` over HTTP, set `WASDON_RELEASE_BASE` to that directory's URL, and
-point `WASDON_CLI` to the executable under the project's `Library/Wasdon/SDK/bin`.
+the VPM package, run `wasdon language new fourth --template text` outside the
+project and register its directory in the project root. Copy
+`tools/unity-tests/WasdonSdkSmoke.cs` to `Assets/Editor`, set `WASDON_CLI`
+and `WASDON_PROBE_DIR`, and run the Editor with `-batchmode -nographics
+-projectPath <project> -executeMethod WasdonSdkSmoke.Run`.

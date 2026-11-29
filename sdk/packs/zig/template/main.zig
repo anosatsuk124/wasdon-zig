@@ -1,32 +1,38 @@
 const w = @import("wasdon");
-const gameObject = w.field(i32, "gameObject");
-const behaviour = w.field(i32, "behaviour");
-const target = w.field(i32, "target");
-const switchOn = w.field(i32, "switchOn");
-const setSwitch = w.setter(i32, "set_switchOn");
+
+const B = w.Behaviour(.manual, .{
+    .gameObject = w.Field{ .T = w.GameObject, .initial = .this },
+    .behaviour = w.Field{ .T = w.Self, .initial = .this },
+    .target = w.Field{ .T = w.GameObject, .public = true },
+    .switchOn = w.Field{ .T = bool, .public = true, .writable = true, .sync = .none },
+    .onPlayerJoinedPlayer = w.Field{ .T = w.types.VRCSDKBaseVRCPlayerApi },
+}, .{ ._start = start, ._interact = interact, ._onDeserialization = deserialize, ._onPlayerJoined = joined });
+comptime {
+    B.install();
+}
 
 fn apply() void {
-    const object = target();
-    if (w.raw.VRCSDKBaseUtilities_IsValid__SystemObject__SystemBoolean(object) != 0)
-        w.raw.UnityEngineGameObject_SetActive__SystemBoolean__SystemVoid(object, switchOn());
+    const target = B.field("target").get();
+    if (target.isValid()) target.setActive(B.field("switchOn").get());
 }
-export fn _start() void {
+fn start() callconv(.c) void {
     w.log("Hello from Wasdon");
     apply();
 }
-export fn _interact() void {
-    w.takeOwnership(gameObject());
-    if (w.raw.VRCSDKBaseNetworking_IsOwner__UnityEngineGameObject__SystemBoolean(gameObject()) != 0) {
-        setSwitch(@intFromBool(switchOn() == 0));
+fn interact() callconv(.c) void {
+    const go = B.field("gameObject").get();
+    w.takeOwnership(go);
+    if (w.isOwner(go)) {
+        const state = B.field("switchOn");
+        state.set(!state.get());
         apply();
-        w.serialize(behaviour());
+        w.requestSerialization(B.field("behaviour").get());
     }
 }
-export fn _onDeserialization() void {
+fn deserialize() callconv(.c) void {
     apply();
 }
-export fn _onPlayerJoined() void {
-    const player = w.field(i32, "onPlayerJoinedPlayer")();
-    if (w.raw.VRCSDKBaseUtilities_IsValid__SystemObject__SystemBoolean(player) != 0)
-        w.raw.UnityEngineDebug_Log__SystemObject__SystemVoid(w.raw.VRCSDKBaseVRCPlayerApi_get_displayName__SystemString(player));
+fn joined() callconv(.c) void {
+    const player = B.field("onPlayerJoinedPlayer").get();
+    if (player.isValid()) w.log(player.get_displayName());
 }

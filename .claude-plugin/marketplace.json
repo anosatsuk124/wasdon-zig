@@ -1,0 +1,19 @@
+{
+  "name": "wasdon",
+  "owner": {"name": "anosatsuk124", "url": "https://github.com/anosatsuk124"},
+  "metadata": {
+    "description": "Wasdon: WebAssembly to VRChat Udon. Agent skills for building worlds and adding languages."
+  },
+  "plugins": [
+    {
+      "name": "wasdon",
+      "source": "./",
+      "strict": false,
+      "description": "Skills to build VRChat worlds in any WebAssembly language with the wasdon CLI (wasdon-worlds) and to add new languages as packs (wasdon-add-new-wasm-language).",
+      "license": "MIT",
+      "homepage": "https://github.com/anosatsuk124/wasdon-zig",
+      "keywords": ["vrchat", "udon", "webassembly", "wasm", "unity"],
+      "skills": ["./skills/wasdon-worlds", "./skills/wasdon-add-new-wasm-language"]
+    }
+  ]
+}
