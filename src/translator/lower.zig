@@ -1955,10 +1955,17 @@ const Lowerer = struct {
         if (addr.kind == .mem) try self.loadNow(&addr);
         const n = try self.t.constI32(size);
         if (v.kind == .mem and v.load.?.size >= size and !self.t.options.disable.memory_copies) {
-            // Loaded only to be stored: copy the bytes within memory.
-            const src = try self.loadAddress(&v);
+            // Loaded only to be stored: copy the bytes within memory. The
+            // load's address is released after the copy, not by
+            // `loadAddress`: adding the store's offset to an address the
+            // store does not own (a global, a hoisted loop invariant)
+            // takes a new temporary, which must not be the one that still
+            // holds the source address.
+            var base = v.address();
+            const src = try self.effectiveAddress(&base, v.offset);
             const dst = try self.effectiveAddress(&addr, m.offset);
             try self.a.call(block_copy, &.{ mem.sym, src, mem.sym, dst, n });
+            try self.release(base);
             return self.release(addr);
         }
         const sa = try self.effectiveAddress(&addr, m.offset);

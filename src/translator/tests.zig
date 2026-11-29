@@ -818,6 +818,43 @@ test "a loaded value stored straight back is a copy within memory" {
     }
 }
 
+test "a copy to a global address plus an offset keeps its source address" {
+    // The load's address is a temporary the load frees when the copy takes
+    // it; the store's address is a global, so adding the store's offset
+    // needs a temporary of its own, which must not be that one. Fuzzing
+    // found it with a hoisted loop invariant in place of the global
+    // (docs/fuzzing.md).
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const m0 = wasm.instruction.MemArg{ .@"align" = 0, .offset = 0 };
+    const m15 = wasm.instruction.MemArg{ .@"align" = 0, .offset = 15 };
+    const body = [_]I{
+        // Source bytes at 41..48.
+        .{ .i32_const = 41 },
+        .{ .i64_const = @bitCast(@as(u64, 0xF8E7_D6C5_B4A3_9281)) },
+        .{ .i64_store = m0 },
+        .{ .i32_const = 41 },
+        .{ .local_set = 0 },
+        // Destination 80 + 15.
+        .{ .i32_const = 80 },
+        .{ .global_set = 2 },
+        .{ .global_get = 2 },
+        // Source address computed into a temporary.
+        .{ .local_get = 0 },
+        .{ .i32_const = 0xFF },
+        .i32_and,
+        .{ .i64_load = m0 },
+        .{ .i64_store = m15 },
+        .{ .i32_const = 95 },
+        .{ .i64_load = m0 },
+        .{ .global_set = 0 },
+    };
+    var p = try runBody(a, &body, &.{.{ .count = 1, .ty = .i32 }});
+    defer p.deinit();
+    try testing.expectEqual(0xF8E7_D6C5_B4A3_9281, bitsOf(p.global("__G__g0")));
+}
+
 test "a byte in memory is tested without being loaded" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

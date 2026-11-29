@@ -843,6 +843,37 @@ test "unknown Unity members go to the generic object model" {
     try testing.expectEqual([4]f32{ 1.5, 2, 1.5, 0 }, r.vm.host.transform.get("position").?.vec.v);
 }
 
+test "an array Get pushed without its index raises instead of reading past the arguments" {
+    // Found by `zig build fuzz --fuzz` (docs/fuzzing.md): the static form
+    // of an instance method takes as many arguments as it has parameters,
+    // so the array stood where the receiver goes and there was no index.
+    const prog = try testing.allocator.create(Program);
+    defer testing.allocator.destroy(prog);
+    prog.* = try program.parse(testing.allocator,
+        \\.data_start
+        \\    n: %SystemInt32, 2
+        \\    arr: %SystemStringArray, null
+        \\    out: %SystemString, null
+        \\.data_end
+        \\.code_start
+        \\    .export go
+        \\    go:
+        \\        PUSH, n
+        \\        PUSH, arr
+        \\        EXTERN, "SystemStringArray.__ctor__SystemInt32__SystemStringArray"
+        \\        PUSH, arr
+        \\        PUSH, out
+        \\        EXTERN, "SystemStringArray.__Get__SystemInt32__SystemString"
+        \\        JUMP, 0xFFFFFFFC
+        \\.code_end
+    , null);
+    defer prog.deinit();
+    const vm = try Vm.init(testing.allocator, prog, .{});
+    defer vm.deinit();
+    try testing.expectError(error.UdonFault, vm.runEvent("go"));
+    try testing.expect(vm.halted);
+}
+
 test "step limit stops runaway loops" {
     const prog = try testing.allocator.create(Program);
     defer testing.allocator.destroy(prog);

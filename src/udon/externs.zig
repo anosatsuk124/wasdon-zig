@@ -1324,7 +1324,7 @@ pub fn dynamicCall(vm: *Vm, r: *const vm_mod.Resolved, args: []const u32) Error!
         }
         if (in.len >= 1) {
             const arr = try vm.get(*Array, in[0]);
-            if (std.mem.eql(u8, m, "Get") or (std.mem.eql(u8, m, "GetValue") and in.len == 2)) {
+            if ((std.mem.eql(u8, m, "Get") or std.mem.eql(u8, m, "GetValue")) and in.len == 2) {
                 vm.heap[ret_idx.?] = try arrayGet(vm, arr, try vm.get(i32, in[1]));
                 return;
             }

@@ -64,6 +64,17 @@ const Failure = union(enum) {
     fn sameKind(a: Failure, b: Failure) bool {
         return std.meta.activeTag(a) == std.meta.activeTag(b);
     }
+
+    fn describe(f: Failure, w: *std.Io.Writer) !void {
+        switch (f) {
+            .translate => |m| try w.print("translation failed: {s}\n", .{m}),
+            .parse => |m| try w.print("the translation does not parse: {s}\n", .{m}),
+            .check => |m| try w.print("udon.check findings: {s}\n", .{m}),
+            .fault => |m| try w.print("the Udon program faulted: {s}\n", .{m}),
+            .hang => try w.writeAll("the Udon program did not finish (step limit)\n"),
+            .mismatch => |m| try w.print("result differs from the reference: {s}\n", .{m}),
+        }
+    }
 };
 
 /// Translate and run `bytes`; null when it computes `want`. Messages are
@@ -131,14 +142,7 @@ pub fn runOne(a: Allocator, bytes: []const u8, want: gen.Outcome, exported: []co
             continue;
         };
         const expected = want.globals[eg.index];
-        const bits: ?u64 = switch (v) {
-            .int32 => |x| if (eg.ty == .i32) @as(u32, @bitCast(x)) else null,
-            .int64 => |x| if (eg.ty == .i64) @bitCast(x) else null,
-            .single => |x| if (eg.ty == .f32) @as(u32, @bitCast(x)) else null,
-            .double => |x| if (eg.ty == .f64) @bitCast(x) else null,
-            else => null,
-        };
-        const b = bits orelse {
+        const b = globalBits(v, eg.ty) orelse {
             try w.print("{s} holds a {s}, expected {t}; ", .{ name, v.typeName(), eg.ty });
             continue;
         };
@@ -147,6 +151,17 @@ pub fn runOne(a: Allocator, bytes: []const u8, want: gen.Outcome, exported: []co
     }
     if (msg.written().len != 0) return .{ .mismatch = msg.written() };
     return null;
+}
+
+/// The bits of an exported global's slot, if it holds the global's type.
+fn globalBits(v: udon.vm.Value, ty: gen.Ty) ?u64 {
+    return switch (v) {
+        .int32 => |x| if (ty == .i32) @as(u32, @bitCast(x)) else null,
+        .int64 => |x| if (ty == .i64) @bitCast(x) else null,
+        .single => |x| if (ty == .f32) @as(u32, @bitCast(x)) else null,
+        .double => |x| if (ty == .f64) @bitCast(x) else null,
+        else => null,
+    };
 }
 
 fn isNan(t: gen.Ty, bits: u64) bool {
@@ -236,14 +251,7 @@ fn report(a: Allocator, mod: *const gen.Module, mask: *gen.Mask, cfg: Config, fi
     var text: std.Io.Writer.Allocating = .init(a);
     const w = &text.writer;
     try w.writeAll("\n==== translator differential fuzzing: failure ====\n");
-    switch (failure) {
-        .translate => |m| try w.print("translation failed: {s}\n", .{m}),
-        .parse => |m| try w.print("the translation does not parse: {s}\n", .{m}),
-        .check => |m| try w.print("udon.check findings: {s}\n", .{m}),
-        .fault => |m| try w.print("the Udon program faulted: {s}\n", .{m}),
-        .hang => try w.writeAll("the Udon program did not finish (step limit)\n"),
-        .mismatch => |m| try w.print("result differs from the reference: {s}\n", .{m}),
-    }
+    try failure.describe(w);
     try w.writeAll("configuration: ");
     try cfg.describe(w);
     try w.writeAll("\npasses with:");
@@ -318,6 +326,67 @@ test "regression: a self-call after br_table, unrolled, leaves no unplaced label
     try std.testing.expect(findings.ok());
     const vm = try udon.vm.Vm.init(arena.allocator(), &prog, .{});
     try std.testing.expect(try vm.runEvent("_start"));
+}
+
+/// What `bytes` computes translated with every optimization off. A saved
+/// reproducer keeps the module but not the generated program the
+/// reference interpreter evaluates, so the translator's plainest lowering
+/// stands in for it; the caller checks that it does what the module says.
+fn plainOutcome(a: Allocator, bytes: []const u8, exported: []const ExportedGlobal) !gen.Outcome {
+    const gpa = std.testing.allocator;
+    const mod = try wasm.parseModule(a, bytes);
+    var disable: translator.Disable = .{};
+    inline for (@typeInfo(translator.Disable).@"struct".fields) |f| @field(disable, f.name) = true;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    _ = try translator.translate(gpa, mod, null, &out.writer, .{ .strict = true, .optimize = false, .disable = disable });
+    var prog = try udon.program.parse(gpa, out.written(), null);
+    defer prog.deinit();
+    var findings = try udon.check.check(gpa, &prog);
+    defer findings.deinit();
+    try std.testing.expect(findings.ok());
+    const vm = try udon.vm.Vm.init(gpa, &prog, .{});
+    defer vm.deinit();
+    try std.testing.expect(try vm.runEvent("_start"));
+    const globals = try a.alloc(u64, mod.globals.len);
+    @memset(globals, 0);
+    for (exported) |eg| {
+        var name_buf: [32]u8 = undefined;
+        const name = std.fmt.bufPrint(&name_buf, "__G__g{d}", .{eg.index}) catch unreachable;
+        globals[eg.index] = globalBits(vm.getVar(name).?, eg.ty).?;
+    }
+    return .{ .memory = try a.dupe(u8, vm.getVar("__G__memory").?.array.bytes), .globals = globals, .steps = fuel };
+}
+
+test "regression: a load copied by a store to a hoisted address keeps its source address" {
+    // Found by `zig build fuzz --fuzz` (docs/fuzzing.md): in a loop, the
+    // address of `i64.store offset=15` is `local & 0`, hoisted as a loop
+    // invariant, and the value is a pending `i64.load` from address 0, so
+    // the pair becomes one memory copy. The store's `+ 15` took the
+    // temporary the load had just freed, which still held the source
+    // address: the copy went from 15 to 15 instead of from 0 to 15.
+    const bytes = @embedFile("corpus/wasm/loop-store-pending-copy.wasm");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const exported = [_]ExportedGlobal{.{ .index = 0, .ty = .f64 }};
+    const want = try plainOutcome(a, bytes, &exported);
+    // What the module does: `_start` stores 0x83 at 15, then the loop
+    // copies the eight zero bytes at 0 over it; `g0` keeps its -16.5.
+    try std.testing.expectEqual(0, want.memory[15]);
+    try std.testing.expectEqual(@as(u64, @bitCast(@as(f64, -16.5))), want.globals[0]);
+    for ([_]Config{
+        .{},
+        // The configuration the fuzzer drew.
+        .{ .unroll = 3, .disable = .{ .liveness = true } },
+    }) |cfg| if (try runOne(a, bytes, want, &exported, cfg)) |failure| {
+        var text: std.Io.Writer.Allocating = .init(a);
+        try cfg.describe(&text.writer);
+        try text.writer.writeAll(": ");
+        try failure.describe(&text.writer);
+        std.debug.print("{s}", .{text.written()});
+        return error.TranslationMismatch;
+    };
 }
 
 test "fuzz: translator agrees with the reference interpreter" {

@@ -77,6 +77,24 @@ optimization, `wasdon translate … --without <name>`.
   is now recognized as dead when no path allocated the join slots
   (`corpus/wasm/if-arms-both-leave.wasm`, regression test in
   `translate_diff.zig`).
+- **A load copied by a store lost its source address.** A store whose
+  value is a pending load of at least its width becomes one
+  `Buffer.BlockCopy` within memory. `storeMem` took the load's address
+  first — `loadAddress` frees the temporary that held it, because the
+  slot stays readable until the next allocation — and then added the
+  store's offset to the destination address. When the store does not own
+  that address (here `local & 0` hoisted out of the loop as an invariant;
+  a global would do the same), the addition takes a new temporary: the
+  one just freed. The copy then went from the destination to itself, and
+  `memory[15]` kept the 0x83 stored before the loop instead of the zeros
+  copied from address 0. The fuzzed program needed `loop_invariants`,
+  `pending_loads` and `memory_copies` together. The copy now releases the
+  load's address temporary only after the `BlockCopy`; no example's
+  output changed
+  (`corpus/wasm/loop-store-pending-copy.wasm`, regression test in
+  `translate_diff.zig` that compares memory with the translation with
+  every optimization off; `test "a copy to a global address plus an
+  offset keeps its source address"` in `src/translator/tests.zig`).
 - **Heap addresses past the heap** in programs the checker never saw: the
   emulator's generic extern path read `heap[address]` for pushed operands,
   and `JUMP_INDIRECT` read its operand slot unchecked. `PUSH` and
@@ -84,6 +102,16 @@ optimization, `wasdon translate … --without <name>`.
   instruction takes its addresses from the stack). `String.Substring(start)` with a very negative `start` overflowed
   while computing the length; it now raises `ArgumentOutOfRangeException`
   first, as .NET does.
+- **An array `Get` without its index** made the emulator read past the
+  pushed arguments. The static form of an instance method takes as many
+  arguments as the method has parameters, so `PUSH arr; PUSH out` before
+  `SystemStringArray.__Get__SystemInt32__SystemString` put the array
+  where the receiver goes and left no index; the generic array path
+  checked the argument count for `GetValue` but not for `Get`. Both now
+  need the array and the index, and anything else falls through to the
+  object model, which raises
+  (`test "an array Get pushed without its index raises instead of reading
+  past the arguments"` in `src/udon/vm.zig`).
 - **Udon Assembly literals**: a character literal with several characters
   was accepted, `-0x8000000000000000` overflowed while negating, and the
   smallest `Int64` written in decimal was rejected. All three are fixed
