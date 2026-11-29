@@ -19,8 +19,10 @@ Requirements for the module (the skill's references/abi.md explains each):
 from wasdon_pack import Build, run, depfile_inputs  # noqa: F401
 
 
-def build(project, out, pack):
+def build(project, out, pack, profile="release"):
     # TODO(lang): compile `project` sources plus project/bindings into out / "program.wasm".
+    # `profile` is "release" (optimize for Udon: fewest instructions) or "debug" (fast builds,
+    # debug assertions); map it to the compiler's own profiles (cargo --release, -OReleaseSmall, -Oz / -O0 …).
     # Return Build("program.wasm", dependencies=[headers or libraries outside the project]).
     # If you generate __udon_meta yourself (macros), write it to out / "metadata.json" and
     # return Build("program.wasm", metadata="metadata.json"); otherwise project/wasdon.meta.json is used.

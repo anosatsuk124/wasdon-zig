@@ -9,8 +9,9 @@ turns that into calls of the functions in `lang/`:
     lang.bindings.generate(catalog, out)   -> None (writes the bindings package)
     lang.bindings.describe(node, catalog)  -> str  (one declaration or call)
     lang.bindings.probe(catalog, project)  -> None (writes a source calling every node)
-    lang.build.build(project, out, pack)   -> Build(...)
+    lang.build.build(project, out, pack[, profile]) -> Build(...)
 """
+import inspect
 import json
 from pathlib import Path
 import shutil
@@ -68,7 +69,11 @@ def handle(request, lang):
         raise ValueError(f"unknown bindings mode {mode!r}")
     if action == "build":
         project, out = Path(request["projectDir"]), Path(request["outputDir"])
-        result = lang.build.build(project, out, pack)
+        # `profile` ("release" or "debug") reaches packs whose build() takes it.
+        options = {}
+        if "profile" in inspect.signature(lang.build.build).parameters:
+            options["profile"] = request.get("profile", "release")
+        result = lang.build.build(project, out, pack, **options)
         if not isinstance(result, Build):
             raise TypeError("lang.build.build must return wasdon_pack.Build")
         wasm = result.wasm if result.wasm.is_absolute() else out / result.wasm

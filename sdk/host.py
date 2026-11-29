@@ -135,11 +135,14 @@ def get_pack(sdk, registry, ident):
     return languages[ident][0]
 
 
-def build(core, pack, project, output, registry):
+PROFILES = ("release", "debug")
+
+
+def build(core, pack, project, output, registry, profile="release"):
     output.mkdir(parents=True, exist_ok=True)
     with locked(output / "build.lock"), tempfile.TemporaryDirectory(dir=output) as tmp:
         stage = Path(tmp)
-        reply = invoke(pack, "build", projectDir=str(project), outputDir=str(stage))
+        reply = invoke(pack, "build", projectDir=str(project), outputDir=str(stage), profile=profile)
         wasm = member(stage, reply["wasm"])
         meta = reply.get("metadata")
         source_paths = reply["dependencies"]
@@ -169,8 +172,8 @@ def build(core, pack, project, output, registry):
             if meta is not None:
                 shutil.copyfile(meta_args[1], artifact / "metadata.json")
             artifact.rename(final)
-        result = dict(language=pack.id, wasm=str(final / "program.wasm"), assembly=str(final / "program.uasm"),
-                      dependencies=sorted(map(str, dependencies)))
+        result = dict(language=pack.id, profile=profile, wasm=str(final / "program.wasm"),
+                      assembly=str(final / "program.uasm"), dependencies=sorted(map(str, dependencies)))
         if meta is not None:
             result["metadata"] = str(final / "metadata.json")
         save_json(output / "build.json", result)
@@ -275,6 +278,8 @@ def parser():
     compile_cmd = sub(commands, "build", "Build WASM, translate and check Udon Assembly")
     compile_cmd.add_argument("project", nargs="?", type=Path, default=Path("."))
     compile_cmd.add_argument("--output", type=Path)
+    compile_cmd.add_argument("--profile", choices=PROFILES, default="release",
+                             help="optimization profile passed to the pack (default: release)")
 
     nodes = commands.add_parser("nodes").add_subparsers(dest="action", required=True)
     search = sub(nodes, "search", "Find SDK nodes and their language-specific declarations")
@@ -332,7 +337,7 @@ def dispatch(core, sdk, args):
         if config["version"] != VERSION:
             raise PackError(f"Unsupported project version at {start / PROJECT}")
         return build(core, get_pack(sdk, registry, config["language"]), start,
-                     (args.output or start / ".wasdon" / "build").resolve(), registry)
+                     (args.output or start / ".wasdon" / "build").resolve(), registry, args.profile)
     # nodes
     if args.action == "catalog":
         text = execute([core, "node-list"]) if args.raw else json.dumps(catalog(core), indent=None if args.json else 1)

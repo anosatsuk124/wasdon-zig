@@ -42,7 +42,14 @@ has `interfaceVersion` (1), `action`, `language` (the id) and `packRoot`
 | `bindings`, `mode: "generate"` | the catalog (`abi`, `sdkVersion`, `nodes`, `types`, `events`) and `outputDir` | write the bindings package into `outputDir`; reply e.g. `{"count": 33291}` |
 | `bindings`, `mode: "describe"` | the catalog with `nodes` filtered to the matching ones (`types` and `events` complete) | `{"calls": {"<node name>": "<declaration or call>"}}` for every extern node in the request |
 | `bindings`, `mode: "probe"` | the catalog subset in `nodes`, `projectDir` | rewrite the project's sources so the module calls every given extern; reply `{}` |
-| `build` | `projectDir`, `outputDir` (temporary) | `wasm` (path relative to outputDir), optional `metadata` (relative), `dependencies` (paths of every input file, absolute or project-relative) |
+| `build` | `projectDir`, `outputDir` (temporary), `profile` (`release` default, or `debug`) | `wasm` (path relative to outputDir), optional `metadata` (relative), `dependencies` (paths of every input file, absolute or project-relative) |
+
+`profile` comes from `wasdon build --profile` and the Unity program asset's
+Debug/Release setting; map it onto the language's own build profiles
+(`cargo build` vs `cargo build --release`, `-O0` vs `-Oz`). The scaffold
+passes it to `lang.build.build(..., profile=…)` when that function has a
+`profile` parameter. Use the language's package manager when it has one
+(Cargo, SwiftPM, Go modules) so users can depend on ordinary libraries.
 
 The CLI then translates the module (`--strict`, with the metadata if given),
 checks the assembly and publishes `program.wasm`, `program.uasm` and
