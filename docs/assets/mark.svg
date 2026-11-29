@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200" width="200" height="200" role="img" aria-labelledby="title desc">
+<title id="title">Wasdon</title>
+<desc id="desc">A cyan square turns through violet cross sections into an amber ring.</desc>
+<rect width="200" height="200" rx="28" fill="#0C0B12"/>
+<g transform="translate(16 31)"><g stroke-linejoin="round">
+<g transform="matrix(.72 -.38 0 1 42 57)" fill="#0C0B12" stroke="#67E8F9"><rect x="-38" y="-38" width="76" height="76" rx="1" stroke-width="7" vector-effect="non-scaling-stroke"/></g>
+<g transform="matrix(.72 -.38 0 1 64 65)" fill="#0C0B12" stroke="#83B8ED"><rect x="-38" y="-38" width="76" height="76" rx="8" stroke-width="4" vector-effect="non-scaling-stroke"/></g>
+<g transform="matrix(.72 -.38 0 1 84 72)" fill="#0C0B12" stroke="#B59AFF"><rect x="-38" y="-38" width="76" height="76" rx="17" stroke-width="5" vector-effect="non-scaling-stroke"/></g>
+<g transform="matrix(.72 -.38 0 1 104 79)" fill="#0C0B12" stroke="#CA9BC7"><rect x="-38" y="-38" width="76" height="76" rx="28" stroke-width="3" vector-effect="non-scaling-stroke"/></g>
+<g transform="matrix(.72 -.38 0 1 124 86)" fill="#0C0B12" stroke="#FFBE69"><rect x="-38" y="-38" width="76" height="76" rx="38" stroke-width="7" vector-effect="non-scaling-stroke"/></g>
+<ellipse cx="0" cy="0" rx="18" ry="18" transform="matrix(.72 -.38 0 1 124 86)" fill="none" stroke="#FFBE69" stroke-width="3"/>
+</g></g>
+</svg>
