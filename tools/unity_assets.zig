@@ -12,7 +12,7 @@ const program_asset_script = "db8885294ebd4dce1bbd53442e33630b";
 
 const usage =
     \\usage: unity_assets <unity/Wasdon/Examples directory>
-    \\         [--cli <wasdon> --packs-root <sdk/packs> --scratch=<dir>
+    \\         [--cli <wasdon> --packs-root <sdk/packs>
     \\          [--langpacks <id,id,…|all>] [--langpack-dirs <dir,dir,…>]]
     \\
 ;
@@ -24,7 +24,6 @@ const Options = struct {
     packs_root: ?[]const u8 = null,
     langpacks: ?[]const u8 = null,
     langpack_dirs: ?[]const u8 = null,
-    scratch: ?[]const u8 = null,
 };
 
 pub fn main(init: std.process.Init) !u8 {
@@ -86,10 +85,6 @@ fn parseArgs(args: []const [:0]const u8) ?Options {
         const a: []const u8 = args[i];
         if (std.mem.eql(u8, a, "--check-lanes")) {
             options.check_lanes = true;
-            continue;
-        }
-        if (std.mem.startsWith(u8, a, "--scratch=")) {
-            options.scratch = a["--scratch=".len..];
             continue;
         }
         if (i + 1 == args.len) return null;
@@ -185,7 +180,6 @@ const ignored_dirs = [_][]const u8{ ".wasdon", "target", ".zig-cache", "zig-out"
 fn buildPackLanes(init: std.process.Init, arena: std.mem.Allocator, options: Options, julia: []const u8) !usize {
     const io = init.io;
     const cli = options.cli orelse return error.MissingCli;
-    const scratch = options.scratch orelse return error.MissingScratch;
     var packs: std.ArrayList(Pack) = .empty;
     if (options.langpacks) |list| {
         const root = options.packs_root orelse return error.MissingPacksRoot;
@@ -210,12 +204,20 @@ fn buildPackLanes(init: std.process.Init, arena: std.mem.Allocator, options: Opt
         std.debug.print("no language pack with a conformance/julia project was found\n", .{});
         return error.NoPacks;
     }
+    // Stand-alone pack projects must not inherit this repository's Cargo
+    // workspace (or comparable toolchain settings) from a parent directory.
+    const temporary = init.environ_map.get("TMPDIR") orelse init.environ_map.get("TEMP") orelse "/tmp";
+    var nonce: [16]u8 = undefined;
+    io.random(&nonce);
+    const subdir = try std.fmt.allocPrint(arena, "wasdon-julia-{x}", .{&nonce});
+    const scratch = try std.fs.path.join(arena, &.{ temporary, subdir });
+    try std.Io.Dir.cwd().createDir(io, scratch, .default_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, scratch) catch {};
     // The CLI resolves packs it does not bundle through a language lock.
     const share = std.fs.path.dirname(std.fs.path.dirname(cli) orelse ".") orelse ".";
     for (packs.items) |pack| {
         std.debug.print("julia-{s}: building {s}/conformance/julia\n", .{ pack.id, pack.dir });
         const stage = try std.fs.path.join(arena, &.{ scratch, pack.id });
-        std.Io.Dir.cwd().deleteTree(io, stage) catch {};
         const project = try std.fs.path.join(arena, &.{ stage, "julia" });
         const source_dir = try std.fs.path.join(arena, &.{ pack.dir, "conformance", "julia" });
         try copyTree(io, arena, source_dir, project);

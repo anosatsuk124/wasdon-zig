@@ -176,6 +176,19 @@ public static class WasdonGallerySmoke
             {
                 var asset = AssetDatabase.LoadAssetAtPath<WasdonProgramAsset>("Assets/GalleryProfile/Program.asset") ??
                             WasdonSetup.Create(language, "GalleryProfile");
+                bool cargo = Environment.GetEnvironmentVariable("WASDON_TEST_CARGO") == "1";
+                if (cargo)
+                {
+                    string folder = Path.GetDirectoryName(asset.ProjectPath);
+                    string manifest = Path.Combine(folder, "Cargo.toml");
+                    string toml = File.ReadAllText(manifest);
+                    if (!toml.Contains("[dependencies.libm]"))
+                        File.WriteAllText(manifest, toml + "\n[dependencies.libm]\nversion = \"=0.2.16\"\n");
+                    string main = Path.Combine(folder, "main.rs");
+                    string source = File.ReadAllText(main);
+                    if (!source.Contains("libm::sqrtf"))
+                        File.WriteAllText(main, source + "\n#[no_mangle]\npub extern \"C\" fn CrateDependency() { if libm::sqrtf(2.0) > 1.0 { log(\"libm\"); } }\n");
+                }
                 foreach (var profile in new[] { WasdonProgramAsset.Profile.Debug, WasdonProgramAsset.Profile.Release })
                 {
                     asset.BuildProfile = profile;
@@ -183,6 +196,7 @@ public static class WasdonGallerySmoke
                     Check(asset.BuildSucceeded && !string.IsNullOrEmpty(asset.LastBuildUtc), profile + " failed: " + asset.BuildError);
                     Debug.Log("WASDON_GALLERY " + language + " profile=" + profile + " built=" + asset.LastBuildUtc);
                 }
+                if (cargo) Debug.Log("WASDON_GALLERY Cargo compiled crates.io libm in Debug and Release");
             }
             Check(EditorSceneManager.SaveScene(UnityEngine.SceneManagement.SceneManager.GetActiveScene(), "Assets/GalleryVerification.unity"), "Cannot save test scene");
             SessionState.SetBool(Pending, true);

@@ -311,7 +311,7 @@ pub fn build(b: *std.Build) void {
             run.addArgs(&.{ "--packs-root", b.pathFromRoot("sdk/packs") });
             if (langpacks) |list| run.addArgs(&.{ "--langpacks", list });
             if (langpack_dirs) |list| run.addArgs(&.{ "--langpack-dirs", list });
-            run.addPrefixedDirectoryArg("--scratch=", b.tmpPath());
+            run.has_side_effects = true;
         }
     }
     b.step("unity", "Regenerate the examples' Unity assets in unity/Wasdon/Examples/ (-Dlangpacks adds Julia gallery lanes)").dependOn(&unity_run.step);

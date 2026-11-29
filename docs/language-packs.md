@@ -206,7 +206,8 @@ and `WASDON_PROBE_DIR`, and run the Editor with `-batchmode -nographics
 A pack with `conformance/julia` can contribute a gallery lane.
 `zig build unity -Dlangpacks=all` builds every available bundled lane.
 Select individual IDs with `-Dlangpacks=c,rust,zig` or include a development
-pack with `-Dlangpack-dirs=examples/langpacks/cpp`. The step compiles a
+pack with `-Dlangpack-dirs=examples/langpacks/cpp`. Use
+`zig build unity -Dlangpacks=all -Dlangpack-dirs=examples/langpacks` to include both bundled and example packs. The step compiles a
 staged project with fresh bindings, checks its Udon assembly and executes
 its exported Julia events before writing the compiled WASM, required sidecar, display source and
 stable Unity GUIDs under `unity/Wasdon/Examples/Julia/`. The reference lane
@@ -233,4 +234,12 @@ Unity with `-batchmode -nographics -projectPath <copy> -executeMethod
 WasdonGallerySmoke.Run`. The test exits after the Play mode benchmark.
 Use `WasdonGallerySmoke.Linux` to exercise local kernel preparation and
 panel wiring. Set `WASDON_LINUX_WASM` to a verified local kernel to reuse
-the download.
+the download. With the Cargo-based Rust pack, `WASDON_TEST_CARGO=1` adds
+the crates.io dependency `libm` to the test project. Set
+`WASDON_TEST_EDITABLE_LANE=c` to build a local editable gallery lane.
+`WasdonGallerySmoke.ExternalProject` verifies the Debug and Release commands
+and an automatic rebuild after saving a dependency. Set `WASDON_TEST_PROJECT`
+to a disposable text-pack project containing `message.txt` outside Unity
+and register its pack in the Unity project's registry. Run
+`WasdonGallerySmoke.Bootstrap` with `WASDON_AUTO_INSTALL=1` to test CLI
+installation and preservation of edited agent skills.

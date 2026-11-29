@@ -41,7 +41,7 @@ On `Program.asset`, choose the **Build profile** (Release by default).
 Saving a source or dependency rebuilds through `wasdon build --profile debug`
 or `--profile release`. The language pack selects the compiler command and
 returns its dependency list, including inputs outside Assets. The Inspector
-shows the CLI command, UTC timestamp, elapsed time and errors from the last build. Compiler diagnostics
+shows the CLI command, UTC timestamp and elapsed time. Compiler diagnostics
 appear on the asset and in the Console. A world build rechecks its program
 sources and stops on a compilation or assembly error. Existing assembly text
 assets retain their GUIDs and can still be assigned as Assembly Source.
@@ -67,20 +67,11 @@ synced value as soon as deserialization runs. [VRChat Build & Test](https://crea
 `Create > VRChat > Udon > Wasdon Assembly Program Asset`, or pick "Wasdon
 Assembly Program Asset" in an UdonBehaviour's "New Program" list.
 
-It is an Udon Assembly Program Asset with two differences:
-
-- **The heap is sized from the program.** The stock asset always assembles
-  into 512 heap slots and fails on anything larger with
-  `Address: '512' is larger than the UdonVM's heap size of '512'.`
-  (`docs/spec_heap_size.md`).
-- **The assembly can live in a text file.** Assign a `.uasm.txt` file to
-  *Assembly Source* and the program is reassembled whenever that file
-  changes, so the loop is: build → `wasdon_zig translate app.wasm -o
-  Assets/.../app.uasm.txt` → switch back to Unity.
-
-The inspector shows the program's public variables, its size and heap, and
-buttons to load a file, reassemble, or copy the assembly — not the assembly
-itself, which for a translated program is megabytes of text.
+Wasdon sizes the Udon heap from the program, including programs that exceed
+the stock assembler's 512-slot heap. Existing projects can keep using
+**Assembly Text** as the source kind. Assign a `.uasm.txt` file to **Assembly
+Source** to reassemble it on save. The Inspector also supports loading,
+reassembling and copying assembly text. [Heap sizing](../../docs/spec_heap_size.md)
 
 ### Importing WebAssembly
 
@@ -161,7 +152,8 @@ The generated program is large and is built locally.
 ### Julia gallery
 
 **Tools → Wasdon → Create Julia Gallery** discovers the package's
-`Examples/Julia/julia-<id>.asset` lanes. Each ships its compiled `.wasm` and a `.source.txt` view of its source. Each shows its escape-count image,
+`Examples/Julia/julia-<id>.asset` lanes. Each ships a compiled `.wasm` and a
+`.source.txt` file. The gallery displays the lane's escape-count image,
 scrollable source, EXTERN instruction count and heap size. The reference
 and UdonSharp baseline implement the same integer kernel. Pick one of five
 presets, or interact with a lane image to cycle them. Select **64**, **128**
