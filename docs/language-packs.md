@@ -213,3 +213,46 @@ project and register its directory in the project root. Copy
 `tools/unity-tests/WasdonSdkSmoke.cs` to `Assets/Editor`, set `WASDON_CLI`
 and `WASDON_PROBE_DIR`, and run the Editor with `-batchmode -nographics
 -projectPath <project> -executeMethod WasdonSdkSmoke.Run`.
+
+### Unity gallery and binary imports
+
+A pack with `conformance/julia` can contribute a gallery lane.
+`zig build unity -Dlangpacks=all` builds every available lane under
+`sdk/packs` and `examples/langpacks`. Select individual IDs with
+`-Dlangpacks=c,cpp,rust` or include a development pack with
+`-Dlangpack-dirs=/path/to/pack`. The step compiles a
+staged project with fresh bindings, checks its Udon assembly and executes
+its exported Julia events before writing the compiled WASM, required sidecar, display source and
+stable Unity GUIDs under `unity/Wasdon/Examples/Julia/`. The reference lane
+ships independently of the installed pack toolchains.
+
+Unity imports a dropped `.wasm` as a Wasdon program with its executable
+serialized as a subasset. The importer passes optional `<stem>.udon_meta.json`
+to the CLI translator, checks the output and reports diagnostics on the
+asset. A regular Wasdon asset can also watch an external module by path.
+**Assets → Create → Wasdon → Program from Project…** accepts any pack project
+folder, including one outside Unity. The program stores a relative manifest
+path where possible, tracks the pack's reported dependencies, passes the
+selected profile to the CLI on every rebuild, and shows the command, duration,
+timestamp and diagnostics. **Program from WASM file…** selects the imported
+asset or creates a link to an external binary. Package examples preserve
+their old program GUIDs and now reference sibling WASM imports. The Linux
+program still uses a separate local assembly pass.
+
+To run the gallery acceptance test, copy `tools/unity-tests/WasdonGallerySmoke.cs`
+into `Assets/Editor/` in a disposable Worlds project containing the VPM
+package. Set `WASDON_CLI` to the matching executable, and set
+`WASDON_TEST_LANGUAGE=rust` to include a pack project in both profiles. Run
+Unity with `-batchmode -nographics -projectPath <copy> -executeMethod
+WasdonGallerySmoke.Run`. The test exits after the Play mode benchmark.
+Use `WasdonGallerySmoke.Linux` to exercise local kernel preparation and
+panel wiring. Set `WASDON_LINUX_WASM` to a verified local kernel to reuse
+the download. With the Cargo-based Rust pack, `WASDON_TEST_CARGO=1` adds
+the crates.io dependency `libm` to the test project. Set
+`WASDON_TEST_EDITABLE_LANE=c` to build a local editable gallery lane.
+`WasdonGallerySmoke.ExternalProject` verifies the Debug and Release commands
+and an automatic rebuild after saving a dependency. Set `WASDON_TEST_PROJECT`
+to a disposable text-pack project containing `message.txt` outside Unity
+and register its pack in the Unity project's registry. Run
+`WasdonGallerySmoke.Bootstrap` with `WASDON_AUTO_INSTALL=1` to test CLI
+installation and preservation of edited agent skills.

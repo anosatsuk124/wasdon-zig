@@ -29,6 +29,7 @@ Layout of the Zig examples:
   externs that show the result.
 - [`udon/udon.zig`](udon/udon.zig) — the Udon bindings they share.
 
-In Unity: `unity/Wasdon/Examples/` has each example as an asset, and
-`Tools > Wasdon > Create Example Objects` builds a scene object for each
-(`unity/Wasdon/README.md`).
+The Unity package ships the example programs as importable WebAssembly.
+**Tools → Wasdon → Create Example Objects** adds the demonstration panels,
+including the interactive Julia gallery. **Prepare Linux Boot Example**
+downloads and translates the kernel locally. [Unity examples](../unity/Wasdon/README.md#examples)

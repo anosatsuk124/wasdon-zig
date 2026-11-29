@@ -13,6 +13,8 @@ const zig_examples = [_]struct {
     /// An ordinary program with a `main`, built for `wasm32-wasi`, rather
     /// than a freestanding module that exports Udon events.
     wasi: bool = false,
+    /// `__udon_meta` JSON kept beside the source instead of in the module.
+    meta: ?[]const u8 = null,
 }{
     .{ .name = "wasm-bench", .root = "examples/wasm-bench/main.zig" },
     .{ .name = "udon-orbit", .root = "examples/udon-orbit/main.zig" },
@@ -25,6 +27,10 @@ const zig_examples = [_]struct {
     .{ .name = "sort-bench-zig", .root = "examples/sort-bench/zig/main.zig", .optimize = .ReleaseFast },
     .{ .name = "grid-bench", .root = "examples/grid-bench/main.zig", .core = "examples/grid-bench/core.zig", .optimize = .ReleaseFast },
     .{ .name = "wasi-hello", .root = "examples/wasi-hello/main.zig", .wasi = true },
+    // The language packs' `conformance/julia` reference, and the Unity
+    // Julia gallery's lane until the packs' own lanes are generated
+    // (`zig build unity -Dlangpacks=…`).
+    .{ .name = "julia-reference", .root = "sdk/conformance/reference/julia.zig", .optimize = .ReleaseFast, .meta = "sdk/conformance/reference/julia.meta.json" },
 };
 
 /// Rust examples (Cargo workspace members). Only built with `-Drust`.
@@ -51,6 +57,8 @@ pub fn build(b: *std.Build) void {
     const with_mruby = b.option(bool, "mruby", "Also build and run the mruby interpreter benchmark (needs make, ruby with rake, a host C compiler and git)") orelse false;
     const linux_wasm = b.option([]const u8, "linux", "Path to a vmlinux.wasm (examples/linux): also translate it and boot it as far as one thread goes");
     const with_rhai = b.option(bool, "rhai", "Also build and run the Rhai interpreter benchmark (needs cargo, the wasm32-wasip1 target and the rhai crate)") orelse false;
+    const langpacks = b.option([]const u8, "langpacks", "Julia gallery lanes from sdk/packs and examples/langpacks (comma-separated ids or \"all\")");
+    const langpack_dirs = b.option([]const u8, "langpack-dirs", "`zig build unity`: also write Julia gallery lanes for the packs in these directories (comma separated; a pack or a directory of packs)");
 
     // ---- library modules ----
     const node_list = b.path("docs/udon_nodes.txt");
@@ -72,6 +80,16 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    // Turns the Linux kernel into the Unity example's program. Shared by the
+    // CLI's hidden `linux-boot` subcommand, `zig build unity` and the tests.
+    const linux_boot = b.createModule(.{
+        .root_source_file = b.path("tools/linux_boot.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "wasdon_zig", .module = lib_mod }},
+    });
+    linux_boot.addAnonymousImport("vmlinux.udon_meta.json", .{ .root_source_file = b.path("examples/linux/vmlinux.udon_meta.json") });
+
     // ---- CLI ----
     const build_options = b.addOptions();
     const version = b.option([]const u8, "version", "Version the CLI reports (default: the checked-out vX.Y.Z tag, else 0.0.0-dev)") orelse tagVersion(b);
@@ -82,7 +100,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "wasdon_zig", .module = lib_mod }},
+            .imports = &.{ .{ .name = "wasdon_zig", .module = lib_mod }, .{ .name = "linux_boot", .module = linux_boot } },
         }),
     });
     exe.root_module.addOptions("build_options", build_options);
@@ -157,6 +175,7 @@ pub fn build(b: *std.Build) void {
         }
         examples_step.dependOn(&b.addInstallArtifact(wasm_exe, .{ .dest_dir = .{ .override = .{ .custom = "wasm" } } }).step);
         fixtures.addAnonymousImport(b.fmt("{s}.wasm", .{ex.name}), .{ .root_source_file = wasm_exe.getEmittedBin() });
+        if (ex.meta) |meta| fixtures.addAnonymousImport(b.fmt("{s}.meta.json", .{ex.name}), .{ .root_source_file = b.path(meta) });
         if (ex.core) |core| {
             const core_mod = b.createModule(.{ .root_source_file = b.path(core), .target = target, .optimize = optimize });
             fixtures.addImport(b.fmt("{s}-core", .{ex.name}), core_mod);
@@ -216,12 +235,6 @@ pub fn build(b: *std.Build) void {
     for ([_]*std.Build.Module{ wasm_mod, udon_mod, translator_mod, lib_mod, exe.root_module }) |m| {
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m })).step);
     }
-    const linux_boot = b.createModule(.{
-        .root_source_file = b.path("tools/linux_boot.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{.{ .name = "wasdon_zig", .module = lib_mod }},
-    });
     const integration = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("test/examples_test.zig"),
@@ -236,16 +249,35 @@ pub fn build(b: *std.Build) void {
     });
     // The checked-in Unity assets must be what the translator produces now.
     for (zig_examples) |ex| {
-        integration.root_module.addAnonymousImport(b.fmt("unity/{s}.uasm.txt", .{ex.name}), .{
-            .root_source_file = b.path(b.fmt("unity/Wasdon/Examples/{s}.uasm.txt", .{ex.name})),
+        // Julia lanes live in Examples/Julia/ and are checked below.
+        if (std.mem.startsWith(u8, ex.name, "julia-")) continue;
+        integration.root_module.addAnonymousImport(b.fmt("unity/{s}.wasm", .{ex.name}), .{
+            .root_source_file = b.path(b.fmt("unity/Wasdon/Examples/{s}.wasm", .{ex.name})),
         });
     }
     if (with_rust) {
         for ([_][]const u8{ "sort-bench-rs", "grid-bench-rs" }) |name| {
-            integration.root_module.addAnonymousImport(b.fmt("unity/{s}.uasm.txt", .{name}), .{
-                .root_source_file = b.path(b.fmt("unity/Wasdon/Examples/{s}.uasm.txt", .{name})),
+            integration.root_module.addAnonymousImport(b.fmt("unity/{s}.wasm", .{name}), .{
+                .root_source_file = b.path(b.fmt("unity/Wasdon/Examples/{s}.wasm", .{name})),
             });
         }
+    }
+    // Every Julia gallery lane is checked and run against the reference
+    // kernel; the reference lane must also be what the translator writes now.
+    const julia_lanes = juliaLanes(b);
+    const lane_options = b.addOptions();
+    lane_options.addOption([]const []const u8, "julia_lanes", julia_lanes);
+    integration.root_module.addOptions("build_options", lane_options);
+    const sidecars = b.addWriteFiles();
+    for (julia_lanes) |id| {
+        const path = b.fmt("unity/Wasdon/Examples/Julia/julia-{s}.udon_meta.json", .{id});
+        const present = if (b.build_root.handle.access(b.graph.io, path, .{})) |_| true else |_| false;
+        integration.root_module.addAnonymousImport(b.fmt("julia/{s}.json", .{id}), .{
+            .root_source_file = if (present) b.path(path) else sidecars.add(b.fmt("empty-{s}", .{id}), ""),
+        });
+        integration.root_module.addAnonymousImport(b.fmt("julia/{s}.wasm", .{id}), .{
+            .root_source_file = b.path(b.fmt("unity/Wasdon/Examples/Julia/julia-{s}.wasm", .{id})),
+        });
     }
     test_step.dependOn(&b.addRunArtifact(integration).step);
     test_step.dependOn(core_tests);
@@ -257,12 +289,33 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("tools/unity_assets.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{ .{ .name = "wasdon_zig", .module = lib_mod }, .{ .name = "fixtures", .module = fixtures } },
+            .imports = &.{
+                .{ .name = "wasdon_zig", .module = lib_mod },
+                .{ .name = "fixtures", .module = fixtures },
+                .{ .name = "linux_boot", .module = linux_boot },
+            },
         }),
     });
+    unity_exe.root_module.addAnonymousImport("julia-reference.source", .{ .root_source_file = b.path("sdk/conformance/reference/julia.zig") });
     const unity_run = b.addRunArtifact(unity_exe);
     unity_run.addArg(b.pathFromRoot("unity/Wasdon/Examples"));
-    b.step("unity", "Regenerate the examples' Unity assets in unity/Wasdon/Examples/").dependOn(&unity_run.step);
+    if (langpacks != null or langpack_dirs != null) {
+        // Pack lanes are built by the CLI, as `wasdon language conformance`
+        // builds `conformance/julia`: a staged copy with fresh bindings.
+        const check_lanes = b.addRunArtifact(unity_exe);
+        check_lanes.addArgs(&.{ b.pathFromRoot("unity/Wasdon/Examples"), "--check-lanes" });
+        test_step.dependOn(&check_lanes.step);
+        for ([_]*std.Build.Step.Run{ unity_run, check_lanes }) |run| {
+            run.step.dependOn(b.getInstallStep());
+            run.addArgs(&.{ "--cli", b.getInstallPath(.bin, if (target.result.os.tag == .windows) "wasdon.exe" else "wasdon") });
+            run.addArgs(&.{ "--packs-root", b.pathFromRoot("sdk/packs") });
+            run.addArgs(&.{ "--example-packs", b.pathFromRoot("examples/langpacks") });
+            if (langpacks) |list| run.addArgs(&.{ "--langpacks", list });
+            if (langpack_dirs) |list| run.addArgs(&.{ "--langpack-dirs", list });
+            run.has_side_effects = true;
+        }
+    }
+    b.step("unity", "Regenerate the examples' Unity assets in unity/Wasdon/Examples/ (-Dlangpacks adds Julia gallery lanes)").dependOn(&unity_run.step);
 
     // ---- statistics ----
     const stats_exe = b.addExecutable(.{
@@ -286,4 +339,25 @@ fn tagVersion(b: *std.Build) []const u8 {
     const out = b.runAllowFail(&.{ "git", "-C", b.build_root.path orelse ".", "describe", "--tags", "--exact-match", "--match", "v[0-9]*" }, &code, .ignore) catch return "0.0.0-dev";
     const tag = std.mem.trim(u8, out, " \r\n");
     return if (tag.len > 1 and tag[0] == 'v') tag[1..] else "0.0.0-dev";
+}
+
+/// The ids of the Julia gallery lanes checked in under
+/// `unity/Wasdon/Examples/Julia/` (`julia-<id>.wasm`), sorted.
+fn juliaLanes(b: *std.Build) []const []const u8 {
+    const io = b.graph.io;
+    var lanes: std.ArrayList([]const u8) = .empty;
+    var dir = b.build_root.handle.openDir(io, "unity/Wasdon/Examples/Julia", .{ .iterate = true }) catch return &.{};
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.startsWith(u8, entry.name, "julia-") or !std.mem.endsWith(u8, entry.name, ".wasm")) continue;
+        lanes.append(b.allocator, b.dupe(entry.name["julia-".len .. entry.name.len - ".wasm".len])) catch @panic("OOM");
+    }
+    std.mem.sort([]const u8, lanes.items, {}, struct {
+        fn lessThan(_: void, l: []const u8, r: []const u8) bool {
+            return std.mem.lessThan(u8, l, r);
+        }
+    }.lessThan);
+    return lanes.items;
 }

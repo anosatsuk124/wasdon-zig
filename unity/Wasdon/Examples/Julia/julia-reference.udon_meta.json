@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "fields": {
+    "memory": {
+      "source": {"kind": "import", "module": "wasdon.field", "name": "memory"},
+      "udonName": "__G__memory", "type": "SystemByteArray"
+    },
+    "data": {
+      "source": {"kind": "import", "module": "wasdon.field", "name": "data"},
+      "type": "SystemByteArray", "export": true
+    },
+    "side": {"source": {"kind": "import", "module": "wasdon.field", "name": "side"}, "type": "int", "export": true, "default": 64},
+    "cre": {"source": {"kind": "import", "module": "wasdon.field", "name": "cre"}, "type": "int", "export": true, "default": -3277},
+    "cim": {"source": {"kind": "import", "module": "wasdon.field", "name": "cim"}, "type": "int", "export": true, "default": 639},
+    "maxIter": {"source": {"kind": "import", "module": "wasdon.field", "name": "maxIter"}, "type": "int", "export": true, "default": 32},
+    "rowsPerStep": {"source": {"kind": "import", "module": "wasdon.field", "name": "rowsPerStep"}, "type": "int", "export": true, "default": 8},
+    "finished": {
+      "source": {"kind": "import", "module": "wasdon.field", "name": "finished", "setter": "set_finished"},
+      "type": "int", "export": true
+    }
+  }
+}

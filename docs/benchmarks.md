@@ -126,8 +126,9 @@ step, completion and readback. Reproduce these counts with `zig build stats -Dru
 | Zig | 32,448 | 255 | 543,841 | 125,554 |
 | Rust | 8,682 | 294 | 545,067 | 122,265 |
 
-To reproduce, copy `unity/Wasdon` into the `Assets` folder of a Worlds SDK
-project with UdonSharp. Run in a closed project with Unity 2022.3.22f1
+To reproduce, install the Wasdon Worlds SDK VPM package in a Worlds project
+with UdonSharp and accept the matching CLI install. The Editor imports the
+packaged WebAssembly programs. Run in a closed project with Unity 2022.3.22f1
 and Worlds SDK 3.10.6. Each `WASDON_GRID` log entry lists the nine times
 in measurement order and their median. The optional `-wasdonRequireFaster`
 returns exit code 2 if any Wasdon median is greater than or equal to its

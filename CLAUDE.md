@@ -17,7 +17,7 @@ Read the `docs/` specs before designing or changing any translation logic; the W
 - Build the example modules: `zig build examples`
 - SDK: `zig build test-sdk` (bundled packs' conformance, external packs, skills, catalog; needs each bundled pack's toolchain); `python tools/test_bindings.py zig-out/bin/wasdon` (every extern through every bundled pack); `zig-out/bin/wasdon language conformance <pack dir> --coverage all` for one pack
 - Size / executed-instruction table for every example: `zig build stats` (`-- --profile <example>` for an extern profile)
-- Regenerate the examples' Unity assets: `zig build unity` — required after any change to the translator's output; `zig build test` fails while `unity/Wasdon/Examples/*.uasm.txt` is stale
+- Regenerate the examples' Unity assets: `zig build unity` — refreshes the packaged .wasm binaries after example changes; `zig build test` checks them against fresh builds
 - There is no separate lint step; rely on `zig fmt` / the compiler.
 
 ## Module layout
@@ -32,7 +32,7 @@ Read the `docs/` specs before designing or changing any translation logic; the W
 - `sdk/` — the SDK host the CLI runs for projects and language packs (`host.py`, `registry.py`, `catalog.py`, `conformance.py`, `skills.py`), the conformance expectations and Zig reference programs, the `native`/`text` pack scaffolds, and the bundled packs `sdk/packs/<id>` (Zig, Rust, C). Example packs live in `examples/langpacks/<id>`. All packs are produced with the `wasdon-add-new-wasm-language` skill and must pass `wasdon language conformance --coverage all`; do not hand-edit generated bindings. See `docs/language-packs.md`.
 - `skills/` — the agent skills shipped in the CLI, the VPM package, `npx skills add` and the Claude plugin marketplace (`.claude-plugin/`): `wasdon-worlds` and `wasdon-add-new-wasm-language`. They must work without this repository: keep them self-contained, and keep the copies `tools/test_sdk.py` compares (scripts, installers, reference programs) identical.
 
-Unit tests live next to the code. Integration tests live in `test/`: `fixtures.zig` lists the examples (their WASM binaries are built by `build.zig` and imported by name — nothing generated is copied into `src/`), `examples_test.zig` verifies them, `stats.zig` measures them. `tools/unity_assets.zig` writes the examples' translations to `unity/Wasdon/Examples/`, the one place generated output is checked in.
+Unit tests live next to the code. Integration tests live in `test/`: `fixtures.zig` lists the examples (their WASM binaries are built by `build.zig` and imported by name — nothing generated is copied into `src/`), `examples_test.zig` verifies them, `stats.zig` measures them. `tools/unity_assets.zig` writes the examples' WebAssembly binaries and program assets to `unity/Wasdon/Examples/`, the one place generated output is checked in.
 
 Examples (`examples/README.md`) keep their logic in a `core.zig` with no Udon in it; the tests compile that natively and compare the Udon run with it bit for bit. `examples/bench` is the benchmark against UdonSharp, whose assembly is reproduced by `examples/bench/usharp/emit_usharp.py`.
 

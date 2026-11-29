@@ -11,18 +11,37 @@ list, install **Wasdon Worlds SDK** (`io.github.anosatsuk124.wasdon`).
 https://github.com/anosatsuk124/wasdon-zig/releases/latest/download/vpm.json
 ```
 
-When you open the project, Unity installs the bundled `wasdon-worlds` skill at
-`.agents/skills/wasdon-worlds/SKILL.md`. Use `$wasdon-worlds` in Codex from
-the project. SDK updates refresh the installed copy and preserve local edits.
+Unity installs all package skills, including their scripts and references, into
+`.claude/skills/` for Claude Code and `.agents/skills/` for Codex. Use
+`wasdon-worlds` from the project root. **Tools → Wasdon → Install Agent Skills**
+refreshes both copies and lists changed files. Each installed skill's
+`.wasdon-managed.json` records the package version and SHA-256 of each
+managed file. Package upgrades preserve local edits and skip symbolic links.
 
-Open **Tools → Wasdon → Setup**. **Install release CLI** downloads the matching
-tag to `Library/Wasdon/SDK`. **Choose CLI** also accepts a local build or a
-mise executable. Select a language, name the project and create the world
+On first opening a project without a working CLI, Unity offers to install the
+matching release into `Library/Wasdon/SDK`. The prompt is remembered under
+`Library/Wasdon/`. For an unattended install, set `WASDON_AUTO_INSTALL=1`
+before starting batch mode. **Tools → Wasdon → Setup** shows the CLI version
+and path, offers **Install release CLI** again, and accepts a local build via
+**Choose CLI**. `WASDON_CLI` overrides the selection. Unity records the working
+executable's absolute path in `Library/Wasdon/cli-path.txt` for agents.
+
+Select a language, name the project and create the world
 behaviour. The window reads `wasdon language list --json`. New packs can be
 added here using a development directory or distribution ZIP URL.
 
-The project manifest, sources and editable bindings live under `Assets/<name>`.
-Saving changes rebuilds the source-backed program asset. Compiler diagnostics
+Setup creates a project manifest, sources and editable bindings under
+`Assets/<name>`. To use a project you already have, choose **Assets → Create
+→ Wasdon → Program from Project…**, pick the folder containing `wasdon.json`
+(anywhere on disk) and save the program asset inside Assets. This works with
+every bundled or added language pack. Unity stores relative paths when the
+project and the asset are on the same volume. The CLI resolves packs from
+the project's registry or the Unity project's registry.
+On `Program.asset`, choose the **Build profile** (Release by default).
+Saving a source or dependency rebuilds through `wasdon build --profile debug`
+or `--profile release`. The language pack selects the compiler command and
+returns its dependency list, including inputs outside Assets. The Inspector
+shows the CLI command, UTC timestamp and elapsed time. Compiler diagnostics
 appear on the asset and in the Console. A world build rechecks its program
 sources and stops on a compilation or assembly error. Existing assembly text
 assets retain their GUIDs and can still be assigned as Assembly Source.
@@ -48,20 +67,34 @@ synced value as soon as deserialization runs. [VRChat Build & Test](https://crea
 `Create > VRChat > Udon > Wasdon Assembly Program Asset`, or pick "Wasdon
 Assembly Program Asset" in an UdonBehaviour's "New Program" list.
 
-It is an Udon Assembly Program Asset with two differences:
+Wasdon sizes the Udon heap from the program, including programs that exceed
+the stock assembler's 512-slot heap. Existing projects can keep using
+**Assembly Text** as the source kind. Assign a `.uasm.txt` file to **Assembly
+Source** to reassemble it on save. The Inspector also supports loading,
+reassembling and copying assembly text. [Heap sizing](../../docs/spec_heap_size.md)
 
-- **The heap is sized from the program.** The stock asset always assembles
-  into 512 heap slots and fails on anything larger with
-  `Address: '512' is larger than the UdonVM's heap size of '512'.`
-  (`docs/spec_heap_size.md`).
-- **The assembly can live in a text file.** Assign a `.uasm.txt` file to
-  *Assembly Source* and the program is reassembled whenever that file
-  changes, so the loop is: build → `wasdon_zig translate app.wasm -o
-  Assets/.../app.uasm.txt` → switch back to Unity.
+### Importing WebAssembly
 
-The inspector shows the program's public variables, its size and heap, and
-buttons to load a file, reassemble, or copy the assembly — not the assembly
-itself, which for a translated program is megabytes of text.
+Drop `foo.wasm` into `Assets/`, or use **Assets → Create → Wasdon → Program from WASM file…** and select the module. Assign the imported asset directly as an UdonBehaviour's
+**Program Source**. Unity runs `wasdon translate` and `wasdon check`, then
+assembles the result. Translation supports WASI preview 1. To override or
+supply module metadata, put `foo.udon_meta.json` beside the module. Saving
+either file reimports the same program. Import errors appear on the asset
+and in the Console. After fixing the input or installing a missing CLI, use
+**Translate and check again** in the Inspector.
+
+For a compiler output outside Assets, the same menu creates a program asset
+linked to the file. You can also change **Source** to **Wasm File** on a
+Wasdon program asset and choose the file or set **External module path**. Paths can be
+absolute or relative to the Unity project root, for example
+`../crate/target/wasm32v1-none/release/world.wasm`. With the Editor open,
+Wasdon watches the module and its adjacent sidecar and refreshes that asset
+when either changes. The Inspector shows the translation and check commands, the module’s compiled profile status, build time and errors. Assign the asset to an UdonBehaviour as usual.
+
+In UdonSharp, hold a reference to the UdonBehaviour. For the Julia interface,
+`worker.SetProgramVariable("side", 64)` sets an exported field,
+`worker.SendCustomEvent("Load")` invokes an exported event, and
+`(int)worker.GetProgramVariable("finished")` reads the result after `Run`.
 
 ## Examples
 
@@ -69,8 +102,9 @@ itself, which for a translated program is megabytes of text.
 
 | File | What it is |
 |---|---|
-| `<name>.uasm.txt` | the translated Udon Assembly |
-| `<name>.asset` | a Wasdon Assembly Program Asset reading that file |
+| `<name>.wasm` | the compiled WebAssembly module, imported with the project CLI |
+| `<name>.udon_meta.json` | translation metadata when the module needs a sidecar |
+| `<name>.asset` | a program asset referencing that module, with the same GUID as earlier releases |
 
 `Tools > Wasdon > Create Example Objects` adds one object per example to the
 open scene, wired up and ready to enter Play mode or build:
@@ -82,7 +116,8 @@ open scene, wired up and ready to enter Play mode or build:
 | `image-codec` | a quad; QOI pictures decode onto it, are re-encoded and compared | interact for the next picture |
 | `ragdoll` | sixteen joint spheres and a line renderer: a figure that walks about | interact to knock it over |
 | `blockfall` | a quad showing the well, a score line, five UI buttons | the buttons; synced for everyone in the instance |
-| Linux Boot | live Linux WASM console output on a panel | Start and Reload are network events. Boot and display run locally. |
+| Julia Gallery | one image, source view and program statistics per language, alongside UdonSharp | interact for the next preset, animate, resize, reset or benchmark |
+| Linux Boot | live Linux WASM console output on a panel | prepare the kernel locally to enable Start and Reload. Both are network events. |
 | Sort Benchmark | three animated bar charts and timings for Rust, Zig and UdonSharp | Visualize, Benchmark and Reset run locally |
 | Grid Benchmarks | live images and elapsed times for Zig, Rust and UdonSharp on each panel | Visualize steps the workers, Benchmark measures full runs, Reset restores the input |
 
@@ -94,13 +129,15 @@ a prefab to clone (see the comments in `examples/udon-orbit/main.zig`).
 
 ### Linux Boot
 
-Generate the Linux program asset from the kernel image documented in
-[`examples/linux/`](../../examples/linux/) before copying the Wasdon folder
-into Unity:
-
-```sh
-zig build unity -Doptimize=ReleaseFast -Dlinux=/path/to/vmlinux.wasm
-```
+**Tools → Wasdon → Prepare Linux Boot Example** downloads the tested
+`vmlinux.wasm`, verifies SHA-256
+`3fa6b28252b0d72c826991a8e2e95a9919a9e8ea46d2d38a6d28b91011353d39`,
+and runs the installed CLI to generate `Assets/Wasdon Generated/linux-boot.uasm.txt`
+and its program asset. The menu connects existing Linux panels in the open
+scenes. **Create Example Objects** also offers preparation when the kernel
+is missing. Choose **Later** to leave a panel with instructions and disabled
+buttons. For offline use, point `WASDON_LINUX_WASM` at the same verified
+image before starting Unity. The kernel and generated assembly stay local.
 
 **Start** boots an idle console and **Reload** restarts it at any point.
 The button starts the local request immediately and broadcasts the command
@@ -111,6 +148,30 @@ The panel then streams the console up to the first task switch. A late
 joiner starts in the ready state until the next command. The kernel
 allocates about 512 MiB of guest memory per client.
 The generated program is large and is built locally.
+
+### Julia gallery
+
+**Tools → Wasdon → Create Julia Gallery** discovers the package's
+`Examples/Julia/julia-<id>.asset` lanes. Each ships a compiled `.wasm` and a
+`.source.txt` file. The gallery displays the lane's escape-count image,
+scrollable source, EXTERN instruction count and heap size. The reference
+and UdonSharp baseline implement the same integer kernel. Pick one of five
+presets, or interact with a lane image to cycle them. Select **64**, **128**
+or **256** pixels per side. **Animate** moves the complex parameter around a
+circle, rendering a band of rows per frame through `Step`.
+
+**Benchmark** measures each lane's `Load` and `Run` together using Stopwatch.
+Each lane gets a warm-up and nine timed renders. The displayed ratio is the
+UdonSharp median divided by the lane median. Pixel comparison, texture
+upload and UI updates happen outside the timer. **Reset** restores the
+initial size and first preset.
+
+To change a lane, select its `julia-<id>.asset` in the package and choose
+**Create editable Julia lane from installed pack…**. With that pack
+installed, Unity stages its `conformance/julia` sources and fresh bindings
+in `Assets/Wasdon Generated/Julia/<id>/`. Select Debug or Release on the new
+`Program.asset`. Newly created galleries use that local program. Existing
+galleries can use it by assigning it to the lane's UdonBehaviour.
 
 ### Sort Benchmark
 
@@ -163,7 +224,7 @@ Notes:
 
 ## Regenerating the examples
 
-The translated assets were generated with Zig 0.16.0 and Rust 1.94.0. The
+The WebAssembly examples were built with Zig 0.16.0 and Rust 1.94.0. The
 UdonSharp sources were checked with Unity 2022.3.22f1 and Worlds SDK 3.10.6.
 From the repository root, with Zig 0.16.0 on `PATH`:
 
@@ -179,3 +240,14 @@ Linux using the image with the SHA-256 listed in
 [`examples/linux/`](../../examples/linux/#reproducing-it).
 The first Unity import assembles the Linux program. Unity stores the
 resulting SDK program and reuses it when the source file is unchanged.
+
+To generate Julia lanes, run `zig build unity -Dlangpacks=all` or select
+IDs with `zig build unity -Dlangpacks=c,cpp,rust`. Both commands discover
+packs in `sdk/packs` and `examples/langpacks`. Include extra packs
+with `-Dlangpack-dirs=/path/to/pack` (a pack directory, a directory
+of packs, or a comma-separated list). The step stages each pack's
+`conformance/julia`, generates fresh bindings and executes the checked Udon
+program against the reference pixels before writing its assets. The base
+`zig build unity` always regenerates the reference lane. Pass the same pack flags to
+`zig build test` to compare the packaged binaries, sidecars and display sources
+against a fresh build.

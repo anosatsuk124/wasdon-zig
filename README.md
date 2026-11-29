@@ -46,10 +46,11 @@ https://github.com/anosatsuk124/wasdon-zig/releases/latest/download/vpm.json
 |---|---|
 | **Packages → Add Repository** | **Settings → Packages → Add Repository** |
 
-In Unity, open **Tools → Wasdon → Setup**. **Install release CLI** installs the matching CLI under
-`Library/Wasdon/SDK`. **Choose CLI** selects a local build or a mise installation. The package also
-supports assembly from `.uasm.txt`. Direct import of a `.wasm` file as an Udon program asset is in
-development for the VPM package. [Unity setup and migration](unity/Wasdon/README.md)
+Unity offers to install the matching CLI under `Library/Wasdon/SDK` when you open the project.
+**Tools → Wasdon → Setup** shows its version and lets you choose a local build.
+Drop a `.wasm` into `Assets/` to import an Udon program. **Assets → Create → Wasdon** also links
+modules and language-pack projects anywhere on disk. Project assets rebuild changed dependencies
+using the selected Debug or Release profile. [Unity setup and migration](unity/Wasdon/README.md)
 
 ### Command line
 
@@ -74,7 +75,7 @@ checkout. [Build from source](#build-from-source)
 | Wasdon CLI | `wasdon skills install --agent all` |
 
 Choose **wasdon-worlds** to build and test a world behaviour, or **wasdon-add-new-wasm-language** to
-write a pack. The Wasdon CLI installs both into the project's `.claude/skills/` and
+write a pack. The Unity package and the Wasdon CLI install both into the project's `.claude/skills/` and
 `.agents/skills/`. [World-building skill](skills/wasdon-worlds/SKILL.md) ·
 [Language-pack skill](skills/wasdon-add-new-wasm-language/SKILL.md)
 
