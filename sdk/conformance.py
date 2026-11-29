@@ -103,7 +103,9 @@ def case_bindings(host, core, pack, root, bindings_dir, *_):
     if not any(bindings_dir.iterdir()):
         raise CaseFailure("bindings generate wrote nothing to the output directory")
     sample = host.catalog(core, "UnityEngineTransform.__get_position", 0)
-    calls = host.invoke(pack, "bindings", mode="describe", **sample).get("calls")
+    full = host.catalog(core)
+    calls = host.invoke(pack, "bindings", mode="describe",
+                        **dict(sample, types=full["types"], events=full["events"])).get("calls")
     names = [n["name"] for n in sample["nodes"] if n["kind"] == "extern"]
     if not isinstance(calls, dict) or any(not isinstance(calls.get(n), str) or not calls.get(n) for n in names):
         raise CaseFailure("bindings describe must map every extern name to a declaration string")

@@ -15,8 +15,26 @@ the coverage probe calls them.
 
 **Metadata field without an import.** The translator rejects `__udon_meta`
 fields whose getter import is absent ("no import named …"). A compiler
-removes imports nothing calls: read every declared field, or declare only
-the fields you use.
+removes imports nothing calls: read every declared field, declare only the
+fields you use, or keep the imports alive from the declaration itself — an
+exported or `used` table of function pointers works and costs nothing at
+run time. C: `__attribute__((used)) static void *const keep[] = { (void *)name, (void *)set_name };`
+(the translator accepts the table; nothing calls through it). Use the
+equivalent "keep this symbol" mechanism of your language and check with
+`wasdon inspect` that every field import is present.
+
+**Enum values.** Udon Assembly cannot create a non-zero enum value, and the
+translator rejects numeric defaults for enum-typed fields. A never-assigned
+enum field holds the zero value (`NetworkEventTarget.All`,
+`FilterMode.Point`); other values must come from the Inspector (an exported
+enum field) or from an object that already has them. No extern returns a
+`NetworkEventTarget`, so `SendCustomNetworkEvent` to `All` uses such a
+zero-valued field and `Owner` needs an Inspector-set field.
+
+**`describe` sees a filtered request.** `wasdon nodes search --lang` sends
+only the matching externs (with the complete `types` and `events` lists);
+derive names from the node and those lists, not from the externs present in
+the request.
 
 **`_start` exists twice.** Some toolchains (WASI `crt1`, TinyGo's
 `wasip1` target, Swift's runtime) define `_start` as the program entry. Use

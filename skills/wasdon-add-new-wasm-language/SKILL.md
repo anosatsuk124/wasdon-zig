@@ -58,8 +58,8 @@ lang/bindings.py       generate() / describe() / probe()
 lang/build.py          build()
 library/               your hand-written Udon library (Layer 3)
 template/              the starter project (wasdon.meta.json given)
-conformance/abi/       ABI test program   (wasdon.meta.json given, keep it)
-conformance/julia/     benchmark program  (wasdon.meta.json given, keep it)
+conformance/abi/       ABI test program   (wasdon.meta.json given)
+conformance/julia/     benchmark program  (wasdon.meta.json given)
 README.md              write the pack's user documentation here
 ```
 
@@ -114,7 +114,10 @@ logging, strings, events, fields (getters/setters and synced variables),
 networking, memory ↔ `byte[]` copies, cells for `ref`/`out`, type handles.
 Use the language's macro or code-generation facility for the declarative
 parts (behaviour/field/event definitions that also produce `__udon_meta`)
-when it has one.
+when it has one. A project's `wasdon.meta.json` is passed to the translator
+with `--meta` and **replaces** embedded metadata, so once your library
+embeds `__udon_meta`, delete `wasdon.meta.json` from `template/` and the
+conformance projects (keep the same fields, types, defaults and sync).
 
 ## Step 6 — Starter and conformance programs
 

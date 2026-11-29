@@ -18,8 +18,10 @@ passes; the JSON report names the failing case and shows the difference.
 | `coverage` | probe projects (binding-layers.md) | every probed extern appears as an `EXTERN` in the assembly |
 
 Each project is staged like `wasdon init` does: a copy with fresh
-`bindings/` and `wasdon.json`. Keep the given `wasdon.meta.json` files
-(or generate metadata with identical fields from macros).
+`bindings/` and `wasdon.json`. Use the given `wasdon.meta.json` files, or
+generate metadata with identical fields from your library and delete the
+file: when both exist, the file wins (it is passed with `--meta` and the
+embedded `__udon_meta` is ignored).
 
 Reference implementations written against the bare ABI, in Zig, are in
 [`assets/reference/`](../assets/reference/): `starter.zig`, `abi.zig`,

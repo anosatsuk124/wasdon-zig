@@ -40,7 +40,7 @@ has `interfaceVersion` (1), `action`, `language` (the id) and `packRoot`
 | `doctor` | — | `ready` (bool) plus anything useful (`compiler`, `version`, `missing`) |
 | `setup` | — | same as doctor, after installing; the CLI calls doctor again |
 | `bindings`, `mode: "generate"` | the catalog (`abi`, `sdkVersion`, `nodes`, `types`, `events`) and `outputDir` | write the bindings package into `outputDir`; reply e.g. `{"count": 33291}` |
-| `bindings`, `mode: "describe"` | the catalog, possibly filtered | `{"calls": {"<node name>": "<declaration or call>"}}` for every extern node in the request |
+| `bindings`, `mode: "describe"` | the catalog with `nodes` filtered to the matching ones (`types` and `events` complete) | `{"calls": {"<node name>": "<declaration or call>"}}` for every extern node in the request |
 | `bindings`, `mode: "probe"` | the catalog subset in `nodes`, `projectDir` | rewrite the project's sources so the module calls every given extern; reply `{}` |
 | `build` | `projectDir`, `outputDir` (temporary) | `wasm` (path relative to outputDir), optional `metadata` (relative), `dependencies` (paths of every input file, absolute or project-relative) |
 

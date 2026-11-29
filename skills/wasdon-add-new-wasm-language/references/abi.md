@@ -185,7 +185,10 @@ UTF-8 JSON, version 1:
 ```
 
 `default` may be a number, a string, `"this"` (GameObject, Transform,
-UdonBehaviour, Object) or null; other types can only be null. Synced
+UdonBehaviour, Object) or null; other types can only be null. Enum-typed
+fields cannot have a numeric default: a never-assigned one holds the enum's
+zero value (`VRCUdonCommonInterfacesNetworkEventTarget` → `All`); any other
+value comes from the Inspector. Synced
 behaviours with `"syncMode": "manual"` call `RequestSerialization` on the
 owner and apply state in `_onDeserialization`.
 

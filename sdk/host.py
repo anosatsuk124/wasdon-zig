@@ -362,7 +362,11 @@ def dispatch(core, sdk, args):
         ident = read_json(config)["language"]
     if ident:
         pack = get_pack(sdk, registry, ident)
-        data["calls"] = invoke(pack, "bindings", mode="describe", **data)["calls"]
+        # describe gets the matching externs but the complete type and event lists,
+        # so a generator can name parameter types exactly as `generate` does.
+        full = catalog(core)
+        request = dict(data, types=full["types"], events=full["events"])
+        data["calls"] = invoke(pack, "bindings", mode="describe", **request)["calls"]
     return data
 
 
