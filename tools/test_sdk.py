@@ -63,6 +63,9 @@ def test(cli, root, packs, coverage):
     bundled = {p["id"] for p in call("language", "list", "--json")["languages"]}
     assert bundled == set(packs), bundled
     for ident in sorted(packs):
+        # Each pack installs its own pinned toolchain (a no-op when it is ready),
+        # as a user's first `wasdon build` would; CI does not preinstall them.
+        call("language", "setup", ident, "--json")
         report = call("language", "conformance", ident, "--coverage", str(coverage), "--json")
         assert report["passed"], json.dumps(report, indent=1)
         julia = next(c for c in report["cases"] if c["name"] == "julia")
