@@ -41,8 +41,8 @@ else `0.0.0-dev`.
 An interface-2 pack contains `wasdon-language.toml`, Mustache templates and
 code in its own language. The SDK host validates the manifest, projects the
 enriched catalog into the pack's naming and type conventions, renders source
-files, resolves pinned tools and executes the build steps. The C pack
-in `sdk/packs/c` is a complete implementation.
+files, resolves pinned tools and executes the build steps. The bundled C,
+Rust and Zig packs in `sdk/packs/` implement this format.
 
 The [manifest contract](language-pack-manifest.md) defines the layout,
 template context, tool resolution and build steps. Use the two JSON Schemas
@@ -68,8 +68,7 @@ Packs distributed for CLI 0.2 can keep their `wasdon-language.json` and
 executable protocol. The host runs the declared `doctor`, `setup`,
 `bindings` (generate, describe, probe) and `build` commands in the pack
 directory with `WASDON_SDK` and `WASDON_CLI`. Both stdin and stdout carry
-one JSON object with `interfaceVersion: 1`. The Rust, Zig and example packs
-continue to exercise this protocol during the migration.
+one JSON object with `interfaceVersion: 1`.
 
 ## The `wasdon.v1` ABI
 
@@ -162,8 +161,10 @@ at `_start`. The integration suite builds it through local and ZIP registries.
 
 The CLI bundles Zig, Rust and C. The example packs provide C++, Swift, Go
 and Faust. The interface-1 implementations were originally developed from
-the released CLI and its authoring skill in isolated directories. The C
-pack now uses the declarative interface. Each pack's acceptance check is
+the released CLI and its authoring skill in isolated directories. Rust
+generates snake-case members and builds with its pinned Cargo and rustc.
+Zig generates camel-case members. Both use unique overload names and keep
+full Udon type names. Each pack's acceptance check is
 `wasdon language conformance --coverage all`. Releases prebuild every
 bundled pack's `bindings/` (`tools/release.py binary`). Example packs are
 registered with `wasdon language add examples/langpacks/<id>`.

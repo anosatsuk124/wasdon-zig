@@ -19,12 +19,17 @@ that could read only the `wasdon-add-new-wasm-language` skill and the CLI.
 |---|---|---|---:|---:|---:|---:|
 | Zig reference (bare ABI) | hand-written | Zig 0.16.0 `-OReleaseSmall` | 2,782,187 | 639,576 | 168 | 6,276 |
 | Swift (example) | Antigravity, Gemini 4 Neon (medium) | Embedded Swift 6.4.3 `wasm32-unknown-none-wasm` `-O` | 2,264,423 | 516,052 | 208 | 13,500 |
-| Rust (bundled) | Codex (medium) | Cargo, rustc 1.94.0 `wasm32v1-none` `--release` | 2,279,320 | 523,107 | 158 | 6,676 |
+| Rust (bundled) | Codex (medium) | Cargo, rustc 1.94.0 `wasm32v1-none` `--release` | 2,279,320 | 523,107 | 201 | 12,360 |
 | C++ (example) | Codex (medium) | `zig c++` C++20 `-Oz` | 2,315,165 | 530,281 | 148 | 6,744 |
 | C (bundled) | Claude Sonnet (medium) | `zig cc` C11 `-Oz` | 2,734,665 | 635,153 | 150 | 6,648 |
 | Zig (bundled) | Codex (medium) | Zig 0.16.0 `-OReleaseSmall` | 2,782,187 | 639,577 | 171 | 6,320 |
 | Go (example) | Antigravity, Gemini 4 Neon (medium) | TinyGo 0.44 `-opt=z`, Binaryen `wasm-opt` | 2,386,787 | 538,713 | 196 | 7,688 |
 | Faust (example) | Antigravity, Gemini 4 Neon (medium) | Faust 2.81.2 → C, `zig cc -O2` | 2,785,271 | 648,210 | 206 | 12,940 |
+
+With interface 2, the Rust and Zig packs execute the same Julia instruction
+counts as interface 1. Rebuilding the interface-1 Rust source and bindings
+with the pinned Cargo release profile also gives 201 heap slots and 12,360
+code bytes.
 
 In Unity 2022.3 (median of nine timed `Load` + `Run` at 64 × 64) the
 Rust lane took 53.36 ms, C++ 57.24 ms, the UdonSharp version of the same
