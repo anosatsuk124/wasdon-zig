@@ -1,0 +1,144 @@
+#:schema ./wasdon-language.schema.json
+interfaceVersion = 2
+id = "swift"
+displayName = "Swift"
+version = "0.2.0"
+
+[test]
+events = ["_start"]
+logs = ["[info] Hello from Wasdon"]
+
+[names]
+style = "camel"
+types = "pascal"
+overloading = true
+param = "{{port}}"
+receiver = "self"
+shadowed = [
+  "Any", "Array", "Bool", "Character", "Double", "Duration", "Error", "Float",
+  "Int", "Int16", "Int32", "Int64", "Int8", "Never", "Optional", "Range",
+  "Result", "Self", "Set", "StaticString", "String", "Type", "UInt", "UInt16",
+  "UInt32", "UInt64", "UInt8", "Unicode", "Void",
+]
+keywords = [
+  "Any", "Protocol", "Self", "Type", "as", "associatedtype", "break", "case",
+  "catch", "class", "continue", "default", "defer", "deinit", "do", "else",
+  "enum", "extension", "fallthrough", "false", "fileprivate", "for", "func",
+  "guard", "if", "import", "in", "infix", "init", "inout", "internal", "is",
+  "let", "nil", "open", "operator", "postfix", "prefix", "private", "protocol",
+  "public", "repeat", "rethrows", "return", "self", "static", "struct",
+  "subscript", "super", "switch", "throw", "throws", "true", "try", "typealias",
+  "var", "where", "while", "_",
+  "UdonHandle", "Cell", "Udon", "Fields", "UdonBehaviour",
+  "rawHandle", "asObject", "cast", "isValid", "udonStaticStringCopy",
+]
+
+[types]
+SystemBoolean = "Bool"
+SystemByte = "UInt8"
+SystemSByte = "Int8"
+SystemChar = "UInt16"
+SystemInt16 = "Int16"
+SystemUInt16 = "UInt16"
+SystemInt32 = "Int32"
+SystemUInt32 = "UInt32"
+SystemInt64 = "Int64"
+SystemUInt64 = "UInt64"
+SystemSingle = "Float"
+SystemDouble = "Double"
+
+[wasm]
+i32 = "Int32"
+i64 = "Int64"
+f32 = "Float"
+f64 = "Double"
+
+[convert]
+call = "{{symbol}}({{args}})"
+to_raw.SystemBoolean = "{{#cell}}{{expr}}.rawHandle{{/cell}}{{^cell}}({{expr}} ? Int32(1) : Int32(0)){{/cell}}"
+to_raw.SystemInt32 = "{{#cell}}{{expr}}.rawHandle{{/cell}}{{^cell}}{{expr}}{{/cell}}"
+to_raw.SystemUInt32 = "{{#cell}}{{expr}}.rawHandle{{/cell}}{{^cell}}Int32(bitPattern: {{expr}}){{/cell}}"
+to_raw.SystemInt64 = "{{#cell}}{{expr}}.rawHandle{{/cell}}{{^cell}}{{expr}}{{/cell}}"
+to_raw.SystemUInt64 = "{{#cell}}{{expr}}.rawHandle{{/cell}}{{^cell}}Int64(bitPattern: {{expr}}){{/cell}}"
+to_raw.SystemSingle = "{{#cell}}{{expr}}.rawHandle{{/cell}}{{^cell}}{{expr}}{{/cell}}"
+to_raw.SystemDouble = "{{#cell}}{{expr}}.rawHandle{{/cell}}{{^cell}}{{expr}}{{/cell}}"
+to_raw.value = "Int32({{expr}})"
+to_raw.handle = "{{expr}}.rawHandle"
+to_raw.cell = "{{expr}}.rawHandle"
+from_raw.SystemBoolean = "({{expr}} != 0)"
+from_raw.SystemInt32 = "{{expr}}"
+from_raw.SystemUInt32 = "UInt32(bitPattern: {{expr}})"
+from_raw.SystemInt64 = "{{expr}}"
+from_raw.SystemUInt64 = "UInt64(bitPattern: {{expr}})"
+from_raw.SystemSingle = "{{expr}}"
+from_raw.SystemDouble = "{{expr}}"
+from_raw.value = "{{type}}(truncatingIfNeeded: {{expr}})"
+from_raw.handle = "{{type}}(rawHandle: {{expr}})"
+
+[bindings]
+describe = "{{#receiver.handle}}func {{owner_type}}.{{name}}({{#arguments}}_ {{name}}: {{type}}{{^last}}, {{/last}}{{/arguments}}){{#result}} -> {{type}}{{/result}}{{/receiver.handle}}{{^receiver.handle}}static func {{owner_type}}.{{name}}({{#params}}_ {{name}}: {{type}}{{^last}}, {{/last}}{{/params}}){{#result}} -> {{type}}{{/result}}{{/receiver.handle}}"
+
+[probe]
+chunk = 64
+remove = ["*.swift"]
+
+[[tools]]
+name = "swiftc"
+version = "6.4.3"
+released = 2026-11-20
+find = [
+  { run = ["sh", "-c", "for r in \"$1/swift/swiftc/6.4.3/toolchain\" \"$1/swift-6.4.3/toolchain\" \"$1\"/swift-*/toolchain \"$HOME/.swiftly/toolchains\"/* \"$HOME/Library/Developer/Toolchains\"/* /Library/Developer/Toolchains/*; do u=\"$r/usr\"; [ -d \"$u\" ] || u=\"$r\"; if [ -x \"$u/bin/swiftc\" ] && [ -x \"$u/bin/wasm-ld\" ] && [ -d \"$u/lib/swift/embedded/wasm32-unknown-none-wasm\" ]; then printf '%s\\n' \"$u/bin/swiftc\"; exit 0; fi; done; exit 1", "sh", "{{data}}"] },
+]
+check = [
+  { run = ["{{tools.swiftc}}", "--version"], expect = "Swift version 6.4" },
+  { run = ["test", "-x", "{{tool_dirs.swiftc}}/wasm-ld"] },
+  { run = ["test", "-d", "{{tool_dirs.swiftc}}/../lib/swift/embedded/wasm32-unknown-none-wasm"] },
+]
+install = [
+  { run = ["sh", "{{pack}}/tools/install-swift.sh", "{{data}}/swift/swiftc/6.4.3", "6.4.3", "{{host.os}}", "{{host.arch}}"] },
+]
+
+[build]
+output = "{{out}}/program.wasm"
+
+[[build.steps]]
+each = "wasdon.meta.json"
+run = [
+  "{{tool_dirs.swiftc}}/swift",
+  "{{pack}}/tools/gen-fields.swift",
+  "{{file}}",
+  "{{project}}/bindings/UdonTypes.swift",
+  "{{out}}/UdonFields.swift",
+]
+
+[[build.steps]]
+run = [
+  "{{tools.swiftc}}",
+  "-target", "wasm32-unknown-none-wasm",
+  "-enable-experimental-feature", "Embedded",
+  "-enable-experimental-feature", "Extern",
+  "-wmo",
+  "{{#release}}-O{{/release}}",
+  "{{#debug}}-Onone{{/debug}}",
+  "-parse-as-library",
+  "-module-name", "WasdonProgram",
+  "-Xfrontend", "-disable-stack-protector",
+  "-Xcc", "-mcpu=mvp",
+  "-Xcc", "-mbulk-memory",
+  "-Xcc", "-msign-ext",
+  "-Xcc", "-mnontrapping-fptoint",
+  "-c",
+  "-o", "{{out}}/program.o",
+  { glob = "**/*.swift", exclude = ["bindings/**", "build/**", ".wasdon/**"] },
+  { glob = "UdonFields.swift", base = "{{out}}", optional = true },
+  { glob = "**/*.swift", base = "{{project}}/bindings" },
+]
+
+[[build.steps]]
+run = [
+  "{{tool_dirs.swiftc}}/wasm-ld",
+  "--no-entry",
+  "--gc-sections",
+  "-o", "{{out}}/program.wasm",
+  "{{out}}/program.o",
+]
