@@ -2,7 +2,8 @@
   <img src="docs/assets/logo.svg" alt="Wasdon — WebAssembly to Udon" width="900">
 </h1>
 
-<p align="center"><strong>Run almost any WebAssembly library in VRChat and call it from UdonSharp.</strong></p>
+<p align="center"><strong>Bring WebAssembly code to VRChat worlds.</strong><br>
+Compile to Wasm, drop the <code>.wasm</code> into Unity, call it from UdonSharp.</p>
 
 <p align="center">
   <a href="https://github.com/anosatsuk124/wasdon-zig/releases/latest"><img src="docs/assets/badge-release.svg" alt="Latest release"></a>
@@ -19,15 +20,21 @@
   <a href="docs/benchmarks.md">Benchmarks</a>
 </p>
 
-If your library compiles to WebAssembly, Wasdon can translate its module into Udon Assembly. In
-Unity, the result is an ordinary Udon program asset. Attach it to a GameObject to receive VRChat
-events, expose Inspector fields and sync state.
-If you already have a `.wasm`, `wasdon inspect` reports its imports and any unsupported features.
-[Supported WebAssembly features](docs/producer_guide.md#1-target-features)
+Wasdon translates WebAssembly modules into Udon Assembly at build time. So the Rust crate, C
+library or Zig code you already have can ship inside your world, and your UdonSharp scripts call
+into it like any other Udon behaviour.
 
-A procedural audiovisual world uses C for its score and Faust DSP for its instruments. In the
-examples, the Rhai and mruby interpreters run scripts on Udon, and a WebAssembly build of the Linux
-kernel prints its boot log up to the first task switch.
+- **Drop in a `.wasm`.** It imports as an Udon program asset. Put it on a GameObject and it gets
+  VRChat events, Inspector fields and synced state.
+- **Or link a project.** A language pack builds your Rust, C, Zig (or C++, Swift, Go, Faust…)
+  project, and Unity rebuilds it whenever a source file changes, in Debug or Release.
+- **Check first.** Not every module works: it depends on the Wasm features and host imports it
+  uses. `wasdon inspect module.wasm` tells you before you import.
+  [Supported features](docs/producer_guide.md#1-target-features)
+
+Curious how far it goes? A procedural audiovisual world runs its score in C and its instruments in
+Faust DSP. The examples run the Rhai and mruby interpreters on Udon, and a Wasm build of the Linux
+kernel boots far enough to print its log up to the first task switch.
 [Faust DSP bindings](examples/langpacks/faust/) · [Rhai](examples/rhai-bench/) ·
 [mruby](examples/mruby-bench/) · [Linux boot log](examples/linux/)
 
