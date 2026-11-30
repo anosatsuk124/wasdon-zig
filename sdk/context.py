@@ -119,15 +119,6 @@ class Context:
 
     def member(self, n, owner, used):
         table = n["names"]
-        name = table["plain" if self.names["overloading"] else "unique"][self.names["style"]]
-        # Plain overloads deliberately share their member name.
-        name = self.available(identifier(name), set() if self.names["overloading"] else used)
-        used.add(name)
-        function = name
-        if "function" in self.names:
-            base = self.render(self.names["function"], "names.function", owner_type=owner["type"], name=name)
-            function = self.available(base, self.seen_functions)
-            self.seen_functions.add(function)
         params, raw_params, taken = [], [], set()
         for i, p in enumerate(n["params"]):
             kind = p["role"]
@@ -141,12 +132,30 @@ class Context:
             params.append(param)
             raw_params.append(dict(index=i, name=param_name, wasm=p["wasm"], raw_type=param["raw_type"],
                                    zero="0.0" if p["wasm"].startswith("f") else "0"))
+        arguments = [p for p in params if not p["receiver"]]
+        style = self.names["style"]
+        if self.names["overloading"]:
+            # Overloads share a plain name only when their native parameter lists differ.
+            sig = tuple(p["type"] for p in (arguments if not n["static"] and owner["is_handle"] else params))
+            taken_for_sig = {prev for prev, prev_sig in used if prev_sig == sig}
+            name = self.available(identifier(table["plain"][style]), set())
+            if name in taken_for_sig:
+                name = self.available(identifier(table["unique"][style]), taken_for_sig)
+            used.add((name, sig))
+        else:
+            name = self.available(identifier(table["unique"][style]), used)
+            used.add(name)
+        function = name
+        if "function" in self.names:
+            base = self.render(self.names["function"], "names.function", owner_type=owner["type"], name=name)
+            function = self.available(base, self.seen_functions)
+            self.seen_functions.add(function)
         sep = self.convert["separator"]
         call = self.render(self.convert["call"], "convert.call", symbol=n["symbol"], args=sep.join(p["raw"] for p in params))
         member = dict(name=name, function=function, owner=owner["name"], owner_type=owner["type"],
                       udon_name=n["name"], symbol=n["symbol"], signature=table["signature"], member=n["member"],
                       overloaded=n["overloaded"], primary=table["primary"], static=n["static"], instance=not n["static"],
-                      generic=n["generic"], params=params, arguments=[p for p in params if not p["receiver"]],
+                      generic=n["generic"], params=params, arguments=arguments,
                       call=call, value=call)
         if "property" in n:
             member["property"] = n["property"]
