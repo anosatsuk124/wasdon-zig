@@ -73,6 +73,25 @@ SHA-256. To pin a version, set `WASDON_VERSION` to a release tag or replace `lat
 command with that tag. Language-pack authoring requires CLI 0.3.0 or newer, or a build from this
 checkout. [Build from source](#build-from-source)
 
+### Set up the Udon node catalog
+
+**In Unity**, open your Worlds project and let it finish importing. Wasdon reads the installed SDK and
+saves its node list under `Library/Wasdon/udon_nodes.txt`. It refreshes the file when the SDK version changes.
+
+**Using just the CLI?** Install the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0), then
+run these commands in your project directory. Setup downloads the official Worlds SDK 3.10.6 ZIP,
+verifies its checksum and writes `.wasdon/udon_nodes.txt`. The second command should list matching nodes.
+
+```sh
+wasdon nodes setup
+wasdon nodes search UnityEngineDebug.__Log__ --limit 1
+```
+
+Setup is a one-time operation. Once generated, the catalog works offline. If you already have the
+official package archive, use `wasdon nodes setup --sdk-zip /path/to/com.vrchat.worlds-3.10.6.zip`.
+To use an existing export from another project or SDK version, set `WASDON_NODE_CATALOG` to its
+absolute path. [Catalog setup and troubleshooting](docs/language-packs.md#node-list-maintenance)
+
 ### Agent skills
 
 | Install with | Command |
@@ -223,6 +242,7 @@ from the repository root.
 zig build            # installs zig-out/bin/wasdon and wasdon_zig
 zig build test       # translates, checks and executes the test programs
 zig build examples   # writes example modules under zig-out/wasm/
+zig-out/bin/wasdon nodes setup  # once, for stats, translation and Unity asset generation
 zig build stats      # reports sizes and executed instructions
 zig build unity      # regenerates the Unity example assets
 ```
@@ -290,6 +310,11 @@ Zig programs can import the `wasdon_zig` library and translate a module directly
 const std = @import("std");
 const wasdon = @import("wasdon_zig");
 
+// Initialize once before starting translation workers. Keep these bytes alive.
+pub fn useCatalog(bytes: []const u8) !void {
+    wasdon.udon.nodes.catalog = try wasdon.udon.nodes.Catalog.parse(bytes);
+}
+
 pub fn translate(gpa: std.mem.Allocator, wasm: []const u8, out: *std.Io.Writer) !void {
     const stats = try wasdon.translateBytes(gpa, wasm, out, .{});
     std.log.info("heap size {d}", .{stats.heapSize()});
@@ -303,4 +328,9 @@ and `wasdon.translator`. [Public library surface](src/root.zig)
 
 ## License
 
-[Apache License 2.0](LICENSE).
+> [!NOTE]
+> Wasdon is an independent tool for developing VRChat worlds. VRChat Inc. has no affiliation
+> with the project and has not endorsed it. Apache-2.0 covers Wasdon’s original contributions.
+> Third-party materials retain their own licenses. [Wasdon license](LICENSE) ·
+> [VRChat Materials License Agreement](https://hello.vrchat.com/legal/sdk) ·
+> [UdonSharp license](https://github.com/vrchat-community/UdonSharp/blob/master/LICENSE)

@@ -1,6 +1,8 @@
 # Zig build outputs / caches
 .zig-cache/
 zig-out/
+/tools/node-catalog/bin/
+/tools/node-catalog/obj/
 .wasdon/
 __pycache__/
 

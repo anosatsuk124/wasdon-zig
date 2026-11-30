@@ -29,6 +29,7 @@ const FuncType = wasm.types.FuncType;
 const Instruction = wasm.Instruction;
 
 pub const Error = error{
+    MissingNodeCatalog,
     /// The module needs something that cannot be expressed in Udon, or that
     /// this translator does not implement. `Diagnostics.message` says what.
     Unsupported,
@@ -108,6 +109,7 @@ pub fn translate(
     writer: *std.Io.Writer,
     options: Options,
 ) Error!Stats {
+    if (nodes.catalog.rows.len == 0) return error.MissingNodeCatalog;
     var t: Translator = try .init(gpa, mod, meta, options);
     defer t.deinit();
     try t.link();

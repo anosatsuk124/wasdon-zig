@@ -1,7 +1,7 @@
 //! Udon bindings shared by the examples.
 //!
 //! Every Udon extern is imported under its exact signature from
-//! `docs/udon_nodes.txt`; the translator calls an import named after an
+//! `Library/Wasdon/udon_nodes.txt`; the translator calls an import named after an
 //! extern as that extern (`docs/spec_host_import_conversion.md`). The
 //! wrappers below only give them readable names and types.
 //!

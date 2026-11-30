@@ -6,19 +6,20 @@ decisions depend on details the language description does not cover, and
 describes the emulator and checker in `src/udon/` that are built on those
 details.
 
-## 1. Where the facts come from
+## 1. Methodology and scope
 
-Everything in §2–§4 was read out of the IL of the VRChat Worlds SDK
-(`com.vrchat.worlds` 3.10.6: `VRC.Udon.VM.dll`, `VRC.Udon.Common.dll`,
-`VRC.Udon.UAssembly.dll`, `VRC.Udon.EditorBindings.dll`) and from the
-UdonSharp sources shipped with it. String literals and constants quoted here
-are exact; the control flow is a reconstruction. Nothing was executed in
-Unity.
+> [!NOTE]
+> These notes record the execution rules Wasdon uses to compile, test and debug programs
+> targeting VRChat worlds. Sections 2–4 draw on static analysis of the VM and assembler in
+> `com.vrchat.worlds` 3.10.6 and inspection of its accompanying UdonSharp sources.
+> Those sections describe that SDK version. The local emulator also implements Wasdon-specific
+> checks and test doubles, described in §5. [Public VM and assembly guide](https://creators.vrchat.com/worlds/udon/vm-and-assembly/) ·
+> [SDK license](https://hello.vrchat.com/legal/sdk)
 
 ## 2. Interpreter
 
 The bytecode is a `uint[]`; the program counter is a byte offset. The stack
-is a stack of `uint` heap indices (initial capacity 1024).
+contains `uint` heap indices.
 
 | Opcode | # | PC advance | Behaviour |
 |---|---|---|---|
@@ -35,16 +36,10 @@ is a stack of `uint` heap indices (initial capacity 1024).
 - The loop runs while `pc < 0xFFFFFFFF` and `pc + 3` is inside the bytecode.
   `JUMP, 0xFFFFFFFC` therefore ends execution normally; so does any other
   jump past the end.
-- Jump targets must be multiples of 4, otherwise
-  `Unaligned jump address '0x…'. Addresses must be aligned to 4-byte boundaries.`
-- `EXTERN` pops **exactly** the parameter count the wrapper reports for the
-  signature. Values left under them stay on the stack.
-- On first execution `EXTERN` replaces the string in its operand slot with a
-  cached delegate (`CachedUdonExternDelegate`); all call sites of one
-  signature share that slot.
-- Any exception sets `_halted`, and `UdonBehaviour.RunProgram` logs
-  `An exception occurred during Udon execution, this UdonBehaviour will be halted.`
-  and disables the behaviour. `_halted` is never cleared.
+- A jump target must be four-byte aligned. A misaligned jump faults.
+- `EXTERN` consumes exactly the number of parameters specified by its signature. Values
+  below them stay on the stack. Repeated calls can reuse the resolved signature.
+- An unhandled VM exception halts the behaviour. Later events do not run.
 - A program that references a signature the wrapper does not know fails when
   the behaviour loads its program, before any event runs.
 
@@ -52,38 +47,20 @@ is a stack of `uint` heap indices (initial capacity 1024).
 
 `UdonVM.MAX_VM_TIME_MS = 10000`. The check runs on `JUMP`, `JUMP_IF_FALSE`,
 `JUMP_INDIRECT` and `EXTERN` only, against a clock with ~100 ms resolution,
-per `Interpret()` call — that is, per event. Exceeding it throws
-`Program execution time exceeded max VM time of 10.0 seconds.` and halts the
-behaviour. Long computations must therefore be split across events (see the
+per `Interpret()` call — that is, per event. Exceeding the limit halts the behaviour. Long computations must therefore be split across events (see the
 `pi` and `mandelbrot` examples).
 
 ## 3. Heap
 
-The heap is an `IStrongBox[]`. Each slot holds a `StrongBox<T>`; the `T` is
-the slot's current type.
+Each heap address identifies a slot with a current type.
 
-- **Capacity.** `UdonHeap()` allocates `DEFAULT_CAPACITY = 512` slots.
-  `UdonHeap(uint capacity)` clamps to `MAXIMUM_CAPACITY = 1048576` without
-  complaint. Touching an address outside the array throws
-  `IndexOutOfRangeException`:
-  `Address: '512' is larger than the UdonVM's heap size of '512'.`
-  The consequences for assembling programs are in `docs/spec_heap_size.md`.
-- **Typed read** (`GetHeapVariable<T>`, used for every extern input, for
-  `JUMP_IF_FALSE` as `bool` and for `JUMP_INDIRECT` as `uint`): returns the
-  value if the box is exactly `StrongBox<T>`; otherwise returns `default(T)`
-  when the boxed value is null, the value when it `is T`, and throws
-  `Cannot retrieve heap variable of type 'X' as type 'Y'` when it is not.
-  An `Int32` is never readable as `UInt32`, `Int64`, or `Boolean`.
-- **Typed write** (`SetHeapVariable<T>`, used for every extern output):
-  reuses the box when it is already `StrongBox<T>`, otherwise replaces it
-  with a new one. The slot's type becomes `T`.
-- **`COPY`** never converts and never fails on a type difference: the
-  destination takes the source's type. When the types already match the
-  destination box is reused; when they differ a new box is allocated. For
-  primitives the type test is a linear chain (float, double, int, uint,
-  short, ushort, byte, sbyte, char, long, ulong, bool, string); arrays,
-  `object` and Unity structs fall through all thirteen tests and then go
-  through `IStrongBox.Value`.
+- **Capacity.** The default heap has 512 slots. A requested capacity above 1,048,576 is
+  clamped to that ceiling. An out-of-bounds access raises `IndexOutOfRangeException`.
+  See the [heap size notes](spec_heap_size.md) for sizing an assembly program.
+- **Typed read.** A null reference reads as the requested type's default. A non-null value
+  must be assignable to that type. An `Int32` cannot be read as `UInt32`, `Int64` or `Boolean`.
+- **Typed write.** Writing a value sets the slot's type. Changing types can allocate.
+- **`COPY`.** The destination acquires the source value and type without numeric conversion.
 
 Two consequences shape the translator:
 
@@ -99,9 +76,7 @@ Two consequences shape the translator:
 
 - Data declarations are assigned heap addresses sequentially from 0.
 - A string literal used as an instruction parameter becomes an anonymous
-  heap variable. **Identical literals share one slot**
-  (`CreateAnonymousStringVariable` keeps a `Dictionary<string, uint>`), so a
-  program's heap need is *declared variables + distinct string literals*.
+  heap variable. **Identical literals share one slot**, so a program's heap need is *declared variables + distinct string literals*.
   UdonSharp computes its heap size with exactly that formula.
 - The assembler performs no heap-size check; overflow surfaces as the
   `IndexOutOfRangeException` above, shown in the asset's "Assembly Error" box.
@@ -201,7 +176,7 @@ The three bugs found this way while bringing up the Rhai interpreter
 ## 6. The checker (`src/udon/check.zig`)
 
 `check` validates a parsed program against `docs/udon_specs.md` and the node
-list (`docs/udon_nodes.txt`). The translator's tests run it on every program
+list (`Library/Wasdon/udon_nodes.txt`). The translator's tests run it on every program
 they produce.
 
 | Spec | Check |

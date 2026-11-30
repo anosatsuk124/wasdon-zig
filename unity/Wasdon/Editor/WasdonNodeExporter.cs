@@ -11,13 +11,34 @@ namespace Wasdon
 {
     public static class WasdonNodeExporter
     {
+        internal static readonly string ProjectCatalog = Path.GetFullPath("Library/Wasdon/udon_nodes.txt");
+        private static string SdkVersion => PackageInfo.FindForAssetPath("Packages/com.vrchat.worlds/package.json").version;
+
+        [InitializeOnLoadMethod]
+        private static void OnEditorLoaded() => EditorApplication.delayCall += EnsureProjectCatalog;
+
+        internal static void EnsureProjectCatalog()
+        {
+            var version = SdkVersion;
+            if (File.Exists(ProjectCatalog))
+            {
+                using (var reader = File.OpenText(ProjectCatalog))
+                    if (reader.ReadLine() == "# wasdon-nodes-v1\t" + version && reader.Peek() >= 0) return;
+            }
+            Write(ProjectCatalog, version);
+        }
+
         [MenuItem("Tools/Wasdon/Export SDK Node Definitions")]
         public static void Export()
         {
             var path = Environment.GetEnvironmentVariable("WASDON_NODE_OUTPUT") ??
                 EditorUtility.SaveFilePanel("Export Worlds SDK node definitions", "", "udon_nodes", "txt");
             if (string.IsNullOrEmpty(path)) return;
-            var package = PackageInfo.FindForAssetPath("Packages/com.vrchat.worlds/package.json");
+            Write(path, SdkVersion);
+        }
+
+        private static void Write(string path, string version)
+        {
             var rows = new SortedDictionary<string, string>(StringComparer.Ordinal);
             foreach (var node in UdonEditorManager.Instance.GetNodeDefinitions())
             {
@@ -28,11 +49,20 @@ namespace Wasdon
                     throw new InvalidDataException("Conflicting SDK definitions for " + node.fullName);
                 rows[node.fullName] = row;
             }
-            using (var writer = new StreamWriter(path, false, new UTF8Encoding(false)) { NewLine = "\n" })
+            if (rows.Count == 0) throw new InvalidDataException("The Worlds SDK returned an empty node registry.");
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path)));
+            string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
             {
-                writer.WriteLine("# wasdon-nodes-v1\t" + package.version);
-                foreach (var row in rows.Values) writer.WriteLine(row);
+                using (var writer = new StreamWriter(temporary, false, new UTF8Encoding(false)) { NewLine = "\n" })
+                {
+                    writer.WriteLine("# wasdon-nodes-v1\t" + version);
+                    foreach (var row in rows.Values) writer.WriteLine(row);
+                }
+                if (File.Exists(path)) File.Replace(temporary, path, null);
+                else File.Move(temporary, path);
             }
+            finally { File.Delete(temporary); }
         }
 
         private static string TypeName(Type t)

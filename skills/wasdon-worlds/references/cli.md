@@ -45,6 +45,7 @@ ancestor that has one).
 | `wasdon nodes types [TEXT]` | Udon types: full and short names, value vs handle |
 | `wasdon nodes events [TEXT]` | standard events: label (`_onPlayerJoined`) and argument variables (`onPlayerJoinedPlayer`) |
 | `wasdon nodes names [TEXT] [--owner TYPE] [--limit N] [--style snake\|camel\|pascal] [--markdown]` | catalog naming table in the selected style. Repeat `--owner` for several exact Udon types. |
+| `wasdon nodes setup [--sdk-zip PATH] [--output PATH]` | generate a project-local catalog with the .NET 8 SDK (Unity generates it when the Worlds project opens) |
 | `wasdon nodes catalog [--raw] [--output FILE]` | the entire catalog as JSON, or the raw `udon_nodes.txt` rows |
 
 ## Translator, checker, emulator

@@ -58,7 +58,7 @@ These are the non-obvious target properties that shape every translation decisio
 - **Literals are limited.** Only `Int32`, `UInt32`, `Single` and `String` variables can have literal initial values. `Int64`/`Double`/inexact `Single` constants and data segments are decoded at startup from Base64 strings.
 - **No raw memory.** Linear memory is one `SystemByteArray`; loads go through `BitConverter`, stores through `Buffer.BlockCopy` (`docs/spec_linear_memory.md`).
 - **The heap has a fixed size chosen before assembly** — 512 slots in the stock asset. The translator reports the exact need and the Unity asset in `unity/Wasdon/` applies it (`docs/spec_heap_size.md`).
-- **Missing externs fail silently.** A signature not in `docs/udon_nodes.txt` makes the behaviour halt at load with no useful message; the checker rejects such programs.
+- **Missing externs fail silently.** A signature not in `Library/Wasdon/udon_nodes.txt` makes the behaviour halt at load with no useful message; the checker rejects such programs.
 - **Translator-time metadata via `__udon_meta`.** Per `docs/spec_udonmeta_conversion.md`, the module may carry a UTF-8 JSON blob describing fields, event bindings and options. It is located through the exports `__udon_meta_ptr` / `__udon_meta_len`, which `src/wasm/const_eval.zig` (`evalExportedI32`) only accepts as (a) an exported global whose init is a single `i32.const`, or (b) an exported nullary function whose body is exactly one `i32.const` or one `global.get` of such a global — anything else fails with `NonConstMetaLocator`. The byte range must lie inside one data segment (`MetaSpansMultipleSegments` otherwise). It is never read at run time, and it is optional.
 
 ## Documentation policy
@@ -90,7 +90,7 @@ Rule of thumb: if a file appears only because of *your* tool / editor / OS, it's
 
 - `docs/udon_specs.md` — Udon Assembly syntax, type-name rules, instruction set, EXTERN semantics. The target language reference.
 - `docs/udon_vm.md` — how the Udon VM, heap and assembler actually behave (from the SDK), and the emulator and checker built on that.
-- `docs/udon_nodes.txt` — every extern, type and event Udon exposes. The ground truth for what can be called.
+- `Library/Wasdon/udon_nodes.txt` — every extern, type and event Udon exposes. The ground truth for what can be called.
 - `docs/spec_call_return_conversion.md` — frames, the translation-time operand stack, calls/returns, control flow, recursion, events and initialization.
 - `docs/spec_numeric_conversion.md` — numeric instructions → externs, unsigned operations in the signed domain, conversions, constants and the constant pool.
 - `docs/spec_linear_memory.md` — linear memory as a `byte[]`: loads, stores, bulk operations, growth, data segments.

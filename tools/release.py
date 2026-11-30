@@ -51,10 +51,7 @@ def binary(args):
         python = stage / "libexec/python" / ("python.exe" if windows else "bin/python3")
         subprocess.run([python, "-I", "-B", "-c", "import hashlib, ssl, urllib.request, zipfile"], check=True)
         cli = stage / "bin" / exe
-        langs = json.loads(subprocess.check_output([cli, "language", "list", "--json"], cwd=stage))["languages"]
-        for lang in langs:
-            dest = stage / "share/wasdon/packs" / lang["id"] / "bindings"
-            subprocess.run([cli, "language", "bindings", lang["id"], "--output", dest], cwd=stage, check=True)
+        subprocess.run([cli, "language", "list", "--json"], cwd=stage, check=True, stdout=subprocess.DEVNULL)
         archive = args.output / (f"wasdon-{system}-{arch}" + (".zip" if windows else ".tar.gz"))
         pack_dir(stage, archive)
         (args.output / (archive.name + ".sha256")).write_text(f"{sha(archive)}  {archive.name}\n", encoding="ascii")

@@ -51,6 +51,18 @@ jobs:
         run: |
           zig build -Doptimize=ReleaseFast
           zig build test -Doptimize=ReleaseFast
+      - uses: actions/setup-dotnet@v5
+        if: matrix.platform == 'linux-x64'
+        with:
+          dotnet-version: '8.0.x'
+      - name: Verify the complete SDK interface on Linux
+        if: matrix.platform == 'linux-x64'
+        run: |
+          catalog="$RUNNER_TEMP/udon_nodes.txt"
+          zig-out/bin/wasdon nodes setup --output "$catalog"
+          echo "WASDON_NODE_CATALOG=$catalog" >> "$GITHUB_ENV"
+          zig build test -Doptimize=ReleaseFast -Dtest-catalog="$catalog"
+          python tools/test_catalog_export.py
       - name: Exercise the three packs and an external pack
         run: zig build test-sdk -Doptimize=ReleaseFast
       - name: Verify every generated extern declaration and call

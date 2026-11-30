@@ -97,7 +97,7 @@ the translator side is `docs/spec_host_import_conversion.md`.
 
 ## The catalog
 
-`node-catalog` (Zig) lists every node of `docs/udon_nodes.txt` with its
+`node-catalog` (Zig) lists every node of `Library/Wasdon/udon_nodes.txt` with its
 ports: name, Udon type, direction, `role` (`receiver`, `argument`,
 `generic`, `result`, `event`), WASM type and `passing` (`value`, `handle`,
 `cell`). `sdk/catalog.py` adds, for every extern, `owner`, `method`,
@@ -221,10 +221,48 @@ Unity project. Nothing downloads without `--install` or
 
 ## Node list maintenance
 
-`docs/udon_nodes.txt` records the Worlds SDK version and one ordinally
-sorted row per node. Unity's **Tools → Wasdon → Export SDK Node
-Definitions** regenerates it (batch mode: set `WASDON_NODE_OUTPUT` and call
-`Wasdon.WasdonNodeExporter.Export`). Rebuild the CLI afterwards.
+> [!NOTE]
+> The catalog describes the interfaces that Wasdon needs to check and compile world programs.
+> Unity obtains the names, port directions and types from the installed Worlds SDK through
+> `UdonEditorManager.GetNodeDefinitions()`. The file header records the SDK version.
+> [VRChat SDK terms](https://hello.vrchat.com/legal/sdk)
+
+Unity creates `Library/Wasdon/udon_nodes.txt` when the project opens and refreshes it after an SDK
+update. To save a separate copy, choose **Tools → Wasdon → Export SDK Node Definitions**. In batch
+mode set `WASDON_NODE_OUTPUT` and call `Wasdon.WasdonNodeExporter.Export`.
+
+Outside Unity, install the .NET 8 SDK and run `wasdon nodes setup` from your project root.
+This reads the compiled and C# registry declarations in VRChat's official 3.10.6 package and
+compares the result with the checksum of a Unity export. Setup downloads NuGet dependencies on
+first use. Pass `--sdk-zip PATH` to use an existing official package and `--output PATH` to select
+a destination. Ordinary CLI commands use the generated file offline.
+
+Set `WASDON_NODE_CATALOG` to an absolute filename to select a specific export. Otherwise Wasdon
+searches the current directory and its parents for the Unity catalog and then the standalone
+`.wasdon/udon_nodes.txt` at each level. If setup reports a checksum mismatch, check that the ZIP
+is the official 3.10.6 release. For another version, export from that version in Unity.
+Run `wasdon doctor --json` to check the detected SDK version and `wasdon nodes search UnityEngineDebug.__Log__ --limit 1`
+to try a lookup.
+
+If the project is on another drive or you keep the file outside the project, set the path in
+the shell where you run Wasdon. For example:
+
+```sh
+export WASDON_NODE_CATALOG="/path/to/My Worlds Project/Library/Wasdon/udon_nodes.txt"
+```
+
+```powershell
+$env:WASDON_NODE_CATALOG = 'C:\My Worlds Project\Library\Wasdon\udon_nodes.txt'
+```
+
+Language bindings are generated from the selected catalog during project setup.
+
+CI runs the .NET exporter on its standard Linux runner and tests every extern against that catalog.
+The Linux job needs network access to the public SDK and NuGet. Other platforms exercise the
+checker, emulator and packs with `test/catalog.txt`. That fixture records interfaces used by
+Wasdon’s tests and examples, with placeholder argument names where labels are irrelevant. Its
+header identifies it as a fixture. Releases include the exporter, binding
+templates and original Wasdon code. The SDK archive and full generated catalog stay local.
 
 ## Release verification
 

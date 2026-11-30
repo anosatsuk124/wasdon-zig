@@ -97,6 +97,11 @@ pub fn check(gpa: std.mem.Allocator, prog: *const Program) std.mem.Allocator.Err
     errdefer report.arena.deinit();
     var ctx: Ctx = .{ .a = report.arena.allocator(), .prog = prog };
 
+    if (nodes.catalog.rows.len == 0) {
+        try ctx.err(0, "load a Udon node catalog before checking assembly", .{});
+        report.errors = try ctx.errors.toOwnedSlice(ctx.a);
+        return report;
+    }
     for (prog.issues) |i| try ctx.err(i.line, "{s}", .{i.message});
     try checkVars(&ctx);
     try checkLabels(&ctx);
@@ -403,10 +408,10 @@ test "spec example 11.1 is clean" {
 }
 
 test "names" {
-    try testing.expect(isValidName("__this_is_a_variable[][]__>>>"));
-    try testing.expect(isValidName("_Number<0>"));
-    try testing.expect(!isValidName("222x"));
-    try testing.expect(!isValidName("$abc"));
+    try testing.expect(isValidName("_frame[2]<slot>"));
+    try testing.expect(isValidName("_lane<4>"));
+    try testing.expect(!isValidName("7laps"));
+    try testing.expect(!isValidName("$score"));
     try testing.expect(!isValidName("a.b"));
 }
 

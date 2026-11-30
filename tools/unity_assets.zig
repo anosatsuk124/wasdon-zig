@@ -28,6 +28,7 @@ const Options = struct {
 };
 
 pub fn main(init: std.process.Init) !u8 {
+    try wasdon.udon.nodes.loadForProcess(init);
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     const options = parseArgs(args) orelse {

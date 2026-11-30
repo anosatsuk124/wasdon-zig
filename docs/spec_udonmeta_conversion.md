@@ -367,7 +367,7 @@ All fields are optional (`docs/spec_linear_memory.md` §9).
         "enabled": true,
         "mode": "none"
       },
-      "default": "Akane"
+      "default": "Player One"
     },
     "doorOpen": {
       "source": {

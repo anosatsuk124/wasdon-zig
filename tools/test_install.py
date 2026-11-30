@@ -69,8 +69,16 @@ def install(root, base):
     result = json.loads(subprocess.check_output([cli, "language", "list", "--json"], cwd=root,
                                                 env=dict(env, PATH=str(cli.parent))))
     assert len(result["languages"]) == 3
+    assert not list((prefix / "share/wasdon").rglob("udon_nodes.txt"))
+    assert not list((prefix / "share/wasdon").rglob("VRC*.dll"))
+    fresh_env = env.copy()
+    fresh_env.pop("WASDON_NODE_CATALOG", None)
+    missing = subprocess.run([cli, "nodes", "search", "UnityEngineDebug"], cwd=root, env=fresh_env,
+                             capture_output=True, text=True)
+    assert missing.returncode and "wasdon nodes setup" in missing.stderr and "WASDON_NODE_CATALOG" in missing.stderr, missing
     for lang in result["languages"]:
-        assert (prefix / "share/wasdon/packs" / lang["id"] / "bindings").is_dir()
+        assert not (prefix / "share/wasdon/packs" / lang["id"] / "bindings").exists()
+    os.environ.setdefault("WASDON_NODE_CATALOG", str(Path(__file__).resolve().parents[1] / "test/catalog.txt"))
     subprocess.run([cli, "init", root / "first world", "--lang", "c"], cwd=root, check=True)
     built = json.loads(subprocess.check_output([cli, "build", root / "first world", "--json"], cwd=root))
     assert b"[info] Hello from Wasdon" in subprocess.check_output([cli, "run", built["assembly"]], cwd=root)

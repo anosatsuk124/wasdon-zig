@@ -30,7 +30,10 @@ This document relies on the structure, terminology, and definitions of the W3C W
 
 ## LICENSE / NOTICE
 
-This document includes material copied from or derived from **WebAssembly Core Specification** ([https://www.w3.org/TR/wasm-core-1/](https://www.w3.org/TR/wasm-core-1/)).
+> [!NOTE]
+> These notes accompany Wasdon’s WebAssembly parser. The source is the
+> [WebAssembly Core 1.0 Recommendation of 5 December 2019](https://www.w3.org/TR/2019/REC-wasm-core-1-20191205/).
+> Copyright © 2019 W3C® (MIT, ERCIM, Keio, Beihang).
 
 Copyright © 2023 W3C®. This software or document includes material copied from or derived from WebAssembly Core Specification, [https://www.w3.org/TR/wasm-core-1/](https://www.w3.org/TR/wasm-core-1/).
 
