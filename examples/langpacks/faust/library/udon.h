@@ -119,7 +119,7 @@ static inline __attribute__((always_inline)) String udon_str_len(const char *ptr
 #define udon_str(lit) udon_str_len((lit), (int32_t)(sizeof(lit) - 1))
 
 static inline __attribute__((always_inline)) String udon_concat(String a, String b) {
-    return String_Concat_SystemString_SystemString(a, b);
+    return String_concat_string_string(a, b);
 }
 
 static inline __attribute__((always_inline)) String udon_concat3(String a, String b, String c) {
@@ -131,57 +131,57 @@ static inline __attribute__((always_inline)) String udon_concat4(String a, Strin
 }
 
 static inline __attribute__((always_inline)) String udon_i32_str(int32_t v) {
-    return Int32_ToString_void(v);
+    return Int32_to_string(v);
 }
 
 static inline __attribute__((always_inline)) String udon_i64_str(int64_t v) {
-    return Int64_ToString_void(v);
+    return Int64_to_string(v);
 }
 
 static inline __attribute__((always_inline)) String udon_f32_str(float v) {
-    return Single_ToString_void(v);
+    return Single_to_string(v);
 }
 
 static inline __attribute__((always_inline)) String udon_f64_str(double v) {
-    return Double_ToString_void(v);
+    return Double_to_string(v);
 }
 
 static inline __attribute__((always_inline)) int32_t udon_str_length(String s) {
-    return String_get_Length(s);
+    return String_get_length(s);
 }
 
 static inline __attribute__((always_inline)) bool udon_str_is_null_or_empty(String s) {
-    return String_IsNullOrEmpty(s);
+    return String_is_null_or_empty(s);
 }
 
 /* ----------------------------------------------------------------- Logging */
 
 static inline __attribute__((always_inline)) void udon_log(SystemObject obj) {
-    Debug_Log_SystemObject(obj);
+    Debug_log(obj);
 }
 
 static inline __attribute__((always_inline)) void udon_log_s(String s) {
-    Debug_Log_SystemObject(String_as_object(s));
+    Debug_log(String_as_object(s));
 }
 
 #define udon_log_str(lit) udon_log_s(udon_str(lit))
 
 static inline __attribute__((always_inline)) void udon_warn(SystemObject obj) {
-    Debug_LogWarning_SystemObject(obj);
+    Debug_log_warning(obj);
 }
 
 static inline __attribute__((always_inline)) void udon_warn_s(String s) {
-    Debug_LogWarning_SystemObject(String_as_object(s));
+    Debug_log_warning(String_as_object(s));
 }
 
 #define udon_warn_str(lit) udon_warn_s(udon_str(lit))
 
 static inline __attribute__((always_inline)) void udon_error(SystemObject obj) {
-    Debug_LogError_SystemObject(obj);
+    Debug_log_error(obj);
 }
 
 static inline __attribute__((always_inline)) void udon_error_s(String s) {
-    Debug_LogError_SystemObject(String_as_object(s));
+    Debug_log_error(String_as_object(s));
 }
 
 #define udon_error_str(lit) udon_error_s(udon_str(lit))
@@ -189,43 +189,41 @@ static inline __attribute__((always_inline)) void udon_error_s(String s) {
 /* -------------------------------------------------------------- Networking */
 
 static inline __attribute__((always_inline)) VRCPlayerApi udon_local_player(void) {
-    return VRCSDKBaseNetworking_get_LocalPlayer();
+    return VRCSDKBaseNetworking_get_local_player();
 }
 
 static inline __attribute__((always_inline)) void udon_take_ownership(GameObject go) {
-    VRCSDKBaseNetworking_SetOwner(VRCSDKBaseNetworking_get_LocalPlayer(), go);
+    VRCSDKBaseNetworking_set_owner(VRCSDKBaseNetworking_get_local_player(), go);
 }
 
 static inline __attribute__((always_inline)) bool udon_is_owner(GameObject go) {
-    return VRCSDKBaseNetworking_IsOwner_UnityEngineGameObject(go);
+    return VRCSDKBaseNetworking_is_owner(go);
 }
 
 static inline __attribute__((always_inline)) void udon_request_serialization(UdonBehaviour self) {
-    IUdonEventReceiver_RequestSerialization(self);
+    IUdonEventReceiver_request_serialization(self);
 }
 
 static inline __attribute__((always_inline)) void udon_send_custom_event(UdonBehaviour target, String event_name) {
-    IUdonEventReceiver_SendCustomEvent(target, event_name);
+    IUdonEventReceiver_send_custom_event(target, event_name);
 }
 
 static inline __attribute__((always_inline)) void udon_send_custom_network_event(
     UdonBehaviour target, NetworkEventTarget dest, String event_name
 ) {
-    IUdonEventReceiver_SendCustomNetworkEvent_VRCUdonCommonInterfacesNetworkEventTarget_SystemString(
-        target, dest, event_name
-    );
+    IUdonEventReceiver_send_custom_network_event(target, dest, event_name);
 }
 
 static inline __attribute__((always_inline)) void udon_set_program_variable(
     UdonBehaviour target, String name, SystemObject value
 ) {
-    IUdonEventReceiver_SetProgramVariable(target, name, value);
+    IUdonEventReceiver_set_program_variable(target, name, value);
 }
 
 static inline __attribute__((always_inline)) SystemObject udon_get_program_variable(
     UdonBehaviour target, String name
 ) {
-    return IUdonEventReceiver_GetProgramVariable(target, name);
+    return IUdonEventReceiver_get_program_variable(target, name);
 }
 
 /* -------------------------------------------------- Memory <-> Udon Arrays */
@@ -233,7 +231,7 @@ static inline __attribute__((always_inline)) SystemObject udon_get_program_varia
 static inline __attribute__((always_inline)) void udon_copy_to_bytes(
     ByteArray mem, const void *src, ByteArray dst, int32_t dst_offset, int32_t byte_len
 ) {
-    SystemBuffer_BlockCopy(
+    SystemBuffer_block_copy(
         UDON_CAST(Array, mem), (int32_t)(uintptr_t)src,
         UDON_CAST(Array, dst), dst_offset, byte_len
     );
@@ -242,7 +240,7 @@ static inline __attribute__((always_inline)) void udon_copy_to_bytes(
 static inline __attribute__((always_inline)) void udon_copy_from_bytes(
     ByteArray mem, ByteArray src, int32_t src_offset, void *dst, int32_t byte_len
 ) {
-    SystemBuffer_BlockCopy(
+    SystemBuffer_block_copy(
         UDON_CAST(Array, src), src_offset,
         UDON_CAST(Array, mem), (int32_t)(uintptr_t)dst, byte_len
     );
@@ -251,7 +249,7 @@ static inline __attribute__((always_inline)) void udon_copy_from_bytes(
 static inline __attribute__((always_inline)) void udon_copy_f32_to_array(
     ByteArray mem, const float *src, SingleArray dst, int32_t dst_offset_elems, int32_t elem_count
 ) {
-    SystemBuffer_BlockCopy(
+    SystemBuffer_block_copy(
         UDON_CAST(Array, mem), (int32_t)(uintptr_t)src,
         UDON_CAST(Array, dst), dst_offset_elems * 4, elem_count * 4
     );
@@ -260,7 +258,7 @@ static inline __attribute__((always_inline)) void udon_copy_f32_to_array(
 static inline __attribute__((always_inline)) void udon_copy_f32_from_array(
     ByteArray mem, SingleArray src, int32_t src_offset_elems, float *dst, int32_t elem_count
 ) {
-    SystemBuffer_BlockCopy(
+    SystemBuffer_block_copy(
         UDON_CAST(Array, src), src_offset_elems * 4,
         UDON_CAST(Array, mem), (int32_t)(uintptr_t)dst, elem_count * 4
     );
@@ -269,19 +267,19 @@ static inline __attribute__((always_inline)) void udon_copy_f32_from_array(
 /* --------------------------------------------------------- Cells (ref/out) */
 
 #define UDON_CELL_NEW(ArrayType)            ArrayType##_ctor(1)
-#define UDON_CELL_GET(ArrayType, cell)      ArrayType##_Get((cell), 0)
-#define UDON_CELL_SET(ArrayType, cell, val) ArrayType##_Set((cell), 0, (val))
+#define UDON_CELL_GET(ArrayType, cell)      ArrayType##_get((cell), 0)
+#define UDON_CELL_SET(ArrayType, cell, val) ArrayType##_set((cell), 0, (val))
 
 static inline __attribute__((always_inline)) Int32Array udon_cell_i32_new(void) {
     return Int32Array_ctor(1);
 }
 
 static inline __attribute__((always_inline)) int32_t udon_cell_i32_get(Int32Array cell) {
-    return Int32Array_Get(cell, 0);
+    return Int32Array_get(cell, 0);
 }
 
 static inline __attribute__((always_inline)) void udon_cell_i32_set(Int32Array cell, int32_t v) {
-    Int32Array_Set(cell, 0, v);
+    Int32Array_set(cell, 0, v);
 }
 
 static inline __attribute__((always_inline)) SingleArray udon_cell_f32_new(void) {
@@ -289,23 +287,23 @@ static inline __attribute__((always_inline)) SingleArray udon_cell_f32_new(void)
 }
 
 static inline __attribute__((always_inline)) float udon_cell_f32_get(SingleArray cell) {
-    return SingleArray_Get(cell, 0);
+    return SingleArray_get(cell, 0);
 }
 
 static inline __attribute__((always_inline)) void udon_cell_f32_set(SingleArray cell, float v) {
-    SingleArray_Set(cell, 0, v);
+    SingleArray_set(cell, 0, v);
 }
 
 /* ------------------------------------------------------------------- Types */
 
 static inline __attribute__((always_inline)) Type udon_type_of(SystemObject obj) {
-    return SystemObject_GetType(obj);
+    return SystemObject_get_type(obj);
 }
 
 /* ------------------------------------------------------------- Math & Time */
 
 static inline __attribute__((always_inline)) float udon_delta_time(void) {
-    return Time_get_deltaTime();
+    return Time_get_delta_time();
 }
 
 static inline __attribute__((always_inline)) float udon_time(void) {
@@ -313,19 +311,19 @@ static inline __attribute__((always_inline)) float udon_time(void) {
 }
 
 static inline __attribute__((always_inline)) float udon_sqrtf(float x) {
-    return Mathf_Sqrt(x);
+    return Mathf_sqrt(x);
 }
 
 static inline __attribute__((always_inline)) int32_t udon_round_to_int(float x) {
-    return Mathf_RoundToInt(x);
+    return Mathf_round_to_int(x);
 }
 
 static inline __attribute__((always_inline)) float udon_sinf(float x) {
-    return Mathf_Sin(x);
+    return Mathf_sin(x);
 }
 
 static inline __attribute__((always_inline)) float udon_cosf(float x) {
-    return Mathf_Cos(x);
+    return Mathf_cos(x);
 }
 
 #endif /* WASDON_UDON_H */

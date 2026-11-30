@@ -17,7 +17,7 @@ wasdon language setup faust
 wasdon language doctor faust
 ```
 
-`setup` automatically downloads a pinned, SHA-256-verified Zig `0.16.0` archive into `~/.local/share/wasdon/toolchains/zig-0.16.0` if Zig is not found, and installs Faust `2.81.2` via `mise` (`mise install github:grame-cncm/faust@2.81.2`) if `mise` is available (otherwise install Faust via `brew install faust` or the [Faust releases](https://github.com/grame-cncm/faust/releases/tag/2.81.2)).
+`wasdon language setup faust` automatically downloads a pinned, SHA-256-verified Zig `0.16.0` archive into the per-user toolchain cache (`~/.local/share/wasdon/toolchains/faust/zig/0.16.0`) if Zig is not found. Faust `2.81.2` does not publish uniform cross-platform `.tar.gz` binaries (macOS ships a `.dmg`), so install Faust `2.81.2` from the [Faust releases](https://github.com/grame-cncm/faust/releases/tag/2.81.2), Homebrew, or `mise` (`~/.local/share/mise/installs/github-grame-cncm-faust/2.81.2/bin/faust`), and `wasdon language doctor faust` will detect it automatically.
 
 ### Create and build a project
 
@@ -124,10 +124,10 @@ UDON_EVENT(RenderBlock) {
 | **Networking** | `udon_local_player()`, `udon_take_ownership(go)`, `udon_is_owner(go)`, `udon_request_serialization(behaviour)`, `udon_send_custom_event(target, name)`, `udon_send_custom_network_event(target, dest, name)`, `udon_set_program_variable`, `udon_get_program_variable` |
 | **Memory ↔ Array** | `udon_copy_to_bytes`, `udon_copy_from_bytes`, `udon_copy_f32_to_array`, `udon_copy_f32_from_array` |
 | **Cells (`ref`/`out`)** | `udon_cell_i32_new/get/set`, `udon_cell_f32_new/get/set`, generic `UDON_CELL_NEW/GET/SET(ArrayType, ...)` |
-| **Types & Casts** | `udon_type_of(obj)`, `UDON_CAST(T, val)`, `UDON_AS_OBJECT(val)`, `UDON_IS_VALID(val)`, `<Type>_is_valid(v)` |
+| **Types & Casts** | `udon_type_of(obj)`, `UDON_CAST(T, val)`, `UDON_AS_OBJECT(val)`, `UDON_IS_VALID(val)` |
 | **Math & Time** | `udon_delta_time()`, `udon_time()`, `udon_sqrtf(x)`, `udon_round_to_int(x)`, `udon_sinf(x)`, `udon_cosf(x)` |
 
-Any of the 33,291 Udon externs can be called directly through Layer 2 (`<Owner>_<memberName>(...)` in `udon_typed.h`) or Layer 1 (`udon_raw.h`). Run `wasdon nodes search <query> --lang faust` to look up exact Layer 2 C signatures.
+Any of the 33,291 Udon externs can be called directly through Layer 2 (`<Owner>_<member_name>(...)` in `udon_typed.h`, using snake_case names from the CLI naming table) or Layer 1 (`udon_raw.h`). Run `wasdon nodes search <query> --lang faust` to look up exact Layer 2 C signatures.
 
 ## Conformance & Harness Responsibilities
 

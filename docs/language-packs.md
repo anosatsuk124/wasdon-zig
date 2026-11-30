@@ -179,8 +179,8 @@ and Faust. The interface-1 implementations were originally developed from
 the released CLI and its authoring skill in isolated directories. Rust
 generates snake-case members and builds with its pinned Cargo and rustc.
 Zig generates camel-case members. Both use unique overload names and keep
-full Udon type names. The bundled C, Rust and Zig packs and the Go and
-Swift example packs use the declarative interface 2 format. Each pack's
+full Udon type names. All seven packs (C, Rust, Zig, C++, Swift, Go and
+Faust) use the declarative interface 2 format. Each pack's
 acceptance check is
 `wasdon language conformance --coverage all`. Releases prebuild every
 bundled pack's `bindings/` (`tools/release.py binary`). Example packs are

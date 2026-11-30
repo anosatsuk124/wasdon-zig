@@ -1,0 +1,134 @@
+#:schema ./wasdon-language.schema.json
+interfaceVersion = 2
+id = "faust"
+displayName = "Faust"
+version = "0.2.0"
+
+[test]
+events = ["_start"]
+logs = ["[info] Hello from Wasdon"]
+
+[names]
+style = "snake"
+types = "pascal"
+overloading = false
+function = "{{owner_type}}_{{name}}"
+keywords = [
+  "auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else",
+  "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long", "register", "restrict",
+  "return", "short", "signed", "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned",
+  "void", "volatile", "while", "_Bool", "_Complex", "_Imaginary", "_Alignas", "_Alignof", "_Atomic",
+  "_Generic", "_Noreturn", "_Static_assert", "_Thread_local", "bool", "true", "false", "NULL",
+]
+param = "{{port}}"
+
+[types]
+SystemBoolean = "bool"
+SystemByte = "uint8_t"
+SystemSByte = "int8_t"
+SystemChar = "uint16_t"
+SystemInt16 = "int16_t"
+SystemUInt16 = "uint16_t"
+SystemInt32 = "int32_t"
+SystemUInt32 = "uint32_t"
+SystemInt64 = "int64_t"
+SystemUInt64 = "uint64_t"
+SystemSingle = "float"
+SystemDouble = "double"
+
+[wasm]
+i32 = "int32_t"
+i64 = "int64_t"
+f32 = "float"
+f64 = "double"
+
+[convert]
+call = "{{symbol}}({{args}})"
+to_raw.value = "({{raw_type}}){{expr}}"
+to_raw.handle = "{{expr}}.h"
+to_raw.cell = "{{expr}}.h"
+from_raw.SystemBoolean = "({{expr}}) != 0"
+from_raw.value = "({{type}}){{expr}}"
+from_raw.handle = "({{type}}){ {{expr}} }"
+
+[bindings]
+describe = "{{> signature}}"
+
+[probe]
+chunk = 64
+remove = ["**/*.dsp", "**/*.c"]
+
+[[tools]]
+name = "faust"
+command = "faust"
+version = "2.81.2"
+released = 2025-07-01
+check = [{ run = ["{{tools.faust}}", "--version"], expect = "FAUST Version 2.81.2" }]
+
+[[tools]]
+name = "zig"
+command = "zig"
+version = "0.16.0"
+released = 2026-04-13
+version_args = ["version"]
+
+[tools.download.macos-aarch64]
+url = "https://ziglang.org/download/0.16.0/zig-aarch64-macos-0.16.0.tar.xz"
+sha256 = "b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
+path = "zig-aarch64-macos-0.16.0/zig"
+
+[tools.download.macos-x86_64]
+url = "https://ziglang.org/download/0.16.0/zig-x86_64-macos-0.16.0.tar.xz"
+sha256 = "0387557ed1877bc6a2e1802c8391953baddba76081876301c522f52977b52ba7"
+path = "zig-x86_64-macos-0.16.0/zig"
+
+[tools.download.linux-x86_64]
+url = "https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz"
+sha256 = "70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00"
+path = "zig-x86_64-linux-0.16.0/zig"
+
+[tools.download.linux-aarch64]
+url = "https://ziglang.org/download/0.16.0/zig-aarch64-linux-0.16.0.tar.xz"
+sha256 = "ea4b09bfb22ec6f6c6ceac57ab63efb6b46e17ab08d21f69f3a48b38e1534f17"
+path = "zig-aarch64-linux-0.16.0/zig"
+
+[tools.download.windows-x86_64]
+url = "https://ziglang.org/download/0.16.0/zig-x86_64-windows-0.16.0.zip"
+sha256 = "68659eb5f1e4eb1437a722f1dd889c5a322c9954607f5edcf337bc3684a75a7e"
+path = "zig-x86_64-windows-0.16.0/zig.exe"
+
+[tools.download.windows-aarch64]
+url = "https://ziglang.org/download/0.16.0/zig-aarch64-windows-0.16.0.zip"
+sha256 = "aee38316ee4111717900f45dd3130145c39289e105541d737eb8c5ed653c78ef"
+path = "zig-aarch64-windows-0.16.0/zig.exe"
+
+[build]
+output = "{{out}}/program.wasm"
+depfiles = ["{{out}}/program.d"]
+
+[[build.steps]]
+each = "**/*.dsp"
+run = ["{{tools.faust}}", "-lang", "c", "-cn", "{{stem}}_dsp", "-o", "{{out}}/{{stem}}_dsp.h", "{{file}}"]
+
+[[build.steps]]
+run = [
+  "{{tools.zig}}", "cc",
+  "-target", "wasm32-freestanding",
+  "-mcpu=mvp+bulk_memory+sign_ext+nontrapping_fptoint",
+  "{{#release}}-O2{{/release}}",
+  "{{#debug}}-Og{{/debug}}",
+  "{{#debug}}-fno-sanitize=undefined{{/debug}}",
+  "-nostdlib",
+  "-ffunction-sections",
+  "-fdata-sections",
+  "-I", "{{project}}",
+  "-I", "{{project}}/bindings",
+  "-I", "{{out}}",
+  "-I", "{{project}}/bindings/faust_shim",
+  "-MMD", "-MF", "{{out}}/program.d",
+  "-Wl,--no-entry",
+  "-Wl,--export-dynamic",
+  "-Wl,--gc-sections",
+  "-o", "{{out}}/program.wasm",
+  { glob = "**/*.c", exclude = ["bindings/**", "build/**", ".wasdon/**"] },
+]

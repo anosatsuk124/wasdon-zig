@@ -1,0 +1,14 @@
+/* Generated coverage probe. */
+#include "udon_raw.h"
+
+__attribute__((export_name("_start")))
+void _start(void) {}
+
+{{#probe_chunks}}
+__attribute__((export_name("Probe{{index}}")))
+void Probe{{index}}(void) {
+{{#externs}}
+    {{symbol}}({{zero_args}});
+{{/externs}}
+}
+{{/probe_chunks}}

@@ -31,5 +31,5 @@ void interact() {
 void deserialized() { apply(); }
 void joined() {
     auto player = field::onPlayerJoinedPlayer();
-    if (player.isValid()) log(player.get_displayName());
+    if (player.isValid()) log(player.getDisplayName());
 }

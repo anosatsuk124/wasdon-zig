@@ -17,8 +17,8 @@ static dsp_dsp g_dsp;
 
 static void apply(void) {
     GameObject obj = target();
-    if (GameObject_is_valid(obj)) {
-        GameObject_SetActive(obj, switchOn());
+    if (UDON_IS_VALID(obj)) {
+        GameObject_set_active(obj, switchOn());
     }
 }
 
@@ -43,7 +43,7 @@ UDON_EVENT(_onDeserialization) {
 
 UDON_EVENT(_onPlayerJoined) {
     VRCPlayerApi player = onPlayerJoinedPlayer();
-    if (VRCPlayerApi_is_valid(player)) {
-        udon_log_s(VRCPlayerApi_get_displayName(player));
+    if (UDON_IS_VALID(player)) {
+        udon_log_s(VRCPlayerApi_get_display_name(player));
     }
 }

@@ -48,7 +48,7 @@ void step() { rows(clamp(field::rowsPerStep(),1,256)); }
 void run() { rows(side); }
 void readPixels() {
     auto dst = field::data();
-    if (dst.isValid() && dst.get_Length() >= side*side)
+    if (dst.isValid() && dst.getLength() >= side*side)
         copyToArray(field::memory(), pixels, side*side, dst);
 }
 static void decimal(char* dst, unsigned n) {

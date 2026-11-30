@@ -31,7 +31,7 @@ UDON_EVENT(_start) {
     say_int(udon_str("fib(20)="), fib(20));
 
     Int32Array cell = udon_cell_i32_new();
-    int32_t q = SystemMath_DivRem_SystemInt32_SystemInt32_SystemInt32Ref(31, 4, cell);
+    int32_t q = SystemMath_div_rem(31, 4, cell);
     int32_t r = udon_cell_i32_get(cell);
     udon_log_s(udon_concat4(udon_str("divrem="), udon_i32_str(q), udon_str(","), udon_i32_str(r)));
 
@@ -48,7 +48,7 @@ UDON_EVENT(_start) {
     say_int(udon_str("empty="), udon_str_is_null_or_empty(udon_str("")) ? 1 : 0);
 
     udon_log_s(udon_concat(udon_str("i64="), udon_i64_str((int64_t)1 << 40)));
-    say_int(udon_str("f64="), SystemConvert_ToInt32_SystemDouble(SystemMath_Sqrt(2.0) * 1000000.0));
+    say_int(udon_str("f64="), SystemConvert_to_int32_double(SystemMath_sqrt(2.0) * 1000000.0));
     say_int(udon_str("count="), count());
 }
 

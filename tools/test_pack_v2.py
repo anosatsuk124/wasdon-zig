@@ -148,6 +148,46 @@ class ContextTest(unittest.TestCase):
         self.assertEqual(ctx["events"][0]["arguments"][0]["variable"], "onFooWidget")
         self.assertEqual(ctx["probe_chunks"][0]["externs"], ctx["externs"])
 
+    def test_overloading_disambiguates_same_param_types(self):
+        m = load(SDK / "packs/c/wasdon-language.toml")
+        m["names"] = dict(m["names"], style="camel", overloading=True)
+        m["names"].pop("function", None)
+        def port(name, type_name, role, passing):
+            return dict(name=name, type=type_name, direction="out" if role == "result" else "in",
+                        role=role, passing=passing, wasm="i32")
+        nodes = [dict(kind="type", name="Type_" + name, ports=[]) for name in
+                 ("SystemObject", "SystemType", "SystemInt32", "SystemBoolean", "Widget", "Component")]
+        nodes += [
+            # Distinct parameter types share the plain name.
+            dict(kind="extern", name="Widget.__Find__SystemInt32__Component", ports=[
+                port("instance", "Widget", "receiver", "handle"), port("id", "SystemInt32", "argument", "value"),
+                port("", "Component", "result", "handle")]),
+            dict(kind="extern", name="Widget.__Find__SystemBoolean__Component", ports=[
+                port("instance", "Widget", "receiver", "handle"), port("flag", "SystemBoolean", "argument", "value"),
+                port("", "Component", "result", "handle")]),
+            # Same native parameter list (Type) differing only in return type must disambiguate.
+            dict(kind="extern", name="Widget.__GetComponent__SystemType__Component", ports=[
+                port("instance", "Widget", "receiver", "handle"), port("type", "SystemType", "argument", "handle"),
+                port("", "Component", "result", "handle")]),
+            dict(kind="extern", name="Widget.__GetComponent__T", ports=[
+                port("instance", "Widget", "receiver", "handle"), port("type", "SystemType", "generic", "handle"),
+                port("", "SystemObject", "result", "handle")]),
+            # Return-type-only operator overloads must disambiguate.
+            dict(kind="extern", name="Widget.__op_Explicit__Widget__SystemBoolean", ports=[
+                port("value", "Widget", "argument", "handle"), port("", "SystemBoolean", "result", "value")]),
+            dict(kind="extern", name="Widget.__op_Explicit__Widget__SystemInt32", ports=[
+                port("value", "Widget", "argument", "handle"), port("", "SystemInt32", "result", "value")]),
+        ]
+        ctx = Context(m, enrich(dict(nodes=nodes, sdkVersion="test"))).data
+        owner = next(o for o in ctx["owners"] if o["name"] == "Widget")
+        by_udon = {member["udon_name"]: member["name"] for member in owner["members"]}
+        self.assertEqual(by_udon["Widget.__Find__SystemInt32__Component"], "find")
+        self.assertEqual(by_udon["Widget.__Find__SystemBoolean__Component"], "find")
+        self.assertEqual(by_udon["Widget.__GetComponent__SystemType__Component"], "getComponent")
+        self.assertNotEqual(by_udon["Widget.__GetComponent__T"], "getComponent")
+        self.assertEqual(by_udon["Widget.__op_Explicit__Widget__SystemBoolean"], "opExplicit")
+        self.assertNotEqual(by_udon["Widget.__op_Explicit__Widget__SystemInt32"], "opExplicit")
+
     def test_overloading_disambiguates_identical_signatures(self):
         m = load(SDK / "packs/c/wasdon-language.toml")
         m["names"] = dict(m["names"], style="camel", overloading=True)

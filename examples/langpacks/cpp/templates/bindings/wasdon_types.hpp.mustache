@@ -1,0 +1,59 @@
+#pragma once
+#include "wasdon_sys.hpp"
+namespace wasdon {
+{{#owners}}
+struct {{type}};
+{{/owners}}
+struct Handle {
+    int raw;
+    explicit constexpr Handle(int h) : raw(h) {}
+    template<class T> constexpr T cast() const { return T(raw); }
+    constexpr operator SystemObject() const;
+    bool isValid() const { return sys::VRCSDKBaseUtilities_IsValid__SystemObject__SystemBoolean(raw) != 0; }
+};
+template<class T> struct ArrayOf;
+template<class T> struct Cell : Handle {
+    using Handle::Handle;
+    using Traits = ArrayOf<T>;
+    using Array = typename Traits::Array;
+    static Cell make() { return Cell(Array::ctor(1).raw); }
+    constexpr operator Array() const { return this->template cast<Array>(); }
+    T value() const { return this->template cast<Array>().get(0); }
+    void set(T value) const { this->template cast<Array>().set(0, value); }
+};
+{{#owners}}
+struct {{type}}{{#is_handle}} : Handle{{/is_handle}} {
+{{#is_handle}}
+    using Handle::Handle;
+{{#members}}
+    /// {{signature}} (`{{udon_name}}`)
+    {{#static}}static {{/static}}{{#result}}{{type}}{{/result}}{{^result}}void{{/result}} {{name}}({{#instance}}{{#arguments}}{{type}} {{name}}{{^last}}, {{/last}}{{/arguments}}{{/instance}}{{#static}}{{#params}}{{type}} {{name}}{{^last}}, {{/last}}{{/params}}{{/static}}){{#instance}} const{{/instance}};
+{{/members}}
+{{/is_handle}}
+{{^is_handle}}
+{{#members}}
+    /// {{signature}} (`{{udon_name}}`)
+    static {{#result}}{{type}}{{/result}}{{^result}}void{{/result}} {{name}}({{#params}}{{type}} {{name}}{{^last}}, {{/last}}{{/params}});
+{{/members}}
+{{/is_handle}}
+};
+{{/owners}}
+constexpr Handle::operator SystemObject() const { return SystemObject(raw); }
+{{#owners}}
+{{#array}}
+template<> struct ArrayOf<{{element}}> { using Array = {{type}}; };
+{{/array}}
+{{/owners}}
+{{#owners}}
+{{#is_handle}}
+{{#members}}
+inline __attribute__((always_inline)) {{#result}}{{type}}{{/result}}{{^result}}void{{/result}} {{owner_type}}::{{name}}({{#instance}}{{#arguments}}{{type}} {{name}}{{^last}}, {{/last}}{{/arguments}}{{/instance}}{{#static}}{{#params}}{{type}} {{name}}{{^last}}, {{/last}}{{/params}}{{/static}}){{#instance}} const{{/instance}} { {{#instance}}const auto& self = *this; {{/instance}}{{#result}}return {{/result}}{{value}}; }
+{{/members}}
+{{/is_handle}}
+{{^is_handle}}
+{{#members}}
+inline __attribute__((always_inline)) {{#result}}{{type}}{{/result}}{{^result}}void{{/result}} {{owner_type}}::{{name}}({{#params}}{{type}} {{name}}{{^last}}, {{/last}}{{/params}}) { {{#result}}return {{/result}}{{value}}; }
+{{/members}}
+{{/is_handle}}
+{{/owners}}
+}

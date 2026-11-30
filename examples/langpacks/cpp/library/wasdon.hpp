@@ -5,29 +5,29 @@ namespace wasdon {
 /// Copy UTF-8 bytes into a managed string. The literal overload excludes the terminator.
 inline String str(const char* bytes, int length) { return String(sys::copyString(bytes, length)); }
 template<unsigned N> inline String str(const char (&text)[N]) { return str(text, N-1); }
-inline String concat(String a, String b) { return String::concat_SystemString_SystemString(a,b); }
-inline String toString(int n) { return Int32Ops::toString_void(n); }
-inline String toString(long long n) { return Int64Ops::toString_void(n); }
-inline String toString(float n) { return SingleOps::toString_void(n); }
-inline String toString(double n) { return DoubleOps::toString_void(n); }
+inline String concat(String a, String b) { return String::concat(a, b); }
+inline String toString(int n) { return Int32::toString(n); }
+inline String toString(long long n) { return Int64::toString(n); }
+inline String toString(float n) { return Single::toString(n); }
+inline String toString(double n) { return Double::toString(n); }
 
 /// Send a managed object or UTF-8 literal to the Unity console.
-inline void log(SystemObject x) { Debug::log_SystemObject(x); }
-inline void warn(SystemObject x) { Debug::logWarning_SystemObject(x); }
-inline void error(SystemObject x) { Debug::logError_SystemObject(x); }
+inline void log(SystemObject x) { Debug::log(x); }
+inline void warn(SystemObject x) { Debug::logWarning(x); }
+inline void error(SystemObject x) { Debug::logError(x); }
 template<unsigned N> inline void log(const char (&s)[N]) { log(str(s)); }
 template<unsigned N> inline void warn(const char (&s)[N]) { warn(str(s)); }
 template<unsigned N> inline void error(const char (&s)[N]) { error(str(s)); }
 
 /// Use the local player as the new owner before mutating a synced variable.
 inline void takeOwnership(GameObject go) {
-    VRCSDKBaseNetworking::setOwner(VRCSDKBaseNetworking::get_LocalPlayer(), go);
+    VRCSDKBaseNetworking::setOwner(VRCSDKBaseNetworking::getLocalPlayer(), go);
 }
-inline bool isOwner(GameObject go) { return VRCSDKBaseNetworking::isOwner_UnityEngineGameObject(go); }
+inline bool isOwner(GameObject go) { return VRCSDKBaseNetworking::isOwner(go); }
 inline void requestSerialization(IUdonEventReceiver self) { self.requestSerialization(); }
 inline void sendCustomEvent(IUdonEventReceiver target, String event) { target.sendCustomEvent(event); }
 inline void sendCustomNetworkEvent(IUdonEventReceiver target, NetworkEventTarget group, String event) {
-    target.sendCustomNetworkEvent_VRCUdonCommonInterfacesNetworkEventTarget_SystemString(group,event);
+    target.sendCustomNetworkEvent(group, event);
 }
 inline void setProgramVariable(IUdonEventReceiver target, String name, SystemObject value) {
     target.setProgramVariable(name,value);
@@ -36,7 +36,7 @@ inline SystemObject getProgramVariable(IUdonEventReceiver target, String name) {
     return target.getProgramVariable(name);
 }
 inline Type typeOf(SystemObject object) { return object.getType(); }
-inline float deltaTime() { return Time::get_deltaTime(); }
+inline float deltaTime() { return Time::getDeltaTime(); }
 
 /// Pass the __G__memory field, a byte range, and a managed array with sufficient capacity.
 inline void copyToArray(ByteArray memory, const void* src, int length, ByteArray dst, int offset=0) {
