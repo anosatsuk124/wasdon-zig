@@ -130,6 +130,7 @@ in the CLI:
 
 | case | passes when |
 |---|---|
+| `release-age` | every interface-2 tool was `released` at least seven days ago or names the `security` advisory it fixes (`docs/supply-chain.md`); skipped for interface 1 |
 | `bindings` | generate writes files; describe maps every extern |
 | `template` | the starter builds and logs the manifest's lines |
 | `switch` | `switch-test`: owner toggles, a late joiner receives the synced state and `_onDeserialization` applies it, ownership moves and returns, `target` follows on both VMs |
@@ -137,7 +138,7 @@ in the CLI:
 | `julia` | `conformance/julia` logs `julia 064x064 iter=032 fnv=0xb24c8a2f` and exports `Load`, `Step`, `Run`, `Read`, `SelfTest` |
 | `coverage` | probe programs, one per shard, call the sampled externs through the raw bindings; every one appears as an `EXTERN` in the translated program (`--coverage all` covers all 33,291) |
 
-`wasdon language validate` runs `bindings`, `template`, `switch` (unless
+`wasdon language validate` runs `release-age`, `bindings`, `template`, `switch` (unless
 `test.switch` is false) and `abi`/`julia` when present. The reference
 programs in `sdk/conformance/reference/` are written against the bare ABI
 in Zig; `tools/test_sdk.py` keeps the skill's copies identical. The Julia

@@ -20,7 +20,7 @@ import shutil
 import tempfile
 
 EXPECTED = json.loads((Path(__file__).resolve().parent / "conformance" / "expected.json").read_text(encoding="utf-8"))
-CASES = ("bindings", "template", "switch", "abi", "julia", "coverage")
+CASES = ("release-age", "bindings", "template", "switch", "abi", "julia", "coverage")
 
 
 class CaseFailure(Exception):
@@ -46,9 +46,6 @@ def stats(output):
 def run(host, core, pack, cases=CASES, coverage=1024, shard=2048):
     """Run the selected cases; never stops at the first failure."""
     results = []
-    if pack.manifest.get("interfaceVersion") == 2:
-        findings = manifest.release_age_findings(pack.manifest)
-        results.append({"name": "release-age", "passed": not findings, **({"error": "; ".join(findings)} if findings else {})})
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         bindings_dir = root / "bindings"
@@ -129,6 +126,16 @@ def case_template(host, core, pack, root, bindings_dir, *_):
     return {"events": spec["events"]}
 
 
+def case_release_age(host, core, pack, *_):
+    """Pinned toolchains must have been public for a week (docs/supply-chain.md)."""
+    if pack.manifest["interfaceVersion"] != 2:
+        return {"skipped": True}
+    findings = manifest.release_age_findings(pack.manifest)
+    if findings:
+        raise CaseFailure("; ".join(findings))
+    return {"tools": {t["name"]: t["released"] for t in pack.manifest.get("tools", [])}}
+
+
 def case_switch(host, core, pack, root, bindings_dir, *_):
     if pack.manifest["interfaceVersion"] == 2 and not pack.manifest["test"].get("switch", True):
         return {"skipped": True}
@@ -189,5 +196,5 @@ def case_coverage(host, core, pack, root, bindings_dir, coverage, shard):
     return {"externs": checked, "of": len([n for n in data["nodes"] if n["kind"] == "extern"])}
 
 
-CASE_FUNCTIONS = {"bindings": case_bindings, "template": case_template, "switch": case_switch,
+CASE_FUNCTIONS = {"release-age": case_release_age, "bindings": case_bindings, "template": case_template, "switch": case_switch,
                   "abi": reference_case("abi"), "julia": reference_case("julia"), "coverage": case_coverage}

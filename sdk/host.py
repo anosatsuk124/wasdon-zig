@@ -187,7 +187,7 @@ def build(core, pack, project, output, registry, profile="release"):
 
 def validate(core, pack):
     """The quick check: template, switch and, when present, the reference programs."""
-    cases = ["bindings", "template"]
+    cases = ["release-age", "bindings", "template"]
     if pack.manifest["test"].get("switch", True):
         cases.append("switch")
     cases += [c for c in ("abi", "julia") if (pack.root / "conformance" / c).is_dir()]
