@@ -35,7 +35,7 @@ func _start() {
 	udon.Log(udon.Concat4(udon.Str("divrem="), udon.Int32String(q), udon.Str(","), udon.Int32String(r)))
 
 	sayInt("sqrt=", udon.RoundToInt(udon.Sqrtf(1764.0)))
-	sayInt("len=", udon.Str("hello").Get_Length())
+	sayInt("len=", udon.Str("hello").GetLength())
 	sayInt("empty=", udon.BoolToInt32(udon.IsNullOrEmpty(udon.Str(""))))
 
 	udon.Log(udon.Concat(udon.Str("i64="), udon.Int64String(int64(1)<<40)))

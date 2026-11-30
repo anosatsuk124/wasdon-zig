@@ -44,7 +44,7 @@ func _onDeserialization() {
 func _onPlayerJoined() {
 	player := GetOnPlayerJoinedPlayer()
 	if udon.IsValidHandle(player) {
-		udon.Log(player.Get_displayName())
+		udon.Log(player.GetDisplayName())
 	}
 }
 

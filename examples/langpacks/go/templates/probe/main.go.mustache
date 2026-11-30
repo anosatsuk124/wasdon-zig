@@ -1,0 +1,17 @@
+package main
+
+import "wasdon/bindings/sys"
+
+//export _start
+func _start() {}
+{{#probe_chunks}}
+
+//export Probe{{index}}
+func Probe{{index}}() {
+{{#externs}}
+	{{#result}}_ = {{/result}}sys.{{symbol}}({{zero_args}})
+{{/externs}}
+}
+{{/probe_chunks}}
+
+func main() {}
