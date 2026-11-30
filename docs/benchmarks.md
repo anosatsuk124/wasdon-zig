@@ -821,6 +821,20 @@ byte for byte what they were, the statistics table for all eighteen
 examples (Rhai, mruby and the Linux kernel included) is identical, and
 the 251 tests pass.
 
+## C binding generation
+
+End-to-end wall time on macOS arm64 for `wasdon language bindings sdk/packs/c
+--output <empty directory>`, including catalog loading and all four headers:
+
+| Generator | Externs | Seconds |
+|---|---:|---:|
+| Interface 1, Python C pack | 33,291 | 2.43 |
+| Interface 2, compiled Mustache templates | 33,291 | 2.01 |
+
+Both runs used the same CLI binary and Worlds SDK 3.10.6 catalog. The raw
+header matched byte for byte. C Julia `SelfTest` executed 2,734,665 Udon
+instructions with both packs.
+
 ## How the numbers are produced
 
 ```sh

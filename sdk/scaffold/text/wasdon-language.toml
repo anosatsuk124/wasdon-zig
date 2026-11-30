@@ -1,0 +1,76 @@
+#:schema ./wasdon-language.schema.json
+interfaceVersion = 2
+id = "@PACK_ID@"
+displayName = "Text"
+version = "0.1.0"
+
+[test]
+events = ["_start"]
+logs = ["[info] Hello from Wasdon"]
+switch = false
+
+[types]
+SystemBoolean = "bool"
+SystemByte = "u8"
+SystemSByte = "i8"
+SystemChar = "u16"
+SystemInt16 = "i16"
+SystemUInt16 = "u16"
+SystemInt32 = "i32"
+SystemUInt32 = "u32"
+SystemInt64 = "i64"
+SystemUInt64 = "u64"
+SystemSingle = "f32"
+SystemDouble = "f64"
+
+[wasm]
+i32 = "i32"
+i64 = "i64"
+f32 = "f32"
+f64 = "f64"
+
+[convert]
+call = "sys.{{symbol}}({{args}})"
+
+[bindings]
+describe = "sys.{{symbol}}({{#params}}{{wasm}}{{^last}}, {{/last}}{{/params}})"
+
+[[tools]]
+name = "zig"
+command = "zig"
+version = "0.16.0"
+version_args = ["version"]
+
+[tools.download.macos-aarch64]
+url = "https://ziglang.org/download/0.16.0/zig-aarch64-macos-0.16.0.tar.xz"
+sha256 = "b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
+path = "zig-aarch64-macos-0.16.0/zig"
+
+[tools.download.macos-x86_64]
+url = "https://ziglang.org/download/0.16.0/zig-x86_64-macos-0.16.0.tar.xz"
+sha256 = "0387557ed1877bc6a2e1802c8391953baddba76081876301c522f52977b52ba7"
+path = "zig-x86_64-macos-0.16.0/zig"
+
+[tools.download.linux-x86_64]
+url = "https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz"
+sha256 = "70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00"
+path = "zig-x86_64-linux-0.16.0/zig"
+
+[tools.download.linux-aarch64]
+url = "https://ziglang.org/download/0.16.0/zig-aarch64-linux-0.16.0.tar.xz"
+sha256 = "ea4b09bfb22ec6f6c6ceac57ab63efb6b46e17ab08d21f69f3a48b38e1534f17"
+path = "zig-aarch64-linux-0.16.0/zig"
+
+[tools.download.windows-x86_64]
+url = "https://ziglang.org/download/0.16.0/zig-x86_64-windows-0.16.0.zip"
+sha256 = "68659eb5f1e4eb1437a722f1dd889c5a322c9954607f5edcf337bc3684a75a7e"
+path = "zig-x86_64-windows-0.16.0/zig.exe"
+
+[tools.download.windows-aarch64]
+url = "https://ziglang.org/download/0.16.0/zig-aarch64-windows-0.16.0.zip"
+sha256 = "aee38316ee4111717900f45dd3130145c39289e105541d737eb8c5ed653c78ef"
+path = "zig-aarch64-windows-0.16.0/zig.exe"
+
+[build]
+output = "{{out}}/program.wasm"
+steps = [{ run = ["{{tools.zig}}", "build-exe", "main.zig", "-target", "wasm32-freestanding", "-mcpu=mvp", "-fno-entry", "-rdynamic", "{{#release}}-OReleaseSmall{{/release}}", "{{#debug}}-OReleaseSafe{{/debug}}", "-femit-bin={{out}}/program.wasm"] }]

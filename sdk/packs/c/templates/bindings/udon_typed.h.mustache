@@ -1,0 +1,11 @@
+{{> header}}
+#ifndef WASDON_UDON_TYPED_H
+#define WASDON_UDON_TYPED_H
+#include "udon_sys.h"
+#include "udon_types.h"
+{{#owners}}
+{{#members}}
+static inline __attribute__((always_inline)) {{> signature}} { {{#result}}return {{/result}}{{value}}; }
+{{/members}}
+{{/owners}}
+#endif

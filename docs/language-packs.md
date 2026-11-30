@@ -11,13 +11,19 @@ CPython; source builds use `python3` (3.11+).
 ```
 sdk/
   host.py            command line, projects, build pipeline
-  registry.py        pack manifest (interface version 1), wasdon.lock.json, ZIP distribution
+  registry.py        pack discovery, wasdon.lock.json, ZIP distribution
+  manifest.py        TOML loading, defaults and schema validation
+  context.py         public template context built from the enriched catalog
+  mustache.py        compiled source and snippet templates
+  steps.py, tools.py step execution and pinned toolchains
+  declarative.py     interface-2 pack actions
+  schema/            manifest and context JSON Schemas
   catalog.py         the enriched node catalog (below)
   conformance.py     `wasdon language conformance`
   skills.py          `wasdon skills install`, managed copies
   conformance/       expected.json (the CLI-owned expectations) and reference/ programs
-  scaffold/native/   `wasdon language new` (default): the binding-generator framework
-  scaffold/text/     `--template text`: a tiny working language for protocol tests
+  scaffold/native/   `wasdon language new` (default): native pack skeleton
+  scaffold/text/     `--template text`: a working UTF-8 text pack
   packs/<id>/        bundled packs (Zig, Rust, C)
 skills/
   wasdon-worlds/                    build worlds with an installed pack
@@ -30,35 +36,40 @@ examples/langpacks/<id>/            example packs (C++, Swift, Go, Faust)
 version is `-Dversion=…`, else the `vX.Y.Z` tag on the checked-out commit,
 else `0.0.0-dev`.
 
-## The protocol
+## Pack format
 
-A pack is a directory with `wasdon-language.json` (`id`, `displayName`,
-semantic `version`, `interfaceVersion: 1`, `template`, the four
-`commands`, and `test` with `events`, `logs` and optional `switch: false`).
-Each action runs the command's argv (a pack-relative executable or `.py`
-script) with the pack as working directory and the environment variables
-`WASDON_SDK` and `WASDON_CLI`. The request is one JSON object on stdin
-(`interfaceVersion`, `action`, `language`, `packRoot`, …) and the reply one
-JSON object on stdout with `interfaceVersion: 1`, or `error`.
+An interface-2 pack contains `wasdon-language.toml`, Mustache templates and
+code in its own language. The SDK host validates the manifest, projects the
+enriched catalog into the pack's naming and type conventions, renders source
+files, resolves pinned tools and executes the build steps. The C pack
+in `sdk/packs/c` is a complete implementation.
 
-| action | request | reply |
-|---|---|---|
-| `doctor` | | `ready`, details |
-| `setup` | | as doctor, after installing |
-| `bindings` `generate` | catalog + `outputDir` | writes the package |
-| `bindings` `describe` | catalog (possibly filtered) | `calls`: node name → declaration |
-| `bindings` `probe` | catalog subset + `projectDir` | rewrites the project to call every given extern |
-| `build` | `projectDir`, `outputDir` | `wasm`, optional `metadata`, `dependencies` |
+The [manifest contract](language-pack-manifest.md) defines the layout,
+template context, tool resolution and build steps. Use the two JSON Schemas
+and an actual context when writing a pack:
 
-The host translates the module with `--strict` (and `--meta` when metadata
-was returned), checks the assembly, and publishes `program.wasm`,
-`program.uasm` and `metadata.json` under the SHA-256 of the three inputs.
-`build.json` records the latest result; Unity watches the dependencies.
-`probe` was added for the coverage case; packs written before it fail only
-that case.
+```sh
+wasdon language new demo
+cd demo
+wasdon language context . --output context.json
+wasdon language bindings . --output /tmp/demo-bindings
+wasdon language validate .
+wasdon language conformance . --coverage all
+```
 
-The skill's `references/protocol.md` is the author-facing version of this
-section and must stay consistent with it.
+The host translates the built module with `--strict` and the declared
+metadata, checks the assembly and publishes `program.wasm`, `program.uasm`
+and optional `metadata.json` under their content hash. `build.json` records
+the latest successful result and the files Unity watches.
+
+### Deprecated interface 1
+
+Packs distributed for CLI 0.2 can keep their `wasdon-language.json` and
+executable protocol. The host runs the declared `doctor`, `setup`,
+`bindings` (generate, describe, probe) and `build` commands in the pack
+directory with `WASDON_SDK` and `WASDON_CLI`. Both stdin and stdout carry
+one JSON object with `interfaceVersion: 1`. The Rust, Zig and example packs
+continue to exercise this protocol during the migration.
 
 ## The `wasdon.v1` ABI
 
@@ -134,25 +145,24 @@ kernel is Q12 fixed point in `i32` with truncating division, so every
 language produces the same bytes; the reference executes 2,782,187 Udon
 instructions (639,576 EXTERNs) for `SelfTest` at `-OReleaseSmall`.
 
-## The native scaffold
+## Scaffolds
 
-`wasdon language new <id>` copies `sdk/scaffold/native`: `pack.py` and
-`wasdon_pack/` (protocol dispatch, a `Catalog`/`Node`/`Port`/`Type` model,
-naming helpers `sanitize`, `escape`, `snake_case`, `unique`, and toolchain
-helpers `which` — which skips mise/asdf shims, since builds run in
-temporary directories where a shim finds no version — `install_archive`,
-`download` with SHA-256, `depfile_inputs`, `project_inputs`) are complete;
-the author writes `lang/toolchain.py`, `lang/bindings.py`, `lang/build.py`,
-`library/`, `template/` and the two conformance programs. The build wrapper
-returns `wasdon.meta.json` automatically and lists every project file as a
-dependency.
+`wasdon language new <id>` writes a native manifest, both editor schemas,
+sample raw, typed and probe templates, and the starter and conformance
+metadata. Fill in the `TODO(lang)` compiler, build command and source
+templates, then implement the three programs in the pack language.
+`wasdon language schema --output <dir>` refreshes the schema files.
+
+`--template text` creates a working external pack. Its Zig entry point
+embeds and checks UTF-8 `message.txt` at compile time, then logs the text
+at `_start`. The integration suite builds it through local and ZIP registries.
 
 ## Bundled and example packs
 
-The bundled Zig, Rust and C packs and the example C++, Swift, Go and Faust
-packs were each written by an agent in an isolated directory that could
-not read this repository, from only the `wasdon-add-new-wasm-language`
-skill and a CLI built from this tree, and each passes
+The CLI bundles Zig, Rust and C. The example packs provide C++, Swift, Go
+and Faust. The interface-1 implementations were originally developed from
+the released CLI and its authoring skill in isolated directories. The C
+pack now uses the declarative interface. Each pack's acceptance check is
 `wasdon language conformance --coverage all`. Releases prebuild every
 bundled pack's `bindings/` (`tools/release.py binary`). Example packs are
 registered with `wasdon language add examples/langpacks/<id>`.

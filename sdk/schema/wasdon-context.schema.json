@@ -1,0 +1,623 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Wasdon template context",
+  "description": "Context available to bindings and probe templates.",
+  "type": "object",
+  "properties": {
+    "sdk_version": {
+      "description": "Worlds SDK catalog version.",
+      "type": "string"
+    },
+    "pack": {
+      "description": "Pack identity.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "Pack identifier.",
+          "type": "string"
+        },
+        "version": {
+          "description": "Semantic pack version.",
+          "type": "string"
+        },
+        "display_name": {
+          "description": "Language display name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "version",
+        "display_name"
+      ],
+      "additionalProperties": false
+    },
+    "externs": {
+      "description": "Raw extern declarations.",
+      "type": "array",
+      "items": {
+        "description": "Raw extern.",
+        "$ref": "#/$defs/extern"
+      }
+    },
+    "handles": {
+      "description": "Handle owners sorted by native name.",
+      "type": "array",
+      "items": {
+        "description": "A handle type.",
+        "$ref": "#/$defs/owner"
+      }
+    },
+    "owners": {
+      "description": "Declaring types sorted by Udon name.",
+      "type": "array",
+      "items": {
+        "description": "An owner.",
+        "$ref": "#/$defs/owner"
+      }
+    },
+    "events": {
+      "description": "Standard events.",
+      "type": "array",
+      "items": {
+        "description": "An event.",
+        "type": "object",
+        "properties": {
+          "name": {
+            "description": "Catalog event name.",
+            "type": "string"
+          },
+          "label": {
+            "description": "Exported Udon event label.",
+            "type": "string"
+          },
+          "arguments": {
+            "description": "Event argument fields.",
+            "type": "array",
+            "items": {
+              "description": "An event argument.",
+              "type": "object",
+              "properties": {
+                "name": {
+                  "description": "Port name.",
+                  "type": "string"
+                },
+                "type": {
+                  "description": "Udon type name.",
+                  "type": "string"
+                },
+                "variable": {
+                  "description": "Udon event variable name.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "type",
+                "variable"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "name",
+          "label",
+          "arguments"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "probe_chunks": {
+      "description": "Consecutive groups of externs to probe.",
+      "type": "array",
+      "items": {
+        "description": "One probe chunk.",
+        "type": "object",
+        "properties": {
+          "index": {
+            "description": "Zero-based chunk index.",
+            "type": "integer"
+          },
+          "externs": {
+            "description": "Raw extern declarations.",
+            "type": "array",
+            "items": {
+              "description": "Raw extern.",
+              "$ref": "#/$defs/extern"
+            }
+          }
+        },
+        "required": [
+          "index",
+          "externs"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "sdk_version",
+    "pack",
+    "externs",
+    "handles",
+    "owners",
+    "events",
+    "probe_chunks"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "extern": {
+      "description": "One raw extern, in catalog order.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Exact import name.",
+          "type": "string"
+        },
+        "symbol": {
+          "description": "Unique raw identifier.",
+          "type": "string"
+        },
+        "params": {
+          "description": "Raw parameters.",
+          "type": "array",
+          "items": {
+            "description": "Raw parameter.",
+            "type": "object",
+            "properties": {
+              "index": {
+                "description": "Zero-based position.",
+                "type": "integer"
+              },
+              "name": {
+                "description": "Raw parameter identifier.",
+                "type": "string"
+              },
+              "wasm": {
+                "description": "WebAssembly value type.",
+                "type": "string",
+                "enum": [
+                  "i32",
+                  "i64",
+                  "f32",
+                  "f64"
+                ]
+              },
+              "raw_type": {
+                "description": "Pack spelling of the WebAssembly type.",
+                "type": "string"
+              },
+              "zero": {
+                "description": "Zero literal for probes.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "index",
+              "name",
+              "wasm",
+              "raw_type",
+              "zero"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "result": {
+          "description": "Raw return value.",
+          "type": "object",
+          "properties": {
+            "wasm": {
+              "description": "WebAssembly value type.",
+              "type": "string",
+              "enum": [
+                "i32",
+                "i64",
+                "f32",
+                "f64"
+              ]
+            },
+            "raw_type": {
+              "description": "Pack spelling of the WebAssembly type.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "wasm",
+            "raw_type"
+          ],
+          "additionalProperties": false
+        },
+        "zero_args": {
+          "description": "Joined raw zero literals.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "symbol",
+        "params",
+        "zero_args"
+      ],
+      "additionalProperties": false
+    },
+    "owner": {
+      "description": "A declaring type or opaque handle.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Full Udon type name.",
+          "type": "string"
+        },
+        "short": {
+          "description": "Unambiguous catalog short name.",
+          "type": "string"
+        },
+        "names": {
+          "description": "Catalog type naming table.",
+          "type": "object",
+          "properties": {
+            "snake": {
+              "description": "snake spelling.",
+              "type": "string"
+            },
+            "camel": {
+              "description": "camel spelling.",
+              "type": "string"
+            },
+            "pascal": {
+              "description": "pascal spelling.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "snake",
+            "camel",
+            "pascal"
+          ],
+          "additionalProperties": false
+        },
+        "type": {
+          "description": "Native declaration name.",
+          "type": "string"
+        },
+        "is_handle": {
+          "description": "Has an opaque handle type.",
+          "type": "boolean"
+        },
+        "members": {
+          "description": "Members in catalog order.",
+          "type": "array",
+          "items": {
+            "description": "Typed member.",
+            "$ref": "#/$defs/member"
+          }
+        },
+        "element": {
+          "description": "Native element type for an array.",
+          "type": "string"
+        },
+        "array": {
+          "description": "One-dimensional array operations.",
+          "type": "object",
+          "properties": {
+            "element": {
+              "description": "Native element type.",
+              "type": "string"
+            },
+            "element_udon": {
+              "description": "Udon element type.",
+              "type": "string"
+            },
+            "ctor": {
+              "description": "Array constructor member name.",
+              "type": "string"
+            },
+            "get": {
+              "description": "Element getter member name.",
+              "type": "string"
+            },
+            "set": {
+              "description": "Element setter member name.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "element",
+            "element_udon",
+            "ctor",
+            "get",
+            "set"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "name",
+        "short",
+        "names",
+        "type",
+        "is_handle",
+        "members"
+      ],
+      "additionalProperties": false
+    },
+    "member": {
+      "description": "One typed member.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Native member identifier.",
+          "type": "string"
+        },
+        "function": {
+          "description": "Free function identifier.",
+          "type": "string"
+        },
+        "owner": {
+          "description": "Full Udon owner name.",
+          "type": "string"
+        },
+        "owner_type": {
+          "description": "Native owner name.",
+          "type": "string"
+        },
+        "udon_name": {
+          "description": "Exact extern import name.",
+          "type": "string"
+        },
+        "symbol": {
+          "description": "Layer 1 symbol.",
+          "type": "string"
+        },
+        "signature": {
+          "description": "Readable catalog signature.",
+          "type": "string"
+        },
+        "member": {
+          "description": "Member kind.",
+          "type": "string",
+          "enum": [
+            "method",
+            "getter",
+            "setter",
+            "constructor",
+            "operator"
+          ]
+        },
+        "property": {
+          "description": "Original property name for accessors.",
+          "type": "string"
+        },
+        "overloaded": {
+          "description": "Belongs to an overload set.",
+          "type": "boolean"
+        },
+        "primary": {
+          "description": "Primary overload.",
+          "type": "boolean"
+        },
+        "static": {
+          "description": "Has no receiver.",
+          "type": "boolean"
+        },
+        "instance": {
+          "description": "Has a receiver.",
+          "type": "boolean"
+        },
+        "generic": {
+          "description": "Has a generic type argument.",
+          "type": "boolean"
+        },
+        "params": {
+          "description": "All parameters, receiver first.",
+          "type": "array",
+          "items": {
+            "description": "Parameter.",
+            "$ref": "#/$defs/param"
+          }
+        },
+        "arguments": {
+          "description": "Parameters excluding the receiver.",
+          "type": "array",
+          "items": {
+            "description": "Argument.",
+            "$ref": "#/$defs/param"
+          }
+        },
+        "receiver": {
+          "description": "Receiver if present.",
+          "$ref": "#/$defs/param"
+        },
+        "result": {
+          "description": "Return value if present.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "description": "Native use-site type.",
+              "type": "string"
+            },
+            "udon_type": {
+              "description": "Udon port type.",
+              "type": "string"
+            },
+            "wasm": {
+              "description": "WebAssembly value type.",
+              "type": "string",
+              "enum": [
+                "i32",
+                "i64",
+                "f32",
+                "f64"
+              ]
+            },
+            "raw_type": {
+              "description": "Pack spelling of the WebAssembly type.",
+              "type": "string"
+            },
+            "passing": {
+              "description": "ABI passing convention.",
+              "type": "string",
+              "enum": [
+                "value",
+                "handle",
+                "cell"
+              ]
+            },
+            "value": {
+              "description": "Passed as a scalar.",
+              "type": "boolean"
+            },
+            "handle": {
+              "description": "Passed as an opaque handle.",
+              "type": "boolean"
+            },
+            "bool": {
+              "description": "A value-passed SystemBoolean.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "type",
+            "udon_type",
+            "wasm",
+            "raw_type",
+            "passing",
+            "value",
+            "handle",
+            "bool"
+          ],
+          "additionalProperties": false
+        },
+        "call": {
+          "description": "Layer 1 call expression.",
+          "type": "string"
+        },
+        "value": {
+          "description": "Converted result expression, or call for void.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "function",
+        "owner",
+        "owner_type",
+        "udon_name",
+        "symbol",
+        "signature",
+        "member",
+        "overloaded",
+        "primary",
+        "static",
+        "instance",
+        "generic",
+        "params",
+        "arguments",
+        "call",
+        "value"
+      ],
+      "additionalProperties": false
+    },
+    "param": {
+      "description": "Typed parameter.",
+      "type": "object",
+      "properties": {
+        "index": {
+          "description": "Zero-based position.",
+          "type": "integer"
+        },
+        "name": {
+          "description": "Native parameter identifier.",
+          "type": "string"
+        },
+        "type": {
+          "description": "Native use-site type.",
+          "type": "string"
+        },
+        "udon_type": {
+          "description": "Udon port type.",
+          "type": "string"
+        },
+        "wasm": {
+          "description": "WebAssembly value type.",
+          "type": "string",
+          "enum": [
+            "i32",
+            "i64",
+            "f32",
+            "f64"
+          ]
+        },
+        "raw_type": {
+          "description": "Pack spelling of the WebAssembly type.",
+          "type": "string"
+        },
+        "passing": {
+          "description": "ABI passing convention.",
+          "type": "string",
+          "enum": [
+            "value",
+            "handle",
+            "cell"
+          ]
+        },
+        "value": {
+          "description": "Passed as a scalar.",
+          "type": "boolean"
+        },
+        "handle": {
+          "description": "Passed as an opaque handle.",
+          "type": "boolean"
+        },
+        "bool": {
+          "description": "A value-passed SystemBoolean.",
+          "type": "boolean"
+        },
+        "kind": {
+          "description": "Parameter role.",
+          "type": "string",
+          "enum": [
+            "receiver",
+            "argument",
+            "generic"
+          ]
+        },
+        "raw": {
+          "description": "Converted raw argument expression.",
+          "type": "string"
+        },
+        "receiver": {
+          "description": "Receiver parameter.",
+          "type": "boolean"
+        },
+        "generic": {
+          "description": "Hidden generic SystemType parameter.",
+          "type": "boolean"
+        },
+        "cell": {
+          "description": "One-element managed array for ref/out.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "index",
+        "name",
+        "type",
+        "udon_type",
+        "wasm",
+        "raw_type",
+        "passing",
+        "value",
+        "handle",
+        "bool",
+        "kind",
+        "raw",
+        "receiver",
+        "generic",
+        "cell"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

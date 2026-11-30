@@ -13,8 +13,9 @@ validate and complete the manifest with them, and `wasdon language validate`
 rejects anything they do not allow.
 
 Interface version 1 (an executable that answers JSON requests,
-`wasdon-language.json`) is still loaded for packs published for CLI 0.2, but
-it is deprecated and no pack in this repository uses it.
+`wasdon-language.json`) is deprecated. The host still loads CLI 0.2 packs,
+including the bundled Zig and Rust packs and the example packs during
+migration. A TOML manifest takes precedence if both files exist in a directory.
 
 ## Layout
 
@@ -22,6 +23,7 @@ it is deprecated and no pack in this repository uses it.
 <id>/
   wasdon-language.toml          the manifest (this document)
   wasdon-language.schema.json   written by `wasdon language new` / `schema`; referenced by the manifest's first line
+  wasdon-context.schema.json    schema for the data available to bindings and probe templates
   templates/
     bindings/                   rendered into a project's bindings/ (Layers 1 and 2)
     probe/                      rendered into a staged project for the coverage probe
@@ -76,6 +78,13 @@ for its style: `get_value_int32_int32_int32` without overloading, `GetValue`
 with it. Names are unique within their owner; `function` names are unique
 across the module (the CLI appends `escape` until they are).
 
+The defaults are snake-case members, Pascal-case types, unique overload
+names and empty keyword and shadow lists. The CLI applies the escape
+template to the current name on each collision, including collisions with
+raw symbols and native type names for free functions. Parameter names
+also avoid native type names and earlier parameters. An escape rule that
+repeats a conflicting name fails with a diagnostic.
+
 ### `[types]`, `[wasm]` — the typemap
 
 ```toml
@@ -114,8 +123,8 @@ spells them.
 call = "unsafe { sys::{{symbol}}({{args}}) }"   # required: the Layer 1 call; {{args}} = raw arguments joined by separator
 separator = ", "                                # default
 to_raw.value = "{{expr}} as {{wasm}}"           # typed argument -> Layer 1 argument
-to_raw.SystemBoolean = "{{expr}} as i32"
 to_raw.handle = "{{expr}}.0"
+to_raw.cell = "{{expr}}.0"
 from_raw.SystemBoolean = "({{expr}}) != 0"      # Layer 1 result -> typed result
 from_raw.value = "({{expr}}) as {{type}}"
 from_raw.handle = "{{type}}({{expr}})"
@@ -125,7 +134,9 @@ Each `to_raw`/`from_raw` lookup tries the port's Udon type
 (`SystemBoolean`), then its kind (`receiver` or `generic`, to_raw only),
 then its passing (`value`, `handle`, `cell`), then `default`
 (`"{{expr}}"`). The snippet sees `expr`, `type` (native), `udon_type`,
-`wasm` and `raw_type`.
+`wasm` and `raw_type`, along with the parameter or result fields below.
+A Udon-type override also matches a cell of that element type. A snippet
+can use `{{#cell}}` and `{{^cell}}` to handle those two representations.
 
 ### `[bindings]`, `[probe]`
 
@@ -146,7 +157,7 @@ remove = ["*.rs"]                 # project-relative globs deleted before render
 `externs` and `probe_chunks` limited to the externs being probed into a
 staged copy of `template/` (without `wasdon.meta.json`), which the CLI then
 builds and translates; it is never run. After rendering the bindings the CLI
-copies `library/` over them.
+copies `library/` over them and executes the optional binding steps.
 
 ### `[[tools]]` — finding and installing pinned toolchains
 
@@ -185,6 +196,14 @@ each missing tool, then checks again. Downloads go to
 cache (`~/.local/share/wasdon/toolchains`, `%LOCALAPPDATA%` on Windows).
 `wasdon build` and `wasdon init` run setup when the pack is not ready.
 
+`version_args` opts into exact stdout version checking. A tool whose
+version command includes additional text can check it with `expect`.
+The successful `find` step's environment also applies to that tool's
+version check and `check` steps. This keeps the Rust example's target
+check in the same rustup home as its selected Cargo. Step-specific
+environment values take precedence. Bare downloads use the tool name
+and platform executable suffix as their filename.
+
 ### `[build]`
 
 ```toml
@@ -202,7 +221,8 @@ run = ["{{tools.cargo}}", "build", "{{#release}}--release{{/release}}", "--targe
 
 The CLI copies `output` to the staging directory, translates it (`--strict`,
 with `metadata` when present), checks it and publishes the result. Every
-project file outside `.wasdon/` is a dependency; `depfiles` and `inputs` add
+project file outside `.wasdon/`, version control and the build output
+directory is a dependency; `depfiles` and `inputs` add
 more (Unity rebuilds when any of them changes). `profile` is `release`
 (default) or `debug`, from `wasdon build --profile` or the Unity asset.
 
@@ -231,6 +251,11 @@ one form:
 - `render`: renders a pack template with a JSON document as context and
   writes it to `to`.
 
+Paths for `data` and `to` are relative to the step's working directory.
+Build `output`, `metadata`, `inputs` and `depfiles` are project-relative
+unless absolute. Probe chunk sizes are positive integers. With no declared
+metadata path, the host automatically uses an existing `wasdon.meta.json`.
+
 The step context has `project`, `out` (the staging directory), `pack`,
 `data`, `profile`, `release` and `debug` (booleans), `exe` (`.exe` on
 Windows, else empty), `host.os`, `host.arch`, `tools.<name>`,
@@ -252,7 +277,8 @@ sections, comments, partials, set delimiters), with these differences:
 - Every list item has `first`, `last` and `index` (0-based) unless it
   defines them itself: `{{^last}}, {{/last}}` separates.
 - Partials are looked up in `templates/partials/` and then next to the
-  template.
+  calling template (the pack root for manifest snippets). Each directory is
+  searched for the requested name and then the name plus `.mustache`.
 
 Use `{{=<% %>=}}` where a language's own syntax is full of `{{`.
 
@@ -306,8 +332,9 @@ and the booleans `value`, `handle`, `bool`.
 |---|---|
 | `wasdon language new <id> [--output dir]` | the layout above with `TODO(lang)` markers and both schema files |
 | `wasdon language schema [--output dir]` | writes `wasdon-language.schema.json` and `wasdon-context.schema.json` |
+| `wasdon language info [pack]` | reads a manifest and reports its id, display name, version and interface version; used for Julia gallery discovery |
 | `wasdon language context [pack] [--output file]` | the template context as JSON |
-| `wasdon language validate [pack]` | schema check, then bindings, template and switch cases |
+| `wasdon language validate [pack]` | schema check, bindings, starter, enabled switch case and any supplied ABI or Julia projects |
 | `wasdon language doctor/setup [pack]` | tools |
 | `wasdon language bindings [pack] --output dir` | renders the bindings and copies `library/` |
-| `wasdon language conformance [pack] [--coverage n\|all]` | the full suite (`docs/language-packs.md`) |
+| `wasdon language conformance [pack] [--coverage n\|all]` | the full suite (`docs/language-packs.md`), skipping the switch case when `test.switch = false` |

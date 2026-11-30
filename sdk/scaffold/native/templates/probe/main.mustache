@@ -1,0 +1,8 @@
+{{! TODO(lang) Export a function for each chunk which calls its Layer 1 imports. }}
+{{#probe_chunks}}
+Probe{{index}} {
+{{#externs}}
+  {{symbol}}({{zero_args}})
+{{/externs}}
+}
+{{/probe_chunks}}

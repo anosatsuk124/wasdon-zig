@@ -189,13 +189,13 @@ fn buildPackLanes(init: std.process.Init, arena: std.mem.Allocator, options: Opt
         const examples = options.example_packs orelse return error.MissingPacksRoot;
         if (std.mem.eql(u8, std.mem.trim(u8, list, " "), "all")) {
             for ([_][]const u8{ root, examples }) |dir|
-                if (isDir(io, dir)) try collectPacks(io, arena, dir, &packs, false);
+                if (isDir(io, dir)) try collectPacks(init, arena, cli, dir, &packs, false);
         } else {
             var ids = std.mem.tokenizeAny(u8, list, ", ");
             while (ids.next()) |id| {
                 const bundled = try std.fs.path.join(arena, &.{ root, id });
                 const dir = if (isDir(io, bundled)) bundled else try std.fs.path.join(arena, &.{ examples, id });
-                _ = try addPack(io, arena, dir, &packs, true);
+                _ = try addPack(init, arena, cli, dir, &packs, true);
             }
         }
     }
@@ -203,9 +203,9 @@ fn buildPackLanes(init: std.process.Init, arena: std.mem.Allocator, options: Opt
         var dirs = std.mem.tokenizeScalar(u8, list, ',');
         while (dirs.next()) |raw| {
             const path = try std.Io.Dir.cwd().realPathFileAlloc(io, std.mem.trim(u8, raw, " "), arena);
-            if (isFile(io, try std.fs.path.join(arena, &.{ path, "wasdon-language.json" }))) {
-                _ = try addPack(io, arena, path, &packs, true);
-            } else try collectPacks(io, arena, path, &packs, true);
+            if (try hasManifest(io, arena, path)) {
+                _ = try addPack(init, arena, cli, path, &packs, true);
+            } else try collectPacks(init, arena, cli, path, &packs, true);
         }
     }
     if (packs.items.len == 0) {
@@ -235,8 +235,8 @@ fn buildPackLanes(init: std.process.Init, arena: std.mem.Allocator, options: Opt
             .sub_path = try std.fs.path.join(arena, &.{ project, "wasdon.json" }),
             .data = try std.fmt.allocPrint(arena, "{{\"version\": 1, \"language\": \"{s}\"}}\n", .{pack.id}),
         });
-        const bundled = try std.fs.path.join(arena, &.{ share, "share", "wasdon", "packs", pack.id, "wasdon-language.json" });
-        if (!isFile(io, bundled)) {
+        const bundled = try std.fs.path.join(arena, &.{ share, "share", "wasdon", "packs", pack.id });
+        if (!try hasManifest(io, arena, bundled)) {
             _ = try runCli(init, arena, &.{ cli, "language", "add", pack.dir, "--registry", stage, "--json" });
         }
         const reply = try runCli(init, arena, &.{ cli, "build", project, "--output", try std.fs.path.join(arena, &.{ stage, "out" }), "--json" });
@@ -267,7 +267,8 @@ fn buildPackLanes(init: std.process.Init, arena: std.mem.Allocator, options: Opt
 }
 
 /// Every pack under `root` that has a `conformance/julia` project.
-fn collectPacks(io: std.Io, arena: std.mem.Allocator, root: []const u8, packs: *std.ArrayList(Pack), required: bool) !void {
+fn collectPacks(init: std.process.Init, arena: std.mem.Allocator, cli: []const u8, root: []const u8, packs: *std.ArrayList(Pack), required: bool) !void {
+    const io = init.io;
     var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch |e| {
         std.debug.print("cannot read the pack directory {s}: {t}\n", .{ root, e });
         return e;
@@ -281,7 +282,7 @@ fn collectPacks(io: std.Io, arena: std.mem.Allocator, root: []const u8, packs: *
     std.mem.sort([]const u8, names.items, {}, lessThan);
     var found = false;
     for (names.items) |name| {
-        if (try addPack(io, arena, try std.fs.path.join(arena, &.{ root, name }), packs, false)) found = true;
+        if (try addPack(init, arena, cli, try std.fs.path.join(arena, &.{ root, name }), packs, false)) found = true;
     }
     if (required and !found) {
         std.debug.print("{s} holds no language pack with a conformance/julia project\n", .{root});
@@ -289,15 +290,22 @@ fn collectPacks(io: std.Io, arena: std.mem.Allocator, root: []const u8, packs: *
     }
 }
 
-fn addPack(io: std.Io, arena: std.mem.Allocator, dir: []const u8, packs: *std.ArrayList(Pack), required: bool) !bool {
-    const manifest_path = try std.fs.path.join(arena, &.{ dir, "wasdon-language.json" });
+fn hasManifest(io: std.Io, arena: std.mem.Allocator, dir: []const u8) !bool {
+    for ([_][]const u8{ "wasdon-language.toml", "wasdon-language.json" }) |name| {
+        if (isFile(io, try std.fs.path.join(arena, &.{ dir, name }))) return true;
+    }
+    return false;
+}
+
+fn addPack(init: std.process.Init, arena: std.mem.Allocator, cli: []const u8, dir: []const u8, packs: *std.ArrayList(Pack), required: bool) !bool {
+    const io = init.io;
     const julia = try std.fs.path.join(arena, &.{ dir, "conformance", "julia" });
-    if (!isFile(io, manifest_path) or !isDir(io, julia)) {
+    if (!isDir(io, julia) or !try hasManifest(io, arena, dir)) {
         if (!required) return false;
         std.debug.print("{s} is not a language pack with a conformance/julia project\n", .{dir});
         return error.NotAJuliaPack;
     }
-    const json = try std.Io.Dir.cwd().readFileAlloc(io, manifest_path, arena, .limited(1 << 20));
+    const json = try runCli(init, arena, &.{ cli, "language", "info", dir, "--json" });
     const manifest = try std.json.parseFromSliceLeaky(struct { id: []const u8, displayName: ?[]const u8 = null }, arena, json, .{ .ignore_unknown_fields = true });
     for (manifest.id) |c| {
         if (!(std.ascii.isLower(c) or std.ascii.isDigit(c) or c == '-')) return error.InvalidPackId;

@@ -102,8 +102,8 @@ def case_bindings(host, core, pack, root, bindings_dir, *_):
     reply = host.bindings(core, pack, bindings_dir)
     if not any(bindings_dir.iterdir()):
         raise CaseFailure("bindings generate wrote nothing to the output directory")
-    sample = host.catalog(core, "UnityEngineTransform.__get_position", 0)
     full = host.catalog(core)
+    sample = full if pack.manifest["interfaceVersion"] == 2 else host.catalog(core, "UnityEngineTransform.__get_position", 0)
     calls = host.invoke(pack, "bindings", mode="describe",
                         **dict(sample, types=full["types"], events=full["events"])).get("calls")
     names = [n["name"] for n in sample["nodes"] if n["kind"] == "extern"]
@@ -126,6 +126,8 @@ def case_template(host, core, pack, root, bindings_dir, *_):
 
 
 def case_switch(host, core, pack, root, bindings_dir, *_):
+    if pack.manifest["interfaceVersion"] == 2 and not pack.manifest["test"].get("switch", True):
+        return {"skipped": True}
     project = root / "template"
     if not project.is_dir():
         project = stage_project(host, core, pack, pack.template, root, "template", bindings_dir)

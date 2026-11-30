@@ -1,0 +1,4 @@
+{{! TODO(lang) Emit native import declarations. }}
+{{#externs}}
+{{symbol}}({{#params}}{{name}}: {{raw_type}}{{^last}}, {{/last}}{{/params}}){{#result}} -> {{raw_type}}{{/result}} = "{{name}}"
+{{/externs}}
