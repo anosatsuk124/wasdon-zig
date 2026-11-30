@@ -294,8 +294,22 @@ Use `{{=<% %>=}}` where a language's own syntax is full of `{{`.
 
 ## Template context
 
-`wasdon language context <pack> [--output file]` prints it;
-`wasdon-context.schema.json` defines it.
+`wasdon language context [pack]` prints the full, compact JSON described by
+`wasdon-context.schema.json`. Use `--pretty` to indent it or `--output FILE`
+to write it to a file. For a single typed call and its raw declaration, run:
+
+```sh
+wasdon language context . --owner UnityEngineGameObject --node __SetActive__ --limit 1 --pretty
+```
+
+Repeat `--owner TYPE` to include several exact Udon owner names. The
+case-insensitive `--node TEXT` substring matches the full extern name.
+A positive `--limit N` caps matching externs in catalog order across all
+owners. Filtering takes place after the pack resolves names and conversions.
+The inspection view includes the matching externs, members, their owners
+and handle rows, and recomputed probe chunks. An explicitly selected
+memberless handle also appears when no node substring is given. Filtered
+views have an empty `events` list. Use the full context for event templates.
 
 | name | value |
 |---|---|
@@ -340,11 +354,11 @@ and the booleans `value`, `handle`, `bool`.
 
 | command | does |
 |---|---|
-| `wasdon language new <id> [--output dir]` | the layout above with `TODO(lang)` markers and both schema files |
+| `wasdon language new <id> [--output dir]` | writes the scaffold and schemas and reports the next steps for that template |
 | `wasdon language schema [--output dir]` | writes `wasdon-language.schema.json` and `wasdon-context.schema.json` |
 | `wasdon language info [pack]` | reads a manifest and reports its id, display name, version and interface version; used for Julia gallery discovery |
-| `wasdon language context [pack] [--output file]` | the template context as JSON |
-| `wasdon language validate [pack]` | schema check, bindings, starter, enabled switch case and any supplied ABI or Julia projects |
+| `wasdon language context [pack] [--owner TYPE] [--node TEXT] [--limit N] [--pretty] [--output FILE]` | full template context or selected externs as JSON |
+| `wasdon language validate [pack]` | checks the manifest and toolchain, then runs release-age, bindings, starter, enabled switch and any supplied ABI or Julia projects |
 | `wasdon language doctor/setup [pack]` | tools |
 | `wasdon language bindings [pack] --output dir` | renders the bindings and copies `library/` |
 | `wasdon language conformance [pack] [--coverage n\|all]` | the full suite (`docs/language-packs.md`), skipping the switch case when `test.switch = false` |

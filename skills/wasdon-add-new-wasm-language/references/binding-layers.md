@@ -1,6 +1,6 @@
 # The binding layers
 
-The CLI joins each node's ABI ports to your manifest before rendering. `wasdon nodes names SetActive --style snake --markdown` shows the catalog naming table. `wasdon language context . --output ../context.json` gives the final spellings, calls and conversions for this pack. For example, follow `UnityEngineGameObject.__SetActive__SystemBoolean__SystemVoid` from the raw `externs` array to the `UnityEngineGameObject` owner and its typed member.
+The CLI joins each node's ABI ports to your manifest before rendering. `wasdon nodes names SetActive --owner UnityEngineGameObject --markdown` shows the catalog name. Use `wasdon language context . --owner UnityEngineGameObject --node SetActive --pretty` to follow the raw `externs` signature to the owner's typed member, including the final call and conversions.
 
 ## Layer 1 — raw imports
 

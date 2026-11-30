@@ -102,8 +102,9 @@ and out around the call. Example: `SystemMath.__DivRem__SystemInt32_SystemInt32_
 returns 7 and leaves 3 in the cell. The same works for structs such as
 `UnityEngineRaycastHit` (`UnityEngineRaycastHitArray`). A few cell element
 types have no matching array type in the catalog (ref-to-array ports, some
-particle-system structs). For those cells the context supplies the
-SystemObject handle type. Pass an existing compatible managed array.
+particle-system structs). The context still supplies a nominal array handle
+for each cell. Pass an existing compatible managed array when the catalog
+lacks its constructor.
 
 ## 6. Fields: Udon variables
 

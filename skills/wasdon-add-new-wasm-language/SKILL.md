@@ -2,7 +2,7 @@
 name: wasdon-add-new-wasm-language
 description: Create or migrate a Wasdon interface-2 language pack for compiling a new language to WebAssembly and VRChat Udon. Use for pack authoring, including pinned tools, catalog bindings, a world library, and conformance.
 license: MIT
-compatibility: Requires the wasdon CLI 0.3.0 or newer, or a development build with language schema and language context. The pack can install its own wasm32 compiler.
+compatibility: Requires an interface-2 wasdon CLI with language schema and filtered language context (--owner, --node, --pretty). The pack can install its own wasm32 compiler.
 metadata:
   repository: https://github.com/anosatsuk124/wasdon-zig
 ---
@@ -16,8 +16,7 @@ The deliverable is a directory containing `wasdon-language.toml`, Mustache templ
 Use `scripts/wasdon --where` to find the CLI or `scripts/wasdon --install` to install it. On Windows, use `scripts/wasdon.ps1 -Where` or `-Install`. Run the printed executable wherever the examples say `wasdon`. Choose an unused lowercase id in place of `mylang`. Start in an empty author workspace.
 
 ```sh
-wasdon language --help
-wasdon nodes --help
+wasdon language context --help
 wasdon language new mylang --output mylang
 cd mylang
 wasdon language schema --output .
@@ -53,17 +52,12 @@ A pass proves the calling convention, metadata and linker flags before generatin
 Set `[names]` to the language's member/type styles, keyword escapes and overloading policy. Use `function` for module-wide wrappers. Fill all twelve scalar entries in `[types]` and the four raw native spellings in `[wasm]`. In `[convert]`, spell the raw call and conversions for numbers, booleans, handles and cells. Match these to the handle representation you will generate.
 
 ```sh
-wasdon nodes names UnityEngineGameObject.__GetComponent__ --style snake --overloads unique --markdown
-wasdon language context . --output ../context.json
+wasdon nodes names __GetComponent__ --owner UnityEngineGameObject --limit 3 --markdown
+wasdon language context . --owner SystemMath --node __DivRem__SystemInt32 --limit 1 --pretty
+wasdon language context . --owner UnityEngineComponent --node __GetComponent__T --pretty
 ```
 
-The naming table gives the common catalog names. The context shows the actual names after escaping and the rendered expressions for *your* pack. The JSON is large. Inspect one entry each in `externs`, `handles` and `owners[].members`. Compare a cell with a generic argument before writing templates. If available, use `jq` to read those two members.
-
-```sh
-jq '.owners[].members[] | select(.udon_name == "SystemMath.__DivRem__SystemInt32_SystemInt32_SystemInt32Ref__SystemInt32" or .udon_name == "UnityEngineComponent.__GetComponent__T") | {name, params, call, value}' ../context.json
-```
-
-See the [context field list](references/manifest.md#binding-and-probe-context) and [catalog guide](references/catalog.md).
+The naming table shows the catalog's snake-case names by default. In the context, compare the raw `externs` signature with the typed member's `params`, `call` and `value`. DivRem has an array handle for its out parameter. GetComponent has a SystemType handle for its generic argument. [Context fields](references/manifest.md#binding-and-probe-context) · [Catalog guide](references/catalog.md)
 
 ## 5. Render raw and typed bindings
 

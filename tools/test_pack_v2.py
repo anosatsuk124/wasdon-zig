@@ -103,12 +103,20 @@ class ContextTest(unittest.TestCase):
                  dict(kind="extern", name="Factory.__Try__WidgetRef__SystemVoid", ports=[
                      dict(name="instance", type="Factory", direction="in", role="receiver", passing="handle", wasm="i32"),
                      dict(name="value", type="Widget", direction="in", role="argument", passing="cell", wasm="i32")])]
-        ctx = Context(m, enrich(dict(nodes=nodes, sdkVersion="test"))).data
+        model = Context(m, enrich(dict(nodes=nodes, sdkVersion="test")))
+        ctx = model.data
         handles = {h["name"]: h for h in ctx["handles"]}
         receiver, cell = handles["Factory"]["members"][0]["params"]
         self.assertEqual(receiver["type"], "Factory")
         self.assertEqual(cell["type"], "WidgetArray")
         self.assertEqual(handles["WidgetArray"]["element"], "Widget")
+        # Asking for a handle type also works when no extern belongs to it.
+        view = model.inspection_view([], ["WidgetArray"])
+        self.assertEqual(view["externs"], [])
+        self.assertEqual(view["probe_chunks"], [])
+        self.assertEqual(view["owners"], [handles["WidgetArray"]])
+        self.assertEqual(view["handles"], view["owners"])
+        self.assertEqual(model.inspection_view([], [])["owners"], [])
 
     def test_abi(self):
         m = load(SDK / "packs/c/wasdon-language.toml")

@@ -14,10 +14,11 @@ const usage =
     \\      Report this installation: version, paths, packs, skills, project.
     \\  wasdon skills <list|install> [--agent claude|agents|all] [--global] [--project <dir>]
     \\      Install the bundled agent skills into .claude/skills and .agents/skills.
-    \\  wasdon language <new|add|list|validate|conformance|doctor|setup|bindings> [--help]
+    \\  wasdon language <new|add|list|schema|info|context|validate|conformance|doctor|setup|bindings> [--help]
     \\  wasdon init [directory] --lang <id>
     \\  wasdon build [project] [--output <directory>] [--json]
-    \\  wasdon nodes <search|show|catalog|types|events> [--lang <id>] [--json]
+    \\  wasdon nodes <search|show|catalog|types|events|names> [--json] [--help]
+    \\      Use --lang <id> with search or show to include the pack's declarations.
     \\  wasdon version
     \\  wasdon-zig translate <input.wasm> [-o <output.uasm>] [--meta <file.json>] [--strict] [--stats]
     \\      Translate a WebAssembly module to Udon Assembly (stdout without -o).

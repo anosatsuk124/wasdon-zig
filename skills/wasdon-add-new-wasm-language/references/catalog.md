@@ -8,8 +8,8 @@ you never need a copy of the Wasdon repository.
 
 ```sh
 wasdon nodes catalog --output catalog.json      # language-independent catalog
-wasdon language context . --output ../context.json  # manifest-specific data for templates
-wasdon nodes names UnityEngineGameObject.__GetComponent__ --style snake --markdown
+wasdon language context . --owner UnityEngineGameObject --node __GetComponent__T --pretty
+wasdon nodes names __GetComponent__ --owner UnityEngineGameObject --limit 3 --markdown
 wasdon nodes catalog --raw --output udon_nodes.txt   # the plain rows
 wasdon nodes search GetComponent --limit 10 --json   # substring search
 wasdon nodes show UnityEngineTransform.__get_position__UnityEngineVector3 --json
@@ -104,8 +104,9 @@ same way):
   -> Object"`). `unique` names never collide within an owner in any style
   (a getter `get_Length` and a method `GetLength(dimension)` become
   `get_length` and `get_length_int32`). Use `wasdon nodes names` with a
-  specific owner and method substring to keep the table small. Select a
-  style with `--style` and the naming policy with `--overloads`.
+  method substring and a repeatable `--owner TYPE` filter for exact Udon
+  owners. Set `--limit N` to cap the results. Select a style with
+  `--style` and the naming policy with `--overloads`.
 
 Types also carry `names` (`{"snake": "vrc_player_api", "camel":
 "vrcPlayerApi", "pascal": "VRCPlayerApi"}`). Type fields: `short` drops a namespace prefix (`UnityEngine`, `System`,
