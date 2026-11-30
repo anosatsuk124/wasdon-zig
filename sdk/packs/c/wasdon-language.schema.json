@@ -1,0 +1,652 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Wasdon language pack",
+  "description": "Declarative language pack manifest.",
+  "type": "object",
+  "properties": {
+    "interfaceVersion": {
+      "description": "Manifest interface version.",
+      "type": "integer",
+      "enum": [
+        2
+      ]
+    },
+    "id": {
+      "description": "Unique lowercase pack identifier.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$"
+    },
+    "displayName": {
+      "description": "Human-readable language name.",
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "version": {
+      "description": "Semantic pack version.",
+      "type": "string",
+      "pattern": "^(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:(?:0|[1-9][0-9]*)|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:(?:0|[1-9][0-9]*)|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$"
+    },
+    "template": {
+      "description": "Starter project directory, default template.",
+      "type": "string"
+    },
+    "test": {
+      "description": "Starter expectations.",
+      "type": "object",
+      "properties": {
+        "events": {
+          "description": "Event labels to execute.",
+          "type": "array",
+          "items": {
+            "description": "One string.",
+            "type": "string"
+          }
+        },
+        "logs": {
+          "description": "Expected emulator log lines.",
+          "type": "array",
+          "items": {
+            "description": "One string.",
+            "type": "string"
+          }
+        },
+        "switch": {
+          "description": "Whether to verify the synchronized switch. Defaults to true.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "events",
+        "logs"
+      ],
+      "additionalProperties": false
+    },
+    "names": {
+      "description": "Native identifier conventions.",
+      "type": "object",
+      "properties": {
+        "style": {
+          "description": "Member naming style.",
+          "type": "string",
+          "enum": [
+            "snake",
+            "camel",
+            "pascal"
+          ]
+        },
+        "types": {
+          "description": "Type naming style.",
+          "type": "string",
+          "enum": [
+            "snake",
+            "camel",
+            "pascal",
+            "udon"
+          ]
+        },
+        "overloading": {
+          "description": "Share names across overloads.",
+          "type": "boolean"
+        },
+        "keywords": {
+          "description": "Reserved identifiers.",
+          "type": "array",
+          "items": {
+            "description": "One string.",
+            "type": "string"
+          }
+        },
+        "escape": {
+          "description": "Transform a reserved or conflicting name.",
+          "type": "string"
+        },
+        "shadowed": {
+          "description": "Short type names replaced by full Udon names.",
+          "type": "array",
+          "items": {
+            "description": "One string.",
+            "type": "string"
+          }
+        },
+        "param": {
+          "description": "Parameter naming template with index and port.",
+          "type": "string"
+        },
+        "receiver": {
+          "description": "Receiver parameter identifier.",
+          "type": "string"
+        },
+        "function": {
+          "description": "Module-wide function naming template with name and owner_type.",
+          "type": "string"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "types": {
+      "description": "Native spellings of scalar and handle types.",
+      "type": "object",
+      "properties": {
+        "SystemBoolean": {
+          "description": "Native spelling of SystemBoolean.",
+          "type": "string"
+        },
+        "SystemByte": {
+          "description": "Native spelling of SystemByte.",
+          "type": "string"
+        },
+        "SystemSByte": {
+          "description": "Native spelling of SystemSByte.",
+          "type": "string"
+        },
+        "SystemChar": {
+          "description": "Native spelling of SystemChar.",
+          "type": "string"
+        },
+        "SystemInt16": {
+          "description": "Native spelling of SystemInt16.",
+          "type": "string"
+        },
+        "SystemUInt16": {
+          "description": "Native spelling of SystemUInt16.",
+          "type": "string"
+        },
+        "SystemInt32": {
+          "description": "Native spelling of SystemInt32.",
+          "type": "string"
+        },
+        "SystemUInt32": {
+          "description": "Native spelling of SystemUInt32.",
+          "type": "string"
+        },
+        "SystemInt64": {
+          "description": "Native spelling of SystemInt64.",
+          "type": "string"
+        },
+        "SystemUInt64": {
+          "description": "Native spelling of SystemUInt64.",
+          "type": "string"
+        },
+        "SystemSingle": {
+          "description": "Native spelling of SystemSingle.",
+          "type": "string"
+        },
+        "SystemDouble": {
+          "description": "Native spelling of SystemDouble.",
+          "type": "string"
+        },
+        "handle": {
+          "description": "Handle type use-site template with name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "SystemBoolean",
+        "SystemByte",
+        "SystemSByte",
+        "SystemChar",
+        "SystemInt16",
+        "SystemUInt16",
+        "SystemInt32",
+        "SystemUInt32",
+        "SystemInt64",
+        "SystemUInt64",
+        "SystemSingle",
+        "SystemDouble"
+      ],
+      "additionalProperties": false
+    },
+    "wasm": {
+      "description": "Native spellings of raw WebAssembly types.",
+      "type": "object",
+      "properties": {
+        "i32": {
+          "description": "Raw spelling of i32.",
+          "type": "string"
+        },
+        "i64": {
+          "description": "Raw spelling of i64.",
+          "type": "string"
+        },
+        "f32": {
+          "description": "Raw spelling of f32.",
+          "type": "string"
+        },
+        "f64": {
+          "description": "Raw spelling of f64.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "i32",
+        "i64",
+        "f32",
+        "f64"
+      ],
+      "additionalProperties": false
+    },
+    "convert": {
+      "description": "Snippets for the typed wrappers.",
+      "type": "object",
+      "properties": {
+        "call": {
+          "description": "Call the Layer 1 symbol with args.",
+          "type": "string"
+        },
+        "separator": {
+          "description": "Text joining raw arguments. Defaults to comma-space.",
+          "type": "string"
+        },
+        "to_raw": {
+          "description": "Conversions from native parameters.",
+          "type": "object",
+          "additionalProperties": {
+            "description": "Source snippet.",
+            "type": "string"
+          }
+        },
+        "from_raw": {
+          "description": "Conversions to native results.",
+          "type": "object",
+          "additionalProperties": {
+            "description": "Source snippet.",
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "call"
+      ],
+      "additionalProperties": false
+    },
+    "bindings": {
+      "description": "Bindings generation and declarations.",
+      "type": "object",
+      "properties": {
+        "templates": {
+          "description": "Binding templates directory.",
+          "type": "string"
+        },
+        "describe": {
+          "description": "Declaration template rendered for each matching member.",
+          "type": "string"
+        },
+        "steps": {
+          "description": "Ordered commands or render operations.",
+          "type": "array",
+          "items": {
+            "description": "One step.",
+            "$ref": "#/$defs/step"
+          }
+        }
+      },
+      "required": [
+        "describe"
+      ],
+      "additionalProperties": false
+    },
+    "probe": {
+      "description": "Coverage probe generation.",
+      "type": "object",
+      "properties": {
+        "templates": {
+          "description": "Probe templates directory.",
+          "type": "string"
+        },
+        "chunk": {
+          "description": "Maximum externs per probe function.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "remove": {
+          "description": "Project-relative source globs to remove before rendering.",
+          "type": "array",
+          "items": {
+            "description": "One string.",
+            "type": "string"
+          }
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "tools": {
+      "description": "Tools in resolution order.",
+      "type": "array",
+      "items": {
+        "description": "Tool definition.",
+        "$ref": "#/$defs/tool"
+      }
+    },
+    "build": {
+      "description": "Build configuration.",
+      "type": "object",
+      "properties": {
+        "output": {
+          "description": "Path or glob selecting the newest compiled WASM module.",
+          "type": "string"
+        },
+        "metadata": {
+          "description": "Metadata sidecar path, if used.",
+          "type": "string"
+        },
+        "depfiles": {
+          "description": "Make-style dependency file paths or globs.",
+          "type": "array",
+          "items": {
+            "description": "One string.",
+            "type": "string"
+          }
+        },
+        "inputs": {
+          "description": "Additional dependency paths or globs.",
+          "type": "array",
+          "items": {
+            "description": "One string.",
+            "type": "string"
+          }
+        },
+        "env": {
+          "description": "Environment overrides.",
+          "type": "object",
+          "additionalProperties": {
+            "description": "Rendered value.",
+            "type": "string"
+          }
+        },
+        "steps": {
+          "description": "Ordered commands or render operations.",
+          "type": "array",
+          "items": {
+            "description": "One step.",
+            "$ref": "#/$defs/step"
+          }
+        }
+      },
+      "required": [
+        "output",
+        "steps"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "interfaceVersion",
+    "id",
+    "displayName",
+    "version",
+    "test",
+    "types",
+    "wasm",
+    "convert",
+    "bindings",
+    "build"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "glob": {
+      "description": "Sorted absolute input paths.",
+      "type": "object",
+      "properties": {
+        "glob": {
+          "description": "File pattern relative to base.",
+          "type": "string"
+        },
+        "exclude": {
+          "description": "Exclude these relative path patterns.",
+          "type": "array",
+          "items": {
+            "description": "One string.",
+            "type": "string"
+          }
+        },
+        "base": {
+          "description": "Base directory. Defaults to cwd.",
+          "type": "string"
+        },
+        "optional": {
+          "description": "Allow zero matches.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "glob"
+      ],
+      "additionalProperties": false
+    },
+    "step": {
+      "description": "A command or a template render.",
+      "oneOf": [
+        {
+          "description": "Run an executable.",
+          "type": "object",
+          "properties": {
+            "run": {
+              "description": "Executable followed by arguments.",
+              "type": "array",
+              "items": {
+                "description": "Rendered argument or glob expansion.",
+                "oneOf": [
+                  {
+                    "description": "Argument. Empty strings are dropped.",
+                    "type": "string"
+                  },
+                  {
+                    "description": "File glob.",
+                    "$ref": "#/$defs/glob"
+                  }
+                ]
+              }
+            },
+            "cwd": {
+              "description": "Working directory.",
+              "type": "string"
+            },
+            "env": {
+              "description": "Environment overrides.",
+              "type": "object",
+              "additionalProperties": {
+                "description": "Rendered value.",
+                "type": "string"
+              }
+            },
+            "each": {
+              "description": "Repeat for each file matching this glob in cwd.",
+              "type": "string"
+            },
+            "when": {
+              "description": "Run only in this profile.",
+              "type": "string",
+              "enum": [
+                "release",
+                "debug"
+              ]
+            },
+            "expect": {
+              "description": "Required substring in standard output.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "run"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "Render a pack template with a JSON input document.",
+          "type": "object",
+          "properties": {
+            "render": {
+              "description": "Template path relative to the pack.",
+              "type": "string"
+            },
+            "data": {
+              "description": "JSON document path.",
+              "type": "string"
+            },
+            "to": {
+              "description": "Output path.",
+              "type": "string"
+            },
+            "cwd": {
+              "description": "Working directory.",
+              "type": "string"
+            },
+            "env": {
+              "description": "Environment overrides.",
+              "type": "object",
+              "additionalProperties": {
+                "description": "Rendered value.",
+                "type": "string"
+              }
+            },
+            "each": {
+              "description": "Repeat for each file matching this glob in cwd.",
+              "type": "string"
+            },
+            "when": {
+              "description": "Run only in this profile.",
+              "type": "string",
+              "enum": [
+                "release",
+                "debug"
+              ]
+            }
+          },
+          "required": [
+            "render",
+            "data",
+            "to"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "tool": {
+      "description": "A pinned tool used by subsequent tools and steps.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Name in tools and tool_dirs.",
+          "type": "string",
+          "pattern": "^[a-zA-Z_][a-zA-Z_0-9-]*$"
+        },
+        "command": {
+          "description": "Executable name to locate.",
+          "type": "string"
+        },
+        "version": {
+          "description": "Pinned version, used as one directory name in the install cache.",
+          "type": "string",
+          "pattern": "^(?!\\.{1,2}$)[^/\\\\:]+$"
+        },
+        "version_args": {
+          "description": "Arguments to print the version. If provided, stdout must equal version.",
+          "type": "array",
+          "items": {
+            "description": "One string.",
+            "type": "string"
+          }
+        },
+        "find": {
+          "description": "Ordered commands or render operations.",
+          "type": "array",
+          "items": {
+            "description": "One step.",
+            "$ref": "#/$defs/step"
+          }
+        },
+        "install": {
+          "description": "Ordered commands or render operations.",
+          "type": "array",
+          "items": {
+            "description": "One step.",
+            "$ref": "#/$defs/step"
+          }
+        },
+        "check": {
+          "description": "Ordered commands or render operations.",
+          "type": "array",
+          "items": {
+            "description": "One step.",
+            "$ref": "#/$defs/step"
+          }
+        },
+        "download": {
+          "description": "Downloads keyed by host OS and architecture.",
+          "type": "object",
+          "properties": {
+            "macos-aarch64": {
+              "description": "Download for this host.",
+              "$ref": "#/$defs/download"
+            },
+            "macos-x86_64": {
+              "description": "Download for this host.",
+              "$ref": "#/$defs/download"
+            },
+            "linux-aarch64": {
+              "description": "Download for this host.",
+              "$ref": "#/$defs/download"
+            },
+            "linux-x86_64": {
+              "description": "Download for this host.",
+              "$ref": "#/$defs/download"
+            },
+            "windows-aarch64": {
+              "description": "Download for this host.",
+              "$ref": "#/$defs/download"
+            },
+            "windows-x86_64": {
+              "description": "Download for this host.",
+              "$ref": "#/$defs/download"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "name",
+        "version"
+      ],
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "command"
+          ]
+        },
+        {
+          "required": [
+            "find"
+          ]
+        }
+      ]
+    },
+    "download": {
+      "description": "Verified tool download.",
+      "type": "object",
+      "properties": {
+        "url": {
+          "description": "URL of the executable or archive.",
+          "type": "string"
+        },
+        "sha256": {
+          "description": "SHA-256 of the downloaded bytes.",
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{64}$"
+        },
+        "path": {
+          "description": "Executable path inside the archive. Omit for a bare executable.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url",
+        "sha256"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

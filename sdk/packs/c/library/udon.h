@@ -49,9 +49,9 @@ typedef IUdonEventReceiver UdonBehaviour;
 /* Unchecked cast between handle types (the catalog has no inheritance data). */
 #define udon_cast(T, x) ((T){ UDON_HANDLE(x) })
 /* False for null and destroyed objects (VRCSDKBase.Utilities.IsValid). */
-#define udon_valid(x) VRCSDKBaseUtilities_IsValid(udon_obj(x))
+#define udon_valid(x) VRCSDKBaseUtilities_is_valid(udon_obj(x))
 /* System.Type of an object, for `generic` ports (GetComponent<T> and friends). */
-#define udon_type_of(x) SystemObject_GetType(udon_obj(x))
+#define udon_type_of(x) SystemObject_get_type(udon_obj(x))
 
 /* ===================================================================== strings */
 
@@ -65,36 +65,36 @@ UDON_INLINE String udon_cstr(const char *s) { return (String){ udon__h_text(s) }
 #define udon_as_string(x) ((String){ UDON_HANDLE(x) })
 
 /* Concatenation (System.String.Concat); arguments are Strings or C text. */
-#define udon_concat(a, b) String_Concat_SystemString_SystemString(udon_as_string(a), udon_as_string(b))
+#define udon_concat(a, b) String_concat_string_string(udon_as_string(a), udon_as_string(b))
 #define udon_concat3(a, b, c) \
-  String_Concat_SystemString_SystemString_SystemString(udon_as_string(a), udon_as_string(b), udon_as_string(c))
+  String_concat_string_string_string(udon_as_string(a), udon_as_string(b), udon_as_string(c))
 #define udon_concat4(a, b, c, d)                                                                      \
-  String_Concat_SystemString_SystemString_SystemString_SystemString(udon_as_string(a), udon_as_string(b), \
+  String_concat_string_string_string_string(udon_as_string(a), udon_as_string(b), \
                                                                      udon_as_string(c), udon_as_string(d))
 
 /* Numbers and booleans to String with Udon's ToString (one EXTERN each). */
-UDON_INLINE String udon_itos(int32_t v) { return Int32_ToString_void(v); }
-UDON_INLINE String udon_ltos(int64_t v) { return Int64_ToString_void(v); }
-UDON_INLINE String udon_ftos(float v) { return Single_ToString_void(v); }
-UDON_INLINE String udon_dtos(double v) { return Double_ToString_void(v); }
-UDON_INLINE String udon_btos(bool v) { return Boolean_ToString_void(v); }
+UDON_INLINE String udon_itos(int32_t v) { return Int32_to_string(v); }
+UDON_INLINE String udon_ltos(int64_t v) { return Int64_to_string(v); }
+UDON_INLINE String udon_ftos(float v) { return Single_to_string(v); }
+UDON_INLINE String udon_dtos(double v) { return Double_to_string(v); }
+UDON_INLINE String udon_btos(bool v) { return Boolean_to_string(v); }
 #define udon_to_string(v) \
   _Generic((v), int32_t: udon_itos, int64_t: udon_ltos, float: udon_ftos, double: udon_dtos, bool: udon_btos)(v)
 
-UDON_INLINE int32_t udon_string_length(String s) { return String_get_Length(s); }
-UDON_INLINE bool udon_string_equals(String a, String b) { return String_op_Equality(a, b); }
+UDON_INLINE int32_t udon_string_length(String s) { return String_get_length(s); }
+UDON_INLINE bool udon_string_equals(String a, String b) { return String_op_equality(a, b); }
 
 /* Copy a String's UTF-8 bytes into a new byte[] (read it back with udon_copy_from_array). */
 UDON_INLINE ByteArray udon_string_utf8(String s) {
-  return Encoding_GetBytes_SystemString(Encoding_get_UTF8(), s);
+  return Encoding_get_bytes(Encoding_get_utf8(), s);
 }
 
 /* ===================================================================== logging */
 
 /* Debug.Log / LogWarning / LogError of a string literal, C text or any handle. */
-#define udon_log(x) Debug_Log_SystemObject(udon_obj(x))
-#define udon_warn(x) Debug_LogWarning_SystemObject(udon_obj(x))
-#define udon_error(x) Debug_LogError_SystemObject(udon_obj(x))
+#define udon_log(x) Debug_log(udon_obj(x))
+#define udon_warn(x) Debug_log_warning(udon_obj(x))
+#define udon_error(x) Debug_log_error(udon_obj(x))
 
 /* ===================================================================== events */
 
@@ -158,56 +158,56 @@ UDON_INLINE ByteArray udon_string_utf8(String s) {
 
 /* ===================================================================== networking */
 
-UDON_INLINE VRCPlayerApi udon_local_player(void) { return VRCSDKBaseNetworking_get_LocalPlayer(); }
-UDON_INLINE bool udon_is_owner(GameObject go) { return VRCSDKBaseNetworking_IsOwner_UnityEngineGameObject(go); }
+UDON_INLINE VRCPlayerApi udon_local_player(void) { return VRCSDKBaseNetworking_get_local_player(); }
+UDON_INLINE bool udon_is_owner(GameObject go) { return VRCSDKBaseNetworking_is_owner(go); }
 /* Networking.SetOwner(Networking.LocalPlayer, go). */
-UDON_INLINE void udon_take_ownership(GameObject go) { VRCSDKBaseNetworking_SetOwner(udon_local_player(), go); }
-UDON_INLINE bool udon_is_master(void) { return VRCSDKBaseNetworking_get_IsMaster(); }
+UDON_INLINE void udon_take_ownership(GameObject go) { VRCSDKBaseNetworking_set_owner(udon_local_player(), go); }
+UDON_INLINE bool udon_is_master(void) { return VRCSDKBaseNetworking_get_is_master(); }
 
 /* Behaviour calls: `b` is an UdonBehaviour (or any behaviour handle), names are C text or Strings. */
-#define udon_request_serialization(b) IUdonEventReceiver_RequestSerialization(udon_cast(IUdonEventReceiver, b))
+#define udon_request_serialization(b) IUdonEventReceiver_request_serialization(udon_cast(IUdonEventReceiver, b))
 #define udon_send_custom_event(b, name) \
-  IUdonEventReceiver_SendCustomEvent(udon_cast(IUdonEventReceiver, b), udon_as_string(name))
+  IUdonEventReceiver_send_custom_event(udon_cast(IUdonEventReceiver, b), udon_as_string(name))
 #define udon_send_custom_event_delayed_seconds(b, name, seconds, timing)                                  \
-  IUdonEventReceiver_SendCustomEventDelayedSeconds(udon_cast(IUdonEventReceiver, b), udon_as_string(name), \
+  IUdonEventReceiver_send_custom_event_delayed_seconds(udon_cast(IUdonEventReceiver, b), udon_as_string(name), \
                                                    (seconds), (timing))
 /* `target` is a NetworkEventTarget handle (All / Owner); Udon cannot construct
  * enum constants from numbers, so take it from an exported field set in the Inspector. */
 #define udon_send_custom_network_event(b, target, name)                                                   \
-  IUdonEventReceiver_SendCustomNetworkEvent_VRCUdonCommonInterfacesNetworkEventTarget_SystemString(        \
+  IUdonEventReceiver_send_custom_network_event(        \
       udon_cast(IUdonEventReceiver, b), (target), udon_as_string(name))
 #define udon_set_program_variable(b, name, value) \
-  IUdonEventReceiver_SetProgramVariable(udon_cast(IUdonEventReceiver, b), udon_as_string(name), udon_obj(value))
+  IUdonEventReceiver_set_program_variable(udon_cast(IUdonEventReceiver, b), udon_as_string(name), udon_obj(value))
 #define udon_get_program_variable(b, name) \
-  IUdonEventReceiver_GetProgramVariable(udon_cast(IUdonEventReceiver, b), udon_as_string(name))
+  IUdonEventReceiver_get_program_variable(udon_cast(IUdonEventReceiver, b), udon_as_string(name))
 
 /* ===================================================================== memory <-> byte[] */
 
 /* Copy `n` bytes at `src` (linear memory) into `dst[dst_offset..]`; `memory` is the
  * UDON_MEMORY_FIELD getter's value. One EXTERN (System.Buffer.BlockCopy). */
 UDON_INLINE void udon_copy_to_array(ByteArray memory, const void *src, int32_t n, ByteArray dst, int32_t dst_offset) {
-  SystemBuffer_BlockCopy(udon_cast(Array, memory), (int32_t)(uintptr_t)src, udon_cast(Array, dst), dst_offset, n);
+  SystemBuffer_block_copy(udon_cast(Array, memory), (int32_t)(uintptr_t)src, udon_cast(Array, dst), dst_offset, n);
 }
 /* Copy `n` bytes from `src[src_offset..]` into linear memory at `dst`. */
 UDON_INLINE void udon_copy_from_array(ByteArray memory, ByteArray src, int32_t src_offset, void *dst, int32_t n) {
-  SystemBuffer_BlockCopy(udon_cast(Array, src), src_offset, udon_cast(Array, memory), (int32_t)(uintptr_t)dst, n);
+  SystemBuffer_block_copy(udon_cast(Array, src), src_offset, udon_cast(Array, memory), (int32_t)(uintptr_t)dst, n);
 }
-UDON_INLINE int32_t udon_byte_array_length(ByteArray a) { return ByteArray_get_Length(a); }
+UDON_INLINE int32_t udon_byte_array_length(ByteArray a) { return ByteArray_get_length(a); }
 
 /* ===================================================================== cells (ref / out) */
 
 /* A one-element array for a `cell` port: `Int32Array c = udon_cell_new(Int32Array);`
  * pass `c`, then read `udon_cell_get(Int32Array, c)`. Works for every <T>Array type. */
 #define udon_cell_new(ArrayT) ArrayT##_ctor(1)
-#define udon_cell_get(ArrayT, cell) ArrayT##_Get((cell), 0)
-#define udon_cell_set(ArrayT, cell, value) ArrayT##_Set((cell), 0, (value))
+#define udon_cell_get(ArrayT, cell) ArrayT##_get((cell), 0)
+#define udon_cell_set(ArrayT, cell, value) ArrayT##_set((cell), 0, (value))
 
 /* ===================================================================== math / time */
 
-UDON_INLINE float udon_delta_time(void) { return Time_get_deltaTime(); }
+UDON_INLINE float udon_delta_time(void) { return Time_get_delta_time(); }
 UDON_INLINE float udon_time(void) { return Time_get_time(); }
-UDON_INLINE float udon_sqrtf(float x) { return Mathf_Sqrt(x); }
-UDON_INLINE int32_t udon_round_to_int(float x) { return Mathf_RoundToInt(x); }
-UDON_INLINE double udon_sqrt(double x) { return SystemMath_Sqrt(x); }
+UDON_INLINE float udon_sqrtf(float x) { return Mathf_sqrt(x); }
+UDON_INLINE int32_t udon_round_to_int(float x) { return Mathf_round_to_int(x); }
+UDON_INLINE double udon_sqrt(double x) { return SystemMath_sqrt(x); }
 
 #endif /* WASDON_UDON_H */

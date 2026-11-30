@@ -1,0 +1,15 @@
+{{> header}}
+#ifndef WASDON_UDON_SYS_H
+#define WASDON_UDON_SYS_H
+#include <stdint.h>
+#include <stdbool.h>
+#define UDON_IMPORT(name) __attribute__((import_module("wasdon.v1"), import_name(name)))
+/* Layer 1: one import per extern, boolean and handles are int32_t. */
+{{#externs}}
+UDON_IMPORT("{{name}}") {{#result}}{{raw_type}}{{/result}}{{^result}}void{{/result}} {{symbol}}({{#params}}{{raw_type}}{{^last}}, {{/last}}{{/params}}{{^params}}void{{/params}});
+{{/externs}}
+
+/* Strings: create a String handle from UTF-8 bytes in linear memory (module udon.static). */
+__attribute__((import_module("udon.static"), import_name("SystemString.__Copy__SystemString__SystemString")))
+int32_t udon_sys_string_copy(const void *bytes, int32_t length);
+#endif

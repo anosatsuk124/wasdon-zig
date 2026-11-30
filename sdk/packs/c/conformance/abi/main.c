@@ -21,14 +21,14 @@ UDON_EVENT(_start) {
   log_int("fib(20)=", fib(20));
 
   Int32Array cell = udon_cell_new(Int32Array);
-  int32_t q = SystemMath_DivRem_SystemInt32_SystemInt32_SystemInt32Ref(31, 4, cell);
+  int32_t q = SystemMath_div_rem(31, 4, cell);
   udon_log(udon_concat4("divrem=", udon_itos(q), ",", udon_itos(udon_cell_get(Int32Array, cell))));
 
   log_int("sqrt=", udon_round_to_int(udon_sqrtf(1764.0f)));
   log_int("len=", udon_string_length(udon_str("hello")));
-  log_int("empty=", String_IsNullOrEmpty(udon_str("")) ? 1 : 0);
+  log_int("empty=", String_is_null_or_empty(udon_str("")) ? 1 : 0);
   udon_log(udon_concat("i64=", udon_ltos((int64_t)1 << 40)));
-  log_int("f64=", SystemConvert_ToInt32_SystemDouble(udon_sqrt(2.0) * 1e6));
+  log_int("f64=", SystemConvert_to_int32_double(udon_sqrt(2.0) * 1e6));
   log_int("count=", count());
 }
 

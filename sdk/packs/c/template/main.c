@@ -12,7 +12,7 @@ UDON_BEHAVIOUR(UDON_SYNC_MANUAL, FIELDS)
 
 static void apply(void) {
   GameObject t = target();
-  if (udon_valid(t)) GameObject_SetActive(t, switchOn());
+  if (udon_valid(t)) GameObject_set_active(t, switchOn());
 }
 
 UDON_EVENT(_start) {
@@ -33,5 +33,5 @@ UDON_EVENT(_onDeserialization) { apply(); }
 
 UDON_EVENT(_onPlayerJoined) {
   VRCPlayerApi player = onPlayerJoinedPlayer();
-  if (udon_valid(player)) udon_log(VRCPlayerApi_get_displayName(player));
+  if (udon_valid(player)) udon_log(VRCPlayerApi_get_display_name(player));
 }
