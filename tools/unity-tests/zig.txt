@@ -1,19 +1,19 @@
 
 fn probe() callconv(.c) void {
     const go = B.field("gameObject").get();
-    const tr = go.get_transform();
-    const found = go.getComponent_T(w.typeOf(tr));
-    if (w.str("abc").get_Length() == 3) w.log("string OK");
-    if (w.types.UnityEngineObject.op_Equality(found, tr.cast(w.types.UnityEngineObject))) w.log("generic OK");
+    const tr = go.getTransform();
+    const found = go.getComponentGeneric(w.typeOf(tr));
+    if (w.str("abc").getLength() == 3) w.log("string OK");
+    if (w.types.UnityEngineObject.opEquality(found, tr.cast(w.types.UnityEngineObject))) w.log("generic OK");
 
     const position = w.Cell(w.types.UnityEngineVector3).init();
     const rotation = w.Cell(w.types.UnityEngineQuaternion).init();
     tr.getPositionAndRotation(position.array, rotation.array);
-    if (position.get().get_x() == 2 and rotation.get().get_w() == 1) w.log("multiple out OK");
+    if (position.get().getX() == 2 and rotation.get().getW() == 1) w.log("multiple out OK");
 
-    const vector = w.types.UnityEngineVector3.ctor_SystemSingle_SystemSingle_SystemSingle;
+    const vector = w.types.UnityEngineVector3.ctorSingleSingleSingle;
     const hits = w.Cell(w.types.UnityEngineRaycastHit).init();
-    if (w.types.UnityEnginePhysics.raycast_UnityEngineVector3_UnityEngineVector3_UnityEngineRaycastHitRef(
+    if (w.types.UnityEnginePhysics.raycastVector3Vector3RaycastHitRef(
         vector(40, 0, 0), vector(0, 0, 1), hits.array,
-    ) and hits.get().get_distance() == 4.5) w.log("raycast OK");
+    ) and hits.get().getDistance() == 4.5) w.log("raycast OK");
 }

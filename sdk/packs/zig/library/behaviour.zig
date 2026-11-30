@@ -1,6 +1,7 @@
 //! Comptime declarations shared by the field imports, metadata and event exports.
 const std = @import("std");
 const t = @import("typed.zig");
+const abi = @import("abi.zig");
 
 pub const SyncMode = enum { none, manual, continuous };
 pub const Interpolation = enum { none, linear, smooth };
@@ -51,23 +52,11 @@ fn Accessor(comptime name: []const u8, comptime spec: Field) type {
         const getter = @extern(*const fn () callconv(.c) Raw, .{ .library_name = "wasdon.field", .name = name });
         const setter = @extern(*const fn (Raw) callconv(.c) void, .{ .library_name = "wasdon.field", .name = "set_" ++ name });
         pub inline fn get() T {
-            const v = getter();
-            return switch (T) {
-                bool => v != 0,
-                u32, u64 => @bitCast(v),
-                i8, u8, i16, u16 => @intCast(v),
-                i32, i64, f32, f64 => v,
-                else => T.fromRaw(v),
-            };
+            return abi.decode(T, getter());
         }
         pub inline fn set(v: T) void {
             if (!spec.writable) @compileError("Field is read-only: " ++ name);
-            setter(switch (T) {
-                bool => @intFromBool(v),
-                u32, u64 => @bitCast(v),
-                i8, u8, i16, u16, i32, i64, f32, f64 => v,
-                else => v.raw(),
-            });
+            setter(abi.encode(Raw, v));
         }
     };
 }

@@ -25,13 +25,13 @@ fn start() callconv(.c) void {
     w.log(labelled("sum=", sum));
     w.log(labelled("fib(20)=", fib(20)));
     const cell = w.Cell(i32).init();
-    const q = t.SystemMath.divRem_SystemInt32_SystemInt32_SystemInt32Ref(31, 4, cell.array);
+    const q = t.SystemMath.divRem(31, 4, cell.array);
     w.log(w.concat(labelled("divrem=", q), labelled(",", cell.get())));
     w.log(labelled("sqrt=", w.Mathf.roundToInt(w.Mathf.sqrt(1764))));
-    w.log(labelled("len=", w.str("hello").get_Length()));
+    w.log(labelled("len=", w.str("hello").getLength()));
     w.log(labelled("empty=", @intFromBool(w.String.isNullOrEmpty(w.str("")))));
-    w.log(w.concat(w.str("i64="), t.SystemInt64.toString_void(@as(i64, 1) << 40)));
-    w.log(labelled("f64=", t.SystemConvert.toInt32_SystemDouble(t.SystemMath.sqrt(2.0) * 1e6)));
+    w.log(w.concat(w.str("i64="), t.SystemInt64.toString(@as(i64, 1) << 40)));
+    w.log(labelled("f64=", t.SystemConvert.toInt32Double(t.SystemMath.sqrt(2.0) * 1e6)));
     w.log(labelled("count=", count.get()));
 }
 fn interact() callconv(.c) void {
