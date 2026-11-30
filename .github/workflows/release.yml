@@ -41,7 +41,7 @@ jobs:
           path: |
             ~/.local/share/wasdon/toolchains
             ~/AppData/Local/wasdon/toolchains
-          key: wasdon-toolchains-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('sdk/packs/*/wasdon-language.*', 'sdk/packs/*/lang/toolchain.py') }}
+          key: wasdon-toolchains-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('sdk/packs/*/wasdon-language.toml') }}
       - name: Install producer targets and portable Python
         run: |
           mise bin-paths zig >> "$GITHUB_PATH"
