@@ -76,6 +76,24 @@ class SchemaTest(unittest.TestCase):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, message):
                 validate(dict(m, **{key: value}), schema)
 
+    def test_release_age(self):
+        import datetime
+        from manifest import release_age_findings
+        m = load(SDK / "packs/c/wasdon-language.toml")
+        self.assertEqual(m["tools"][0]["released"], "2026-04-13")  # a TOML date, normalized
+        tool = dict(m["tools"][0], released="2026-04-13")
+        day = datetime.date(2026, 4, 13)
+        for today, security, ok in [(day + datetime.timedelta(days=7), None, True),
+                                    (day + datetime.timedelta(days=6), None, False),
+                                    (day + datetime.timedelta(days=6), "https://example.org/advisory", True),
+                                    (day - datetime.timedelta(days=1), "https://example.org/advisory", False)]:
+            entry = dict(tool, **({"security": security} if security else {}))
+            with self.subTest(today=today, security=security):
+                self.assertEqual(not release_age_findings({"tools": [entry]}, today), ok)
+        schema = json.loads((SDK / "schema/wasdon-language.schema.json").read_text())
+        with self.assertRaisesRegex(ValueError, "released"):
+            validate(dict(m, tools=[{k: v for k, v in tool.items() if k != "released"}]), schema)
+
 
 class ContextTest(unittest.TestCase):
     def test_abi(self):

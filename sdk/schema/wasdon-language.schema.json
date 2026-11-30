@@ -541,6 +541,16 @@
           "type": "string",
           "pattern": "^(?!\\.{1,2}$)[^/\\\\:]+$"
         },
+        "released": {
+          "description": "Date this version was published (YYYY-MM-DD, a TOML date or string). Conformance rejects a release less than seven days old unless `security` is set (docs/supply-chain.md).",
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "security": {
+          "description": "URL of the advisory this release fixes. A security fix may be pinned before it is seven days old.",
+          "type": "string",
+          "pattern": "^https://"
+        },
         "version_args": {
           "description": "Arguments to print the version. If provided, stdout must equal version.",
           "type": "array",
@@ -608,7 +618,8 @@
       },
       "required": [
         "name",
-        "version"
+        "version",
+        "released"
       ],
       "additionalProperties": false,
       "oneOf": [

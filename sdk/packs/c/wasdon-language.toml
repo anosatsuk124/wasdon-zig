@@ -60,6 +60,7 @@ remove = ["**/*.c"]
 name = "zig"
 command = "zig"
 version = "0.16.0"
+released = 2026-04-13
 version_args = ["version"]
 
 [tools.download.macos-aarch64]

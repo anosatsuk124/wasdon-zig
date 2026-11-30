@@ -166,6 +166,8 @@ copies `library/` over them and executes the optional binding steps.
 name = "zig"                      # referenced as {{tools.zig}} (path) and {{tool_dirs.zig}} (its directory)
 command = "zig"                   # looked up in the pack's install dir, mise/asdf installs of `version`, then PATH (shims skipped)
 version = "0.16.0"
+released = 2026-04-13             # when that version was published (TOML date or "YYYY-MM-DD")
+# security = "https://…"         # the advisory a release fixes: lifts the seven-day rule
 version_args = ["version"]        # `<path> version` must print `version`
 [tools.download.macos-aarch64]    # <os>-<arch>: os = macos | linux | windows, arch = aarch64 | x86_64
 url = "https://ziglang.org/download/0.16.0/zig-aarch64-macos-0.16.0.tar.xz"
@@ -180,6 +182,7 @@ standard output is an existing file winning:
 [[tools]]
 name = "cargo"
 version = "1.94.0"
+released = 2026-03-05
 find = [
   { run = ["{{tools.rustup}}", "which", "--toolchain", "1.94.0", "cargo"], env = { RUSTUP_HOME = "{{data}}/rustup" } },
   { run = ["{{tools.rustup}}", "which", "--toolchain", "1.94.0", "cargo"] },
@@ -195,6 +198,14 @@ each missing tool, then checks again. Downloads go to
 `{{data}}/<pack id>/<tool>/<version>/`; `data` is the per-user toolchain
 cache (`~/.local/share/wasdon/toolchains`, `%LOCALAPPDATA%` on Windows).
 `wasdon build` and `wasdon init` run setup when the pack is not ready.
+
+Every tool names the date its pinned version was `released`. Conformance
+(and therefore `validate`) fails while that date is less than seven days
+old, unless `security` gives the URL of the advisory the release fixes: the
+project adopts new releases only after a week, vulnerability fixes at once
+(`docs/supply-chain.md`). Take the date from the project's own release index
+(`date` in ziglang.org's `index.json`, the `date` of Rust's
+`channel-rust-<version>.toml`).
 
 `version_args` opts into exact stdout version checking. A tool whose
 version command includes additional text can check it with `expect`.

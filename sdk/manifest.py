@@ -1,4 +1,5 @@
 """Load and validate interface-2 manifests using the schemas shipped with the CLI."""
+import datetime
 import json
 from pathlib import Path
 import re
@@ -7,6 +8,8 @@ import tomllib
 
 FILENAME = "wasdon-language.toml"
 SCHEMAS = Path(__file__).with_name("schema")
+# Supply-chain policy (docs/supply-chain.md): pinned toolchains must have been public this long.
+MINIMUM_RELEASE_AGE = datetime.timedelta(days=7)
 
 
 def validate(value, schema, path="$", root=None):
@@ -55,6 +58,9 @@ def load(path):
     try:
         with path.open("rb") as f:
             m = tomllib.load(f)
+        for tool in m.get("tools", []) if isinstance(m.get("tools"), list) else []:
+            if isinstance(tool, dict) and isinstance(tool.get("released"), datetime.date):
+                tool["released"] = tool["released"].isoformat()
         schema = json.loads((SCHEMAS / "wasdon-language.schema.json").read_text(encoding="utf-8"))
         validate(m, schema)
         tools = m.get("tools", [])
@@ -82,3 +88,21 @@ def write_schemas(dest):
             shutil.copyfile(schema, target)
         files.append(str(target.resolve()))
     return {"schemas": files}
+
+
+def release_age_findings(m, today=None):
+    """Tools pinned to a release younger than MINIMUM_RELEASE_AGE that do not
+    name the security advisory they fix."""
+    today = today or datetime.date.today()
+    findings = []
+    for tool in m.get("tools", []):
+        released = datetime.date.fromisoformat(tool["released"])
+        label = f"{tool['name']} {tool['version']}"
+        if released > today:
+            findings.append(f"{label}: release date {released} is in the future")
+        elif today - released < MINIMUM_RELEASE_AGE and not tool.get("security"):
+            findings.append(
+                f"{label} was released on {released}, less than {MINIMUM_RELEASE_AGE.days} days ago: "
+                "pin an older release, or set security = \"<advisory URL>\" if it fixes a vulnerability "
+                "(docs/supply-chain.md)")
+    return findings

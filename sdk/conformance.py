@@ -13,6 +13,7 @@ editing them. Cases:
              generated raw bindings; the translated program contains them
 """
 import json
+import manifest
 from pathlib import Path
 import re
 import shutil
@@ -45,6 +46,9 @@ def stats(output):
 def run(host, core, pack, cases=CASES, coverage=1024, shard=2048):
     """Run the selected cases; never stops at the first failure."""
     results = []
+    if pack.manifest.get("interfaceVersion") == 2:
+        findings = manifest.release_age_findings(pack.manifest)
+        results.append({"name": "release-age", "passed": not findings, **({"error": "; ".join(findings)} if findings else {})})
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         bindings_dir = root / "bindings"
