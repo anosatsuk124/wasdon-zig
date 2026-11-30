@@ -141,7 +141,7 @@ UDON_EVENT(Run) {
 UDON_EVENT(Read) {
     ByteArray target = data();
     int32_t n = g_side * g_side;
-    if (ByteArray_is_valid(target) && ByteArray_get_Length(target) >= n) {
+    if (UDON_IS_VALID(target) && ByteArray_get_length(target) >= n) {
         udon_copy_to_bytes(memory(), g_pixels, target, 0, n);
     }
 }

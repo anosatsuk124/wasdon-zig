@@ -11,19 +11,19 @@
 
 /* Numeric Udon externs exposed for Faust `ffunction(...)` calls. */
 static inline __attribute__((always_inline)) float udonSin(float x) {
-    return Mathf_Sin(x);
+    return Mathf_sin(x);
 }
 
 static inline __attribute__((always_inline)) float udonCos(float x) {
-    return Mathf_Cos(x);
+    return Mathf_cos(x);
 }
 
 static inline __attribute__((always_inline)) float udonSqrt(float x) {
-    return Mathf_Sqrt(x);
+    return Mathf_sqrt(x);
 }
 
 static inline __attribute__((always_inline)) int32_t udonRoundToInt(float x) {
-    return Mathf_RoundToInt(x);
+    return Mathf_round_to_int(x);
 }
 
 static inline __attribute__((always_inline)) float udonTime(void) {
@@ -31,7 +31,7 @@ static inline __attribute__((always_inline)) float udonTime(void) {
 }
 
 static inline __attribute__((always_inline)) float udonDeltaTime(void) {
-    return Time_get_deltaTime();
+    return Time_get_delta_time();
 }
 
 /* Exact signed 32-bit truncating integer division for Faust integer kernels. */
@@ -46,7 +46,7 @@ static inline __attribute__((always_inline)) int32_t udonTruncDiv(int32_t a, int
     do { \
         float *__faust_outs[1] = { (buf) }; \
         compute##DspName((dsp_ptr), (count), (float **)0, __faust_outs); \
-        if (SingleArray_is_valid((dst_f32_arr)) && SingleArray_get_Length((dst_f32_arr)) >= (count)) { \
+        if (UDON_IS_VALID((dst_f32_arr)) && SingleArray_get_length((dst_f32_arr)) >= (count)) { \
             udon_copy_f32_to_array((mem_arr), (buf), (dst_f32_arr), 0, (count)); \
         } \
     } while (0)
