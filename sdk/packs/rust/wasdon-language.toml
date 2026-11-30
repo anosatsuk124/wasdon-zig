@@ -1,0 +1,109 @@
+#:schema ./wasdon-language.schema.json
+interfaceVersion = 2
+id = "rust"
+displayName = "Rust"
+version = "0.3.0"
+
+[test]
+events = ["_start"]
+logs = ["[info] Hello from Wasdon"]
+
+[names]
+style = "snake"
+types = "udon"
+overloading = false
+receiver = "this"
+keywords = ["as", "break", "const", "continue", "crate", "else", "enum", "extern", "false", "fn", "for",
+  "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "self",
+  "Self", "static", "struct", "super", "trait", "true", "type", "unsafe", "use", "where", "while",
+  "async", "await", "dyn", "abstract", "become", "box", "do", "final", "macro", "override", "priv",
+  "typeof", "unsized", "virtual", "yield", "try", "gen"]
+
+[types]
+SystemBoolean = "bool"
+SystemByte = "u8"
+SystemSByte = "i8"
+SystemChar = "u16"
+SystemInt16 = "i16"
+SystemUInt16 = "u16"
+SystemInt32 = "i32"
+SystemUInt32 = "u32"
+SystemInt64 = "i64"
+SystemUInt64 = "u64"
+SystemSingle = "f32"
+SystemDouble = "f64"
+
+[wasm]
+i32 = "i32"
+i64 = "i64"
+f32 = "f32"
+f64 = "f64"
+
+[convert]
+call = "unsafe { sys::{{symbol}}({{args}}) }"
+to_raw.receiver = "{{#handle}}self.0{{/handle}}{{#value}}{{expr}} as {{wasm}}{{/value}}"
+to_raw.value = "{{expr}} as {{wasm}}"
+to_raw.handle = "{{expr}}.0"
+to_raw.cell = "{{expr}}.0"
+from_raw.SystemBoolean = "({{expr}}) != 0"
+from_raw.value = "({{expr}}) as {{type}}"
+from_raw.handle = "{{type}}({{expr}})"
+
+[bindings]
+describe = "fn {{owner_type}}::{{name}}({{> parameters}}){{#result}} -> {{type}}{{/result}}"
+
+[probe]
+chunk = 64
+
+[[tools]]
+name = "rustup"
+command = "rustup"
+version = "1.29.0"
+# https://blog.rust-lang.org/tags/rustup/
+released = 2026-03-12
+check = [{ run = ["{{tools.rustup}}", "--version"], expect = "rustup 1.29.0 " }]
+
+[tools.download.macos-aarch64]
+url = "https://static.rust-lang.org/rustup/archive/1.29.0/aarch64-apple-darwin/rustup-init"
+sha256 = "aeb4105778ca1bd3c6b0e75768f581c656633cd51368fa61289b6a71696ac7e1"
+
+[tools.download.macos-x86_64]
+url = "https://static.rust-lang.org/rustup/archive/1.29.0/x86_64-apple-darwin/rustup-init"
+sha256 = "33cf85df9142bc6d29cbc62fa5ca1d4c29622cddb55213a4c1a43c457fb9b2d7"
+
+[tools.download.linux-aarch64]
+url = "https://static.rust-lang.org/rustup/archive/1.29.0/aarch64-unknown-linux-gnu/rustup-init"
+sha256 = "9732d6c5e2a098d3521fca8145d826ae0aaa067ef2385ead08e6feac88fa5792"
+
+[tools.download.linux-x86_64]
+url = "https://static.rust-lang.org/rustup/archive/1.29.0/x86_64-unknown-linux-gnu/rustup-init"
+sha256 = "4acc9acc76d5079515b46346a485974457b5a79893cfb01112423c89aeb5aa10"
+
+[tools.download.windows-x86_64]
+url = "https://static.rust-lang.org/rustup/archive/1.29.0/x86_64-pc-windows-msvc/rustup-init.exe"
+sha256 = "86478e53f769379d7f0ebfa7c9aa97cb76ca92233f79aa2cc0dbee2efaac73c7"
+
+[tools.download.windows-aarch64]
+url = "https://static.rust-lang.org/rustup/archive/1.29.0/aarch64-pc-windows-msvc/rustup-init.exe"
+sha256 = "3af309e6c3062aa11df0e932954f69d13b734d8a431e593812f3ecd9ff9e6ef6"
+
+[[tools]]
+name = "cargo"
+version = "1.94.0"
+# https://static.rust-lang.org/dist/channel-rust-1.94.0.toml
+released = 2026-03-05
+find = [
+  { run = ["{{tools.rustup}}", "which", "--toolchain", "1.94.0", "cargo"], env = { RUSTUP_HOME = "{{data}}/rustup" } },
+  { run = ["{{tools.rustup}}", "which", "--toolchain", "1.94.0", "cargo"] },
+]
+check = [{ run = ["{{tools.rustup}}", "target", "list", "--installed", "--toolchain", "1.94.0"], expect = "wasm32v1-none" }]
+install = [{ run = ["{{tools.rustup}}", "toolchain", "install", "1.94.0", "--profile", "minimal", "--target", "wasm32v1-none", "--no-self-update"], env = { RUSTUP_HOME = "{{data}}/rustup", CARGO_HOME = "{{data}}/rust-cargo" } }]
+
+[build]
+output = ".wasdon/cargo-target/wasm32v1-none/{{profile}}/*.wasm"
+depfiles = [".wasdon/cargo-target/wasm32v1-none/{{profile}}/*.d"]
+env = { RUSTC = "{{tool_dirs.cargo}}/rustc{{exe}}" }
+
+[[build.steps]]
+run = ["{{tools.cargo}}", "build", "{{#release}}--release{{/release}}", "--target", "wasm32v1-none",
+       "--manifest-path", "{{project}}/Cargo.toml", "--target-dir", "{{project}}/.wasdon/cargo-target"]

@@ -1,0 +1,10 @@
+#[link(wasm_import_module="wasdon.v1")]
+extern "C" {
+{{#externs}}
+    #[link_name="{{name}}"] pub fn {{symbol}}({{#params}}p{{index}}: {{raw_type}}{{^last}}, {{/last}}{{/params}}){{#result}} -> {{raw_type}}{{/result}};
+{{/externs}}
+}
+#[link(wasm_import_module="udon.static")]
+extern "C" {
+#[link_name="SystemString.__Copy__SystemString__SystemString"] pub fn utf8_string(ptr: *const u8, len: usize) -> i32;
+}

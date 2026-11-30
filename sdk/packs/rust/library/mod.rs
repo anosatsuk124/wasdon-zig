@@ -14,7 +14,7 @@ pub fn text(s: &str) -> SystemString {
 }
 /// Join managed strings without allocating in Wasm.
 pub fn concat(a: SystemString, b: SystemString) -> SystemString {
-    SystemString::concat_system_string_system_string(a, b)
+    SystemString::concat_string_string(a, b)
 }
 pub trait UdonText {
     fn udon_text(self) -> SystemString;
@@ -22,7 +22,7 @@ pub trait UdonText {
 macro_rules! numeric_text {
     ($($ty:ty => $ops:ident),*) => {$(
         impl UdonText for $ty {
-            fn udon_text(self) -> SystemString { $ops::to_string_void(self) }
+            fn udon_text(self) -> SystemString { $ops::to_string(self) }
         }
     )*}
 }
@@ -42,13 +42,13 @@ impl LogValue for &str {
 }
 /// Send a literal or any managed handle to Unity's console.
 pub fn log(x: impl LogValue) {
-    UnityEngineDebug::log_system_object(x.log_object())
+    UnityEngineDebug::log(x.log_object())
 }
 pub fn warn(x: impl LogValue) {
-    UnityEngineDebug::log_warning_system_object(x.log_object())
+    UnityEngineDebug::log_warning(x.log_object())
 }
 pub fn error(x: impl LogValue) {
-    UnityEngineDebug::log_error_system_object(x.log_object())
+    UnityEngineDebug::log_error(x.log_object())
 }
 
 pub type Behaviour = VRCUdonCommonInterfacesIUdonEventReceiver;
@@ -62,7 +62,7 @@ pub fn take_ownership(go: GameObject) {
     VRCSDKBaseNetworking::set_owner(VRCSDKBaseNetworking::get_local_player(), go)
 }
 pub fn is_owner(go: GameObject) -> bool {
-    VRCSDKBaseNetworking::is_owner_unity_engine_game_object(go)
+    VRCSDKBaseNetworking::is_owner(go)
 }
 pub fn send_event(target: Behaviour, name: &str) {
     target.send_custom_event(text(name))
@@ -72,7 +72,7 @@ pub fn send_network_event(
     audience: VRCUdonCommonInterfacesNetworkEventTarget,
     name: &str,
 ) {
-    target.send_custom_network_event_vrc_udon_common_interfaces_network_event_target_system_string(
+    target.send_custom_network_event(
         audience,
         text(name),
     )
@@ -121,6 +121,8 @@ pub trait CellElement: Copy {
     fn write(a: Self::Array, v: Self);
 }
 macro_rules! cell_element {
+    // Both managed element types map to u16. Cell<u16> uses SystemUInt16Array.
+    (u16, SystemCharArray, $ctor:ident, $get:ident, $set:ident) => {};
     ($t:ty, $a:ident, $ctor:ident, $get:ident, $set:ident) => {
         impl CellElement for $t {
             type Array = $a;
