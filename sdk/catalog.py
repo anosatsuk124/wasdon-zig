@@ -6,6 +6,7 @@ would otherwise derive on its own: the declaring type, the member kind,
 property names, an identifier that is unique among a type's overloads, a
 globally unique raw symbol, and per-type and per-event summaries.
 """
+from functools import lru_cache
 import json
 import re
 import subprocess
@@ -248,18 +249,25 @@ def enrich(catalog):
     return catalog
 
 
+def read(core, query, limit):
+    return json.loads(subprocess.run([str(core), "node-catalog", query, str(limit)], check=True,
+                                     capture_output=True, encoding="utf-8").stdout)
+
+
+@lru_cache(maxsize=1)
+def full_catalog(core):
+    return enrich(read(core, "", 0))
+
+
 def load(core, query="", limit=0):
-    raw = subprocess.run([str(core), "node-catalog", query, str(limit)], check=True,
-                         capture_output=True, encoding="utf-8").stdout
-    data = json.loads(raw)
-    if query or limit:
-        # Overload names depend on every sibling: enrich the full list, then filter.
-        full = enrich(json.loads(subprocess.run([str(core), "node-catalog", "", "0"], check=True,
-                                                capture_output=True, encoding="utf-8").stdout))
-        wanted = {n["name"] for n in data["nodes"]}
-        data["nodes"] = [n for n in full["nodes"] if n["name"] in wanted]
-        data["types"] = [t for t in full["types"] if "Type_" + t["name"] in wanted]
-        data["events"] = [e for e in full["events"] if "Event_" + e["name"] in wanted]
-        data["typeParameters"] = full["typeParameters"]
-        return data
-    return enrich(data)
+    full = full_catalog(core)
+    if not query and not limit:
+        return full
+    # Overload names depend on every sibling. Filter after enrichment.
+    data = read(core, query, limit)
+    wanted = {n["name"] for n in data["nodes"]}
+    data["nodes"] = [n for n in full["nodes"] if n["name"] in wanted]
+    data["types"] = [t for t in full["types"] if "Type_" + t["name"] in wanted]
+    data["events"] = [e for e in full["events"] if "Event_" + e["name"] in wanted]
+    data["typeParameters"] = full["typeParameters"]
+    return data

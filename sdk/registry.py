@@ -1,4 +1,4 @@
-"""Project language registry and version 1 pack manifest."""
+"""Project language registry and pack discovery for both manifest formats."""
 import contextlib
 import hashlib
 import json
@@ -11,9 +11,12 @@ import tempfile
 import urllib.request
 import zipfile
 
+import manifest
+
 
 VERSION = 1
 MANIFEST = "wasdon-language.json"
+MANIFESTS = (manifest.FILENAME, MANIFEST)
 LOCK = "wasdon.lock.json"
 ACTIONS = ("doctor", "setup", "bindings", "build")
 ID = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*\Z")
@@ -40,15 +43,17 @@ def save_json(path, value):
             Path(f.name).unlink(missing_ok=True)
 
 
-def input_files(root, exclude=()):
+def input_files(root, exclude=(), *, project=False):
     """Enumerate author-owned inputs without descending into compiler caches."""
-    ignored = {".git", ".wasdon", ".zig-cache", "zig-out", "target", "__pycache__"}
+    ignored = {".git", ".wasdon"}
+    if not project:
+        ignored.update((".zig-cache", "zig-out", "target", "__pycache__"))
     for folder, dirs, names in os.walk(root):
         folder = Path(folder)
         dirs[:] = sorted(d for d in dirs if d not in ignored and folder / d not in exclude)
         for name in sorted(names):
             path = folder / name
-            if path.suffix not in {".meta", ".pyc"} and path.is_file():
+            if (project or path.suffix not in {".meta", ".pyc"}) and path.is_file():
                 yield path
 
 
@@ -67,6 +72,16 @@ def member(root, name):
 class Pack:
     def __init__(self, root):
         self.root = root.resolve()
+        if (self.root / manifest.FILENAME).is_file():
+            try:
+                self.manifest = manifest.load(self.root / manifest.FILENAME)
+            except ValueError as exc:
+                raise PackError(str(exc)) from exc
+            self.id = self.manifest["id"]
+            self.template = member(self.root, self.manifest["template"])
+            if not self.template.is_dir():
+                raise PackError(f"Missing template {self.template}")
+            return
         m = read_json(self.root / MANIFEST)
         self.id = m["id"]
         if not ID.fullmatch(self.id) or type(m["interfaceVersion"]) is not int or m["interfaceVersion"] != VERSION:
@@ -160,10 +175,10 @@ def distribution(root, url, expected=None):
                 raise PackError(f"SHA-256 mismatch for {url}. Expected {expected}, received {sha}")
             unpacked = temp / "unpacked"
             extract_zip(temp / "pack.zip", unpacked)
-            manifests = list(unpacked.rglob(MANIFEST))
-            if len(manifests) != 1:
-                raise PackError(f"Expected one {MANIFEST} in {url}")
-            pack = Pack(manifests[0].parent)
+            roots = {p.parent for name in MANIFESTS for p in unpacked.rglob(name)}
+            if len(roots) != 1:
+                raise PackError(f"Expected one language pack in {url}")
+            pack = Pack(roots.pop())
             if not (cache / sha).exists():
                 pack.root.rename(cache / sha)
             return Pack(cache / sha), sha
@@ -179,7 +194,8 @@ def resolve_record(root, entry):
 
 
 def installed(sdk, root):
-    result = {p.parent.name: (Pack(p.parent), "bundled") for p in sorted((sdk / "packs").glob("*/" + MANIFEST))}
+    roots = {p.parent for name in MANIFESTS for p in (sdk / "packs").glob("*/" + name)}
+    result = {root.name: (Pack(root), "bundled") for root in sorted(roots)}
     for ident, entry in records(root).items():
         pack = resolve_record(root, entry)
         if ident != pack.id or ident in result:
@@ -195,7 +211,7 @@ def add(sdk, root, source):
     else:
         pack = Pack(Path(source))
         entry = {"path": os.path.relpath(pack.root, root) if pack.root.anchor == root.anchor else str(pack.root)}
-    if (sdk / "packs" / pack.id / MANIFEST).exists():
+    if any((sdk / "packs" / pack.id / name).exists() for name in MANIFESTS):
         raise PackError(f"Language {pack.id} is already bundled")
     with locked(root / ".wasdon" / "registry.lock"):
         entries = records(root)

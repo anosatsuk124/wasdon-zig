@@ -1,0 +1,9 @@
+const sys = @import("bindings/sys.zig");
+export fn _start() void {}
+{{#probe_chunks}}
+export fn Probe{{index}}() void {
+{{#externs}}
+    {{#result}}_ = {{/result}}sys.{{symbol}}({{zero_args}});
+{{/externs}}
+}
+{{/probe_chunks}}

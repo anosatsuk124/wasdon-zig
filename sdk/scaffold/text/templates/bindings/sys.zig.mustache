@@ -1,0 +1,3 @@
+{{#externs}}
+pub const {{symbol}} = @extern(*const fn ({{#params}}{{raw_type}}{{^last}}, {{/last}}{{/params}}) callconv(.c) {{#result}}{{raw_type}}{{/result}}{{^result}}void{{/result}}, .{ .library_name = "wasdon.v1", .name = "{{name}}" });
+{{/externs}}

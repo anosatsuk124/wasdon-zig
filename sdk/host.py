@@ -19,8 +19,10 @@ import zipfile
 
 import catalog as node_catalog
 import conformance
+import declarative
+import manifest
 import skills
-from registry import (MANIFEST, LOCK, VERSION, ID, Pack, PackError, add, input_files, installed,
+from registry import (MANIFESTS, LOCK, VERSION, ID, Pack, PackError, add, input_files, installed,
                       locked, member, read_json, records, registry_root, save_json)
 
 
@@ -42,6 +44,8 @@ def execute_status(argv, **options):
 
 
 def invoke(pack, action, **fields):
+    if pack.manifest["interfaceVersion"] == 2:
+        return declarative.invoke(pack, action, fields, CORE, catalog)
     entry, *args = pack.manifest["commands"][action]
     script = member(pack.root, entry)
     prefix = []
@@ -78,7 +82,8 @@ def catalog(core, query="", limit=0):
 
 def bindings(core, pack, dest):
     dest.mkdir(parents=True, exist_ok=True)
-    return invoke(pack, "bindings", mode="generate", outputDir=str(dest), **catalog(core))
+    request = catalog(core) if pack.manifest["interfaceVersion"] == 1 else {}
+    return invoke(pack, "bindings", mode="generate", outputDir=str(dest), **request)
 
 
 def init_project(core, pack, dest, registry, regenerate=False):
@@ -199,10 +204,15 @@ def new_pack(sdk, ident, output, template):
     dest = (output or Path(ident)).resolve()
     if dest.exists():
         raise PackError(f"Destination already exists: {dest}")
-    shutil.copytree(sdk / "scaffold" / template, dest, ignore=shutil.ignore_patterns("__pycache__"))
-    manifest = read_json(dest / MANIFEST)
-    manifest.update(id=ident, displayName=manifest["displayName"] if template == "text" else ident)
-    save_json(dest / MANIFEST, manifest)
+    # Incremental installations can still contain the previous Python scaffold.
+    shutil.copytree(sdk / "scaffold" / template, dest, ignore=shutil.ignore_patterns(
+        "__pycache__", "*.py", "lang", "wasdon_pack", "wasdon-language.json", ".gitkeep"))
+    path = dest / manifest.FILENAME
+    path.write_text(path.read_text(encoding="utf-8").replace("@PACK_ID@", ident), encoding="utf-8")
+    manifest.write_schemas(dest)
+    if template == "native":
+        for folder in ("library", "tools", "templates/partials"):
+            (dest / folder).mkdir(exist_ok=True)
     for readme in dest.rglob("*.md"):
         readme.write_text(readme.read_text(encoding="utf-8").replace("{{id}}", ident), encoding="utf-8")
     return dict(Pack(dest).info(), path=str(dest), template=template)
@@ -253,6 +263,8 @@ def parser():
 
     langs = commands.add_parser("language").add_subparsers(dest="action", required=True)
     sub(langs, "list", "List installed language packs")
+    sub(langs, "schema", "Write the manifest and template context schemas").add_argument(
+        "--output", type=Path, default=Path("."))
     sub(langs, "add", "Register a development directory or a ZIP URL").add_argument("source")
     new = sub(langs, "new", "Create a language pack from a template")
     new.add_argument("id")
@@ -260,11 +272,13 @@ def parser():
     new.add_argument("--template", choices=TEMPLATES, default="native",
                      help="native: the binding-generator framework for a compiled language (default); "
                           "text: a tiny working example language")
-    for name in ("validate", "conformance", "setup", "doctor", "bindings"):
+    for name in ("validate", "conformance", "setup", "doctor", "bindings", "info", "context"):
         p = sub(langs, name, f"Run {name} for a pack id or directory (defaults to this directory)")
         p.add_argument("pack", nargs="?", default=".")
         if name == "bindings":
             p.add_argument("--output", type=Path, required=True)
+        if name == "context":
+            p.add_argument("--output", type=Path)
         if name == "conformance":
             p.add_argument("--case", action="append", choices=conformance.CASES,
                            help="run only these cases (repeatable); default: all")
@@ -316,6 +330,8 @@ def dispatch(core, sdk, args):
             return {"skills": skills.bundled(sdk)}
         return skills.install(sdk, args.project, args.agent, args.global_, args.force)
     if args.command == "language":
+        if args.action == "schema":
+            return manifest.write_schemas(args.output)
         if args.action == "add":
             return add(sdk, registry, args.source)
         if args.action == "list":
@@ -323,7 +339,21 @@ def dispatch(core, sdk, args):
         if args.action == "new":
             return new_pack(sdk, args.id, args.output, args.template)
         path = Path(args.pack)
-        pack = Pack(path) if (path / MANIFEST).is_file() else get_pack(sdk, registry, args.pack)
+        pack = Pack(path) if any((path / name).is_file() for name in MANIFESTS) else get_pack(sdk, registry, args.pack)
+        if args.action == "info":
+            return pack.info()
+        if args.action == "context":
+            if pack.manifest["interfaceVersion"] != 2:
+                raise PackError("language context requires an interface-2 TOML manifest")
+            data = declarative.context(pack, core, catalog).data
+            if args.output:
+                with args.output.open("w", encoding="utf-8") as stream:
+                    json.dump(data, stream, separators=(",", ":"))
+                    stream.write("\n")
+                return {"path": str(args.output.resolve())}
+            json.dump(data, sys.stdout, separators=(",", ":"))
+            print()
+            sys.exit(0)
         if args.action == "validate":
             return validate(core, pack)
         if args.action == "conformance":

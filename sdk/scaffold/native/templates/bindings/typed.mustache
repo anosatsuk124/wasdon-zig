@@ -1,0 +1,6 @@
+{{! TODO(lang) Emit native typed wrappers. }}
+{{#owners}}
+{{#members}}
+{{owner_type}}.{{name}}({{#params}}{{name}}: {{type}}{{^last}}, {{/last}}{{/params}}) { {{value}} }
+{{/members}}
+{{/owners}}
