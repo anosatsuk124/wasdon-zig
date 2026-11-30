@@ -1,0 +1,37 @@
+use super::sys;
+
+pub trait Handle: Copy {
+    fn from_raw(value: i32) -> Self;
+    fn raw(self) -> i32;
+    #[inline(always)] fn object(self) -> SystemObject { SystemObject(self.raw()) }
+    #[inline(always)] fn cast<T: Handle>(self) -> T { T::from_raw(self.raw()) }
+    #[inline(always)] fn is_valid(self) -> bool {
+        unsafe { sys::VRCSDKBaseUtilities_IsValid__SystemObject__SystemBoolean(self.raw()) != 0 }
+    }
+}
+
+{{#owners}}
+{{#is_handle}}
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct {{type}}(pub i32);
+impl Handle for {{type}} {
+    #[inline(always)] fn from_raw(value: i32) -> Self { Self(value) }
+    #[inline(always)] fn raw(self) -> i32 { self.0 }
+}
+{{/is_handle}}
+{{^is_handle}}
+pub enum {{type}} {}
+{{/is_handle}}
+impl {{type}} {
+{{#members}}
+    /// {{signature}}
+    /// Udon node `{{udon_name}}`.
+    #[inline(always)]
+    pub fn {{name}}({{> parameters}}){{#result}} -> {{type}}{{/result}} {
+        {{value}}
+    }
+{{/members}}
+}
+
+{{/owners}}

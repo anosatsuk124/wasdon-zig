@@ -1,0 +1,15 @@
+// Generated probe program for Wasdon coverage verification.
+
+@_expose(wasm, "_start")
+@_cdecl("_start")
+public func _start() {}
+{{#probe_chunks}}
+
+@_expose(wasm, "Probe{{index}}")
+@_cdecl("Probe{{index}}")
+public func Probe{{index}}() {
+{{#externs}}
+    {{#result}}_ = {{/result}}{{symbol}}({{zero_args}})
+{{/externs}}
+}
+{{/probe_chunks}}

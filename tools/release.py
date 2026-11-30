@@ -70,8 +70,11 @@ def vpm(args):
     name = f"{PACKAGE}-{version}.zip"
     with tempfile.TemporaryDirectory() as temp:
         stage = Path(temp) / PACKAGE
-        shutil.copytree(ROOT / "unity/Wasdon", stage)
-        shutil.copytree(ROOT / "skills/wasdon-worlds", stage / "Skills~/wasdon-worlds")
+        shutil.copytree(ROOT / "unity/Wasdon", stage, ignore=shutil.ignore_patterns("linux-boot.*", "Skills~"))
+        for skill in sorted((ROOT / "skills").iterdir()):
+            if skill.is_dir() and not skill.is_symlink() and (skill / "SKILL.md").is_file():
+                shutil.copytree(skill, stage / "Skills~" / skill.name,
+                                ignore=lambda directory, names: [n for n in names if (Path(directory) / n).is_symlink()])
         manifest_file = stage / "package.json"
         manifest = json.loads(manifest_file.read_text())
         manifest.update(version=version, url=f"{base}/releases/download/{args.tag}/{name}")

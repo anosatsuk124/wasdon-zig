@@ -1,0 +1,23 @@
+{{> header}}
+#ifndef WASDON_UDON_TYPES_H
+#define WASDON_UDON_TYPES_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include "udon_raw.h"
+
+#define UDON_CAST(T, val) ((T){ (val).h })
+#define UDON_AS_OBJECT(val) ((SystemObject){ (val).h })
+#define UDON_IS_VALID(val) (VRCSDKBaseUtilities_IsValid__SystemObject__SystemBoolean((val).h) != 0)
+
+{{#handles}}
+typedef struct { int32_t h; } {{type}}; /* {{name}} */
+{{/handles}}
+
+{{#handles}}
+static inline __attribute__((always_inline)) {{type}} {{type}}_from_raw(int32_t h) { {{type}} r = { h }; return r; }
+static inline __attribute__((always_inline)) int32_t {{type}}_raw({{type}} self) { return self.h; }
+static inline __attribute__((always_inline)) SystemObject {{type}}_as_object({{type}} self) { SystemObject r = { self.h }; return r; }
+{{/handles}}
+
+#endif /* WASDON_UDON_TYPES_H */

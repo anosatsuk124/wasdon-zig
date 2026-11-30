@@ -5,6 +5,43 @@ translator versions. The Unity benchmarks below include their measurement
 conditions. Reproduce static sizes and emulator instruction counts with
 `zig build stats` as described in “How the numbers are produced” at the end.
 
+## Language packs: the conformance Julia kernel
+
+Every language pack must implement the same integer Julia-set kernel
+(`sdk/conformance/reference/julia.zig`: 64 × 64 pixels, Q12 fixed point,
+32 iterations, FNV-1a checksum `0xb24c8a2f` in every language), so the
+executed Udon instructions of its `SelfTest` event compare languages and
+compilers directly. `wasdon language conformance <pack>` reports them in the
+`julia` case. Each pack was written by an agent in an isolated directory
+that could read only the `wasdon-add-new-wasm-language` skill and the CLI.
+
+| Pack | Written by | Compiler, release profile | Instructions | EXTERNs | Heap slots | Code bytes |
+|---|---|---|---:|---:|---:|---:|
+| Zig reference (bare ABI) | hand-written | Zig 0.16.0 `-OReleaseSmall` | 2,782,187 | 639,576 | 168 | 6,276 |
+| Swift (example) | Antigravity, Gemini 4 Neon (medium) | Embedded Swift 6.4.3 `wasm32-unknown-none-wasm` `-O` | 2,264,423 | 516,052 | 208 | 13,500 |
+| Rust (bundled) | Codex (medium) | Cargo, rustc 1.94.0 `wasm32v1-none` `--release` | 2,279,320 | 523,107 | 201 | 12,360 |
+| C++ (example) | Codex (medium) | `zig c++` C++20 `-Oz` | 2,315,165 | 530,281 | 148 | 6,744 |
+| C (bundled) | Claude Sonnet (medium) | `zig cc` C11 `-Oz` | 2,734,665 | 635,153 | 150 | 6,648 |
+| Zig (bundled) | Codex (medium) | Zig 0.16.0 `-OReleaseSmall` | 2,782,187 | 639,577 | 171 | 6,320 |
+| Go (example) | Antigravity, Gemini 4 Neon (medium) | TinyGo 0.44 `-opt=z`, Binaryen `wasm-opt` | 2,386,787 | 538,713 | 196 | 7,688 |
+| Faust (example) | Antigravity, Gemini 4 Neon (medium) | Faust 2.81.2 → C, `zig cc -O2` | 2,785,271 | 648,210 | 206 | 12,940 |
+
+With interface 2, the Rust and Zig packs execute the same Julia instruction
+counts as interface 1. Rebuilding the interface-1 Rust source and bindings
+with the pinned Cargo release profile also gives 201 heap slots and 12,360
+code bytes.
+
+In Unity 2022.3 (median of nine timed `Load` + `Run` at 64 × 64) the
+Rust lane took 53.36 ms, C++ 57.24 ms, the UdonSharp version of the same
+kernel 57.82 ms, Faust 66.67 ms, C 67.79 ms and Zig 70.92 ms
+(`Tools → Wasdon → Create Julia Gallery`). The Swift, Rust and C++ packs
+execute about 18 % fewer instructions than the Zig reference for the same
+kernel; the reason has not been measured per
+extern yet (`wasdon run … --profile` on the `julia` program shows it).
+The Faust kernel is a stateful iterator written with Faust's recursion
+operator and called per iteration from the C harness, and lands within
+0.2 % of the Zig reference.
+
 ## Large grid benchmarks
 
 Three Unity panels compare Wasdon-translated Zig and Rust workers with a
@@ -99,8 +136,9 @@ step, completion and readback. Reproduce these counts with `zig build stats -Dru
 | Zig | 32,448 | 255 | 543,841 | 125,554 |
 | Rust | 8,682 | 294 | 545,067 | 122,265 |
 
-To reproduce, copy `unity/Wasdon` into the `Assets` folder of a Worlds SDK
-project with UdonSharp. Run in a closed project with Unity 2022.3.22f1
+To reproduce, install the Wasdon Worlds SDK VPM package in a Worlds project
+with UdonSharp and accept the matching CLI install. The Editor imports the
+packaged WebAssembly programs. Run in a closed project with Unity 2022.3.22f1
 and Worlds SDK 3.10.6. Each `WASDON_GRID` log entry lists the nine times
 in measurement order and their median. The optional `-wasdonRequireFaster`
 returns exit code 2 if any Wasdon median is greater than or equal to its
@@ -787,6 +825,20 @@ The check that nothing changed: the Unity assets were regenerated and are
 byte for byte what they were, the statistics table for all eighteen
 examples (Rhai, mruby and the Linux kernel included) is identical, and
 the 251 tests pass.
+
+## C binding generation
+
+End-to-end wall time on macOS arm64 for `wasdon language bindings sdk/packs/c
+--output <empty directory>`, including catalog loading and all four headers:
+
+| Generator | Externs | Seconds |
+|---|---:|---:|
+| Interface 1, Python C pack | 33,291 | 2.43 |
+| Interface 2, compiled Mustache templates | 33,291 | 2.01 |
+
+Both runs used the same CLI binary and Worlds SDK 3.10.6 catalog. The raw
+header matched byte for byte. C Julia `SelfTest` executed 2,734,665 Udon
+instructions with both packs.
 
 ## How the numbers are produced
 

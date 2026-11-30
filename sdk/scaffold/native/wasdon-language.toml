@@ -1,0 +1,55 @@
+#:schema ./wasdon-language.schema.json
+interfaceVersion = 2
+id = "@PACK_ID@"
+displayName = "@PACK_ID@"
+version = "0.1.0"
+
+[test]
+events = ["_start"]
+logs = ["[info] Hello from Wasdon"]
+
+[names]
+style = "snake"
+types = "pascal"
+overloading = false
+
+# TODO(lang) Set the native type spellings and conversion expressions.
+[types]
+SystemBoolean = "bool"
+SystemByte = "u8"
+SystemSByte = "i8"
+SystemChar = "u16"
+SystemInt16 = "i16"
+SystemUInt16 = "u16"
+SystemInt32 = "i32"
+SystemUInt32 = "u32"
+SystemInt64 = "i64"
+SystemUInt64 = "u64"
+SystemSingle = "f32"
+SystemDouble = "f64"
+
+[wasm]
+i32 = "i32"
+i64 = "i64"
+f32 = "f32"
+f64 = "f64"
+
+[convert]
+call = "{{symbol}}({{args}})"
+
+[bindings]
+describe = "{{owner_type}}.{{name}}({{#params}}{{name}}: {{type}}{{^last}}, {{/last}}{{/params}})"
+
+[probe]
+chunk = 64
+
+[[tools]]
+name = "compiler"
+command = "TODO(lang)-compiler"
+version = "0.1.0"
+released = 2000-01-01  # TODO(lang): the date this version was published (at least 7 days ago)
+version_args = ["--version"]
+
+[build]
+output = "{{out}}/program.wasm"
+steps = [{ run = ["{{tools.compiler}}", "TODO(lang)", "-o", "{{out}}/program.wasm"] }]

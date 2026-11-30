@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 88 23" width="88" height="23" role="img" aria-labelledby="title">
+<title id="title">Zig 0.16.0</title>
+<rect x=".5" y=".5" width="87" height="22" rx="4" fill="#17151E" stroke="#46404F"/>
+<path d="M34 1v21" stroke="#46404F"/>
+<g font-size="12" font-family="Helvetica, Arial, sans-serif" text-anchor="middle">
+<text x="17" y="16" fill="#EEEBF2">Zig</text>
+<text x="61" y="16" font-weight="bold" fill="#67E8F9">0.16.0</text>
+</g>
+</svg>

@@ -38,6 +38,7 @@ pub fn decodeValType(r: *Reader) errors.ParseError!ValType {
 
 pub fn decodeResultType(allocator: std.mem.Allocator, r: *Reader) errors.ParseError![]ValType {
     const n = try leb128.readULEB128(u32, r);
+    if (n > r.remaining()) return error.UnexpectedEof;
     const out = try allocator.alloc(ValType, n);
     errdefer allocator.free(out);
     for (out) |*v| v.* = try decodeValType(r);

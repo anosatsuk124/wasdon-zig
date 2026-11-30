@@ -1,0 +1,81 @@
+#!/bin/sh
+# Find the Wasdon CLI and run it: scripts/wasdon <wasdon arguments>
+#
+#   scripts/wasdon --where      print the executable that would run
+#   scripts/wasdon --install    install the release CLI (SHA-256 verified), then print it
+#
+# Lookup order: $WASDON_CLI; in a Unity project, Library/Wasdon/cli-path.txt and
+# Library/Wasdon/SDK/bin/wasdon; `wasdon` on PATH; the installer's default
+# ~/.local/share/wasdon/sdk/bin/wasdon. Nothing is downloaded unless --install
+# is given (or WASDON_AUTO_INSTALL=1). Inside a Unity project the CLI goes to
+# Library/Wasdon/SDK, matching the VPM package version; elsewhere to
+# ~/.local/share/wasdon/sdk with a link in ~/.local/bin.
+set -eu
+
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+
+unity_root() {
+    dir=$(pwd)
+    while [ "$dir" != "/" ]; do
+        if [ -d "$dir/Assets" ] && [ -d "$dir/ProjectSettings" ]; then echo "$dir"; return 0; fi
+        dir=$(dirname "$dir")
+    done
+    return 1
+}
+
+usable() { [ -n "$1" ] && [ -x "$1" ] && "$1" version >/dev/null 2>&1; }
+
+find_cli() {
+    if [ -n "${WASDON_CLI:-}" ] && usable "$WASDON_CLI"; then echo "$WASDON_CLI"; return 0; fi
+    if root=$(unity_root); then
+        if [ -f "$root/Library/Wasdon/cli-path.txt" ]; then
+            p=$(head -n 1 "$root/Library/Wasdon/cli-path.txt")
+            if usable "$p"; then echo "$p"; return 0; fi
+        fi
+        if usable "$root/Library/Wasdon/SDK/bin/wasdon"; then echo "$root/Library/Wasdon/SDK/bin/wasdon"; return 0; fi
+    fi
+    if p=$(command -v wasdon 2>/dev/null) && usable "$p"; then echo "$p"; return 0; fi
+    p=${XDG_DATA_HOME:-"$HOME/.local/share"}/wasdon/sdk/bin/wasdon
+    if usable "$p"; then echo "$p"; return 0; fi
+    return 1
+}
+
+package_version() {
+    # The VPM package pins the matching CLI release.
+    manifest="$1/Packages/vpm-manifest.json"
+    [ -f "$manifest" ] || return 1
+    v=$(tr -d '\n' < "$manifest" | sed -n 's/.*"io\.github\.anosatsuk124\.wasdon"[^}]*"version"[^"]*"\([0-9][^"]*\)".*/\1/p')
+    [ -n "$v" ] && echo "v$v"
+}
+
+install_cli() {
+    if root=$(unity_root); then
+        version=${WASDON_VERSION:-$(package_version "$root" || echo latest)}
+        /bin/sh "$here/install-cli.sh" --prefix "$root/Library/Wasdon/SDK" --version "$version" >&2
+        mkdir -p "$root/Library/Wasdon"
+        echo "$root/Library/Wasdon/SDK/bin/wasdon" > "$root/Library/Wasdon/cli-path.txt"
+    else
+        WASDON_VERSION=${WASDON_VERSION:-latest} /bin/sh "$here/install-cli.sh" >&2
+    fi
+    find_cli
+}
+
+case "${1:-}" in
+    --where)
+        find_cli || { echo "Wasdon CLI not found. Run: $0 --install" >&2; exit 3; }
+        exit 0 ;;
+    --install)
+        install_cli
+        exit 0 ;;
+esac
+
+if ! cli=$(find_cli); then
+    if [ "${WASDON_AUTO_INSTALL:-0}" = 1 ]; then
+        cli=$(install_cli)
+    else
+        echo "Wasdon CLI not found (checked WASDON_CLI, Library/Wasdon/SDK, PATH, ~/.local/share/wasdon/sdk)." >&2
+        echo "Install it from GitHub Releases (SHA-256 verified) with: $0 --install" >&2
+        exit 3
+    fi
+fi
+exec "$cli" "$@"

@@ -1,0 +1,9 @@
+#include "bindings/udon_sys.h"
+__attribute__((export_name("_start"))) void probe_start(void) {}
+{{#probe_chunks}}
+__attribute__((export_name("Probe{{index}}"))) void probe{{index}}(void) {
+{{#externs}}
+  {{symbol}}({{zero_args}});
+{{/externs}}
+}
+{{/probe_chunks}}

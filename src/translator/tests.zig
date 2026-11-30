@@ -818,6 +818,43 @@ test "a loaded value stored straight back is a copy within memory" {
     }
 }
 
+test "a copy to a global address plus an offset keeps its source address" {
+    // The load's address is a temporary the load frees when the copy takes
+    // it; the store's address is a global, so adding the store's offset
+    // needs a temporary of its own, which must not be that one. Fuzzing
+    // found it with a hoisted loop invariant in place of the global
+    // (docs/fuzzing.md).
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const m0 = wasm.instruction.MemArg{ .@"align" = 0, .offset = 0 };
+    const m15 = wasm.instruction.MemArg{ .@"align" = 0, .offset = 15 };
+    const body = [_]I{
+        // Source bytes at 41..48.
+        .{ .i32_const = 41 },
+        .{ .i64_const = @bitCast(@as(u64, 0xF8E7_D6C5_B4A3_9281)) },
+        .{ .i64_store = m0 },
+        .{ .i32_const = 41 },
+        .{ .local_set = 0 },
+        // Destination 80 + 15.
+        .{ .i32_const = 80 },
+        .{ .global_set = 2 },
+        .{ .global_get = 2 },
+        // Source address computed into a temporary.
+        .{ .local_get = 0 },
+        .{ .i32_const = 0xFF },
+        .i32_and,
+        .{ .i64_load = m0 },
+        .{ .i64_store = m15 },
+        .{ .i32_const = 95 },
+        .{ .i64_load = m0 },
+        .{ .global_set = 0 },
+    };
+    var p = try runBody(a, &body, &.{.{ .count = 1, .ty = .i32 }});
+    defer p.deinit();
+    try testing.expectEqual(0xF8E7_D6C5_B4A3_9281, bitsOf(p.global("__G__g0")));
+}
+
 test "a byte in memory is tested without being loaded" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1750,6 +1787,23 @@ test "unreachable functions are not translated" {
 // ----------------------------------------------------------------------
 //  Globals and constants
 // ----------------------------------------------------------------------
+
+test "constant pool includes values used only to initialize globals" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var mod = try simpleModule(arena.allocator(), &.{ .f32, .i64, .f64 }, &.{}, &.{});
+    mod.globals = &.{
+        .{ .ty = .{ .valtype = .f32, .mut = .mutable }, .init = &.{.{ .f32_const = 0.1 }} },
+        .{ .ty = .{ .valtype = .i64, .mut = .mutable }, .init = &.{.{ .i64_const = 42 }} },
+        .{ .ty = .{ .valtype = .f64, .mut = .mutable }, .init = &.{.{ .f64_const = -0.0 }} },
+    };
+    var p = try load(mod, null);
+    defer p.deinit();
+    try testing.expect(try p.vm.runEvent("run"));
+    try testing.expectEqual(@as(f32, 0.1), p.global("__G__g0").single);
+    try testing.expectEqual(@as(i64, 42), p.global("__G__g1").int64);
+    try testing.expectEqual(@as(u64, @bitCast(@as(f64, -0.0))), bitsOf(p.global("__G__g2")));
+}
 
 test "64-bit and float constants and global initializers are exact" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

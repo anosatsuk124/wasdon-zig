@@ -1,11 +1,10 @@
 [package]
-name = "wasdon-world"
+name = "world"
 version = "0.1.0"
 edition = "2021"
 
-[workspace]
-
 [lib]
+path = "main.rs"
 crate-type = ["cdylib"]
 
 [dependencies]
@@ -13,4 +12,10 @@ wasdon = { path = "bindings" }
 
 [profile.release]
 panic = "abort"
-opt-level = "s"
+opt-level = 3
+lto = true
+codegen-units = 1
+
+[profile.dev]
+panic = "abort"
+opt-level = 1

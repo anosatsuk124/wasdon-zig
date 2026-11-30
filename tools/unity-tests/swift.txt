@@ -1,0 +1,21 @@
+
+@_expose(wasm, "Probe")
+@_cdecl("Probe")
+public func Probe() {
+    let go = Fields.gameObject
+    let tr = go.get_transform()
+    let found = go.getComponent_T(Udon.typeOf(tr))
+    if Udon.str("abc").get_Length() == 3 { Udon.log("string OK") }
+    if UnityEngineObject.op_Equality(found, tr.cast(to: UnityEngineObject.self)) { Udon.log("generic OK") }
+
+    let position = Cell<Vector3>.make()
+    let rotation = QuaternionArray.ctor(1)
+    tr.getPositionAndRotation(position, rotation.cast(to: Cell<Quaternion>.self))
+    if position.value.get_x() == 2 && rotation.get(0).get_w() == 1 { Udon.log("multiple out OK") }
+
+    let origin = Vector3.ctor_SystemSingle_SystemSingle_SystemSingle(40, 0, 0)
+    let forward = Vector3.ctor_SystemSingle_SystemSingle_SystemSingle(0, 0, 1)
+    let hits = Cell<RaycastHit>.make()
+    if Physics.raycast_UnityEngineVector3_UnityEngineVector3_UnityEngineRaycastHitRef(origin, forward, hits)
+        && hits.value.get_distance() == 4.5 { Udon.log("raycast OK") }
+}

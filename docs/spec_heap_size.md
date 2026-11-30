@@ -68,7 +68,7 @@ Three parts, each sufficient for a class of programs:
    checker.
 
 3. **The Unity program asset sizes the heap itself.**
-   `WasdonProgramAsset` (`unity/Editor/`) assembles with a heap factory
+   `WasdonProgramAsset` (`unity/Wasdon/Editor/`) assembles with a heap factory
    whose capacity is computed from the assembly text — it reads the
    `heap-size` line, and falls back to counting declarations and distinct
    string literals — so there is no number to enter and nothing to get
@@ -88,3 +88,12 @@ program.uasm: 0 error(s)
 
 The integration tests assert that the size the translator reports equals
 the size the independent parser counts for every example.
+
+
+Unity uses the same heap calculation for an imported WebAssembly module,
+an external module, and a program built by a language pack. The importer
+assembles the checked CLI output into a serialized Udon program subasset.
+Each packaged example's existing `.asset` references its sibling `.wasm`
+and copies the imported executable with its computed heap size, preserving
+legacy scene references. Linux preparation supplies the heap size of the
+locally generated, resumable program.

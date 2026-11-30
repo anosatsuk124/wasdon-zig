@@ -23,19 +23,40 @@ namespace Wasdon
         private static long Stamp(string file) => File.Exists(file) ? File.GetLastWriteTimeUtc(file).Ticks : -1;
         internal static void Track(string asset, IEnumerable<string> paths)
         {
-            Inputs[asset] = paths.Distinct().ToDictionary(p => Path.GetFullPath(p), Stamp);
+            Inputs[asset] = paths.Select(Path.GetFullPath).Distinct().ToDictionary(p => p, Stamp);
         }
+        internal static void WatchProject(string asset, string manifest)
+        {
+            manifest = Path.GetFullPath(manifest);
+            if (Inputs.TryGetValue(asset, out var previous) && previous.ContainsKey(manifest)) return;
+            string state = Path.Combine(WasdonSdk.Root, AssetDatabase.AssetPathToGUID(asset), "build.json");
+            string[] dependencies = null;
+            if (File.Exists(state))
+            {
+                try { dependencies = JsonUtility.FromJson<WasdonSdk.BuildResult>(File.ReadAllText(state))?.dependencies; }
+                catch (ArgumentException) { }
+            }
+            Track(asset, (dependencies ?? Array.Empty<string>()).Concat(new[] { manifest, "wasdon.lock.json" }));
+        }
+
         private static void Restore()
         {
             foreach (string guid in AssetDatabase.FindAssets("t:WasdonProgramAsset"))
             {
                 string path = AssetDatabase.GUIDToAssetPath(guid);
                 var asset = AssetDatabase.LoadAssetAtPath<WasdonProgramAsset>(path);
-                if (asset != null && asset.HasProject) asset.RefreshProgram();
+                if (asset != null && (asset.HasProject || asset.HasExternalWasm)) asset.RefreshProgram();
             }
         }
         internal static bool Changed(WasdonProgramAsset asset, IEnumerable<string> changes)
         {
+            if (!asset.HasProject && !asset.HasExternalWasm) return asset.ImportedSourcePath != null && changes.Contains(asset.ImportedSourcePath);
+            if (asset.HasExternalWasm)
+            {
+                string source = Path.GetFullPath(asset.WasmPath);
+                string sidecar = Path.ChangeExtension(source, ".udon_meta.json");
+                return changes.Select(Path.GetFullPath).Any(p => p == source || p == sidecar);
+            }
             string manifest = asset.ProjectPath;
             if (string.IsNullOrEmpty(manifest)) return true;
             string folder = Path.GetDirectoryName(manifest).Replace('\\', '/') + "/";
@@ -57,7 +78,7 @@ namespace Wasdon
                 if (changed.Length == 0) continue;
                 foreach (string file in changed) pair.Value[file] = Stamp(file);
                 var asset = AssetDatabase.LoadAssetAtPath<WasdonProgramAsset>(pair.Key);
-                if (asset != null && asset.HasProject) asset.RefreshProgram();
+                if (asset != null && asset.HasBuildInputs) asset.RefreshProgram();
                 else Inputs.Remove(pair.Key);
             }
         }
@@ -71,7 +92,7 @@ namespace Wasdon
             if (type != VRCSDKRequestedBuildType.Scene) return true;
             var assets = Resources.FindObjectsOfTypeAll<UdonBehaviour>()
                 .Where(b => b.gameObject.scene.IsValid() && !EditorUtility.IsPersistent(b))
-                .Select(b => b.programSource).OfType<WasdonProgramAsset>().Where(a => a.HasProject).Distinct();
+                .Select(b => b.programSource).OfType<WasdonProgramAsset>().Where(a => a.HasBuildInputs || a.ImportedWasm).Distinct();
             foreach (var asset in assets)
             {
                 asset.RefreshProgram();

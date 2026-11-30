@@ -74,6 +74,8 @@
         "build.zig",
         "build.zig.zon",
         "src",
+        "tools/linux_boot.zig",
+        "examples/linux/vmlinux.udon_meta.json",
         "sdk",
         "skills",
         "docs",

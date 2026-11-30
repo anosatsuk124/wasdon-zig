@@ -3,14 +3,33 @@
 //! every original bytecode address fixed, moving selected operand groups
 //! to trampolines appended after the guest. The WASM function table and
 //! return-address constants therefore stay valid.
+//!
+//! `zig build unity -Dlinux=<vmlinux.wasm>`, the integration test and the
+//! CLI's hidden `linux-boot` subcommand (which the Unity editor runs to
+//! prepare the example locally) all go through `translate`.
 const std = @import("std");
-const udon = @import("wasdon_zig").udon;
+const wasdon = @import("wasdon_zig");
+const udon = wasdon.udon;
 const Program = udon.program.Program;
 const Instr = udon.program.Instr;
 const halt = udon.program.halt_address;
 const eql = std.mem.eql;
 const checkpoint_bytes = 512;
 const checkpoints_per_step = 512;
+
+/// `examples/linux/vmlinux.udon_meta.json`: the fields and options the
+/// kernel image is translated with.
+pub const meta = @embedFile("vmlinux.udon_meta.json");
+
+/// Translate a `vmlinux.wasm` into the Unity example's program: return
+/// addresses in heap slots, then the resumable `Boot`/`BootStep` events
+/// `write` adds. `meta_json` defaults to `meta`.
+pub fn translate(gpa: std.mem.Allocator, wasm: []const u8, meta_json: ?[]const u8, out: *std.Io.Writer) !void {
+    var raw: std.Io.Writer.Allocating = .init(gpa);
+    defer raw.deinit();
+    _ = try wasdon.translateWithMeta(gpa, wasm, meta_json orelse meta, &raw.writer, .{ .disable = .{ .stack_return = true } });
+    try write(gpa, raw.written(), out);
+}
 
 pub fn write(gpa: std.mem.Allocator, source: []const u8, out: *std.Io.Writer) !void {
     var program = try udon.program.parse(gpa, source, null);

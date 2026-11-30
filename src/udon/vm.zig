@@ -548,6 +548,9 @@ pub const Vm = struct {
                 },
                 .push => {
                     if (self.sp == self.stack.len) return self.raise("stack overflow", .{});
+                    // Every operand is a heap address; one past the heap would
+                    // be read by whatever consumes it (found by fuzzing).
+                    if (c.param >= heap.len) return self.raise("PUSH 0x{X:0>8}: address outside the heap of {d} slots", .{ c.param, heap.len });
                     self.stack[self.sp] = c.param;
                     self.sp += 1;
                     pc += 8;
@@ -616,6 +619,7 @@ pub const Vm = struct {
                     pc += 8;
                 },
                 .jump_indirect => {
+                    if (c.param >= heap.len) return self.raise("JUMP_INDIRECT 0x{X:0>8}: address outside the heap of {d} slots", .{ c.param, heap.len });
                     const t = heap[c.param];
                     if (t != .uint32) return self.raise("Cannot retrieve heap variable of type '{s}' as type 'UInt32' (JUMP_INDIRECT on {s})", .{
                         t.typeName(), self.slotName(c.param),
@@ -837,6 +841,37 @@ test "unknown Unity members go to the generic object model" {
     defer finish(r);
     try testing.expectEqual([4]f32{ 1.5, 2, 1.5, 0 }, r.vm.getVar("out").?.vec.v);
     try testing.expectEqual([4]f32{ 1.5, 2, 1.5, 0 }, r.vm.host.transform.get("position").?.vec.v);
+}
+
+test "an array Get pushed without its index raises instead of reading past the arguments" {
+    // Found by `zig build fuzz --fuzz` (docs/fuzzing.md): the static form
+    // of an instance method takes as many arguments as it has parameters,
+    // so the array stood where the receiver goes and there was no index.
+    const prog = try testing.allocator.create(Program);
+    defer testing.allocator.destroy(prog);
+    prog.* = try program.parse(testing.allocator,
+        \\.data_start
+        \\    n: %SystemInt32, 2
+        \\    arr: %SystemStringArray, null
+        \\    out: %SystemString, null
+        \\.data_end
+        \\.code_start
+        \\    .export go
+        \\    go:
+        \\        PUSH, n
+        \\        PUSH, arr
+        \\        EXTERN, "SystemStringArray.__ctor__SystemInt32__SystemStringArray"
+        \\        PUSH, arr
+        \\        PUSH, out
+        \\        EXTERN, "SystemStringArray.__Get__SystemInt32__SystemString"
+        \\        JUMP, 0xFFFFFFFC
+        \\.code_end
+    , null);
+    defer prog.deinit();
+    const vm = try Vm.init(testing.allocator, prog, .{});
+    defer vm.deinit();
+    try testing.expectError(error.UdonFault, vm.runEvent("go"));
+    try testing.expect(vm.halted);
 }
 
 test "step limit stops runaway loops" {

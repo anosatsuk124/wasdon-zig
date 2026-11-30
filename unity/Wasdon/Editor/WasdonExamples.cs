@@ -1,15 +1,20 @@
+using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using UdonSharp;
 using UdonSharp.Compiler;
 using UdonSharpEditor;
 using UnityEditor;
 using UnityEditor.Events;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 using UnityEngine.UI;
 using VRC.SDK3.Components;
 using VRC.SDKBase;
 using VRC.Udon;
 using VRC.Udon.Common;
+using Object = UnityEngine.Object;
 
 namespace Wasdon
 {
@@ -24,57 +29,94 @@ namespace Wasdon
     {
         private const float Spacing = 3f;
 
+        /// The UdonSharp programs the examples' controllers and baselines
+        /// run. They compile through the U# assembly definition
+        /// Examples/Wasdon.Examples.asset; without it UdonSharp rejects every
+        /// script of the Wasdon.Examples assembly.
+        private static readonly Type[] ExampleScripts =
+        {
+            typeof(WasdonLinuxBoot), typeof(WasdonSortBenchmark), typeof(UdonSharpMergeSort),
+            typeof(WasdonGridBenchmark), typeof(UdonSharpGridKernels), typeof(WasdonJuliaGallery), typeof(UdonSharpJulia),
+        };
+
         [MenuItem("Tools/Wasdon/Create Example Objects")]
-        private static void CreateAll()
+        private static void CreateAllFromMenu() => CreateAll(!Application.isBatchMode);
+
+        /// Create every example under one root in the open scene. Each
+        /// example is built on its own: one that cannot be created is left
+        /// out with its reason in the Console (and a dialog when
+        /// `interactive`), never silently.
+        public static GameObject CreateAll(bool interactive)
         {
             var root = new GameObject("Wasdon Examples");
             Undo.RegisterCreatedObjectUndo(root, "Create Wasdon Examples");
+            var problems = new List<string>();
+            string compileError;
+            try { compileError = EnsureExampleScriptsCompiled(); }
+            catch (Exception e) { compileError = e.GetBaseException().Message; }
+            if (compileError != null) problems.Add(compileError);
 
-            GameObject[] examples =
+            void Add(string name, Func<GameObject> create, Vector3 position)
             {
-                CreatePi(), CreateMandelbrot(), CreateImageCodec(), CreateRagdoll(), CreateBlockfall(),
-            };
-            for (int i = 0; i < examples.Length; i++)
-            {
-                examples[i].transform.SetParent(root.transform, false);
-                examples[i].transform.localPosition = new Vector3(i * Spacing, 1.5f, 0f);
+                var before = new HashSet<GameObject>(root.scene.GetRootGameObjects());
+                try
+                {
+                    GameObject example = create();
+                    example.transform.SetParent(root.transform, false);
+                    example.transform.localPosition = position;
+                }
+                catch (Exception e)
+                {
+                    problems.Add(name + ": " + e.Message);
+                    Debug.LogException(e);
+                    // Leave no half-built objects behind.
+                    foreach (GameObject stray in root.scene.GetRootGameObjects())
+                        if (stray != root && !before.Contains(stray)) UnityEngine.Object.DestroyImmediate(stray);
+                }
             }
+
+            Add("Pi", CreatePi, new Vector3(0 * Spacing, 1.5f, 0f));
+            Add("Mandelbrot", CreateMandelbrot, new Vector3(1 * Spacing, 1.5f, 0f));
+            Add("Image Codec", CreateImageCodec, new Vector3(2 * Spacing, 1.5f, 0f));
+            Add("Ragdoll", CreateRagdoll, new Vector3(3 * Spacing, 1.5f, 0f));
+            Add("Blockfall", CreateBlockfall, new Vector3(4 * Spacing, 1.5f, 0f));
+            Add("Linux Boot", () => CreateLinuxBoot(interactive), new Vector3(15.7f, 1.5f, 0f));
+            Add("Sort Benchmark", CreateSortBenchmark, new Vector3(20.5f, 1.5f, 0f));
+            Add("Grid Benchmarks", () => CreateGridBenchmarks(256), new Vector3(25f, 1.5f, 0f));
+            Vector2 gallerySize = Vector2.zero;
+            Add("Julia Gallery", () => CreateJuliaGallery(out gallerySize), Vector3.zero);
+            Transform gallery = root.transform.Find("Julia Gallery");
+            if (gallery != null) gallery.localPosition = new Vector3(36.6f + gallerySize.x / 2f, Mathf.Max(1.5f, gallerySize.y / 2f + 0.2f), 0f);
 
             Selection.activeGameObject = root;
-
-            if (!ExampleScriptsCompiled()) UdonSharpCompilerV1.CompileSync();
-            if (!ExampleScriptsCompiled())
+            if (problems.Count > 0)
             {
-                Debug.LogError("Wasdon: the example UdonSharp programs could not compile. See the UdonSharp compiler diagnostics.");
-                return;
+                string message = "Problems creating examples:\n\n" + string.Join("\n", problems);
+                Debug.LogError("Wasdon: " + message, root);
+                if (interactive) EditorUtility.DisplayDialog("Wasdon examples", message, "OK");
             }
-
-            GameObject sort = CreateSortBenchmark();
-            sort.transform.SetParent(root.transform, false);
-            sort.transform.localPosition = new Vector3(20.5f, 1.5f, 0f);
-
-            GameObject grids = CreateGridBenchmarks(256);
-            grids.transform.SetParent(root.transform, false);
-            grids.transform.localPosition = new Vector3(25f, 1.5f, 0f);
-
-            GameObject linux = CreateLinuxBoot();
-            linux.transform.SetParent(root.transform, false);
-            linux.transform.localPosition = new Vector3(15.7f, 1.5f, 0f);
+            return root;
         }
 
-        private static bool ExampleScriptsCompiled()
+        /// Null when every example UdonSharp program is compiled, otherwise
+        /// why not.
+        internal static string EnsureExampleScriptsCompiled()
         {
-            return IsCompiled(typeof(WasdonLinuxBoot)) &&
-                IsCompiled(typeof(WasdonSortBenchmark)) &&
-                IsCompiled(typeof(UdonSharpMergeSort)) &&
-                IsCompiled(typeof(WasdonGridBenchmark)) &&
-                IsCompiled(typeof(UdonSharpGridKernels));
+            if (ExampleScripts.All(IsCompiled)) return null;
+            UdonSharpCompilerV1.CompileSync();
+            Type[] failed = ExampleScripts.Where(t => !IsCompiled(t)).ToArray();
+            if (failed.Length == 0) return null;
+            Type[] missing = failed.Where(t => UdonSharpEditorUtility.GetUdonSharpProgramAsset(t) == null).ToArray();
+            return "the UdonSharp program(s) " + string.Join(", ", failed.Select(t => t.Name)) + " did not compile" +
+                (missing.Length > 0 ? " (no program asset for " + string.Join(", ", missing.Select(t => t.Name)) + ")" : "") +
+                ". See the UdonSharp errors in the Console.";
         }
 
-        private static bool IsCompiled(System.Type type)
+        private static bool IsCompiled(Type type)
         {
             UdonSharpProgramAsset asset = UdonSharpEditorUtility.GetUdonSharpProgramAsset(type);
-            return asset != null && asset.CompiledVersion == UdonSharpProgramVersion.CurrentVersion;
+            return asset != null && asset.CompiledVersion == UdonSharpProgramVersion.CurrentVersion &&
+                !UdonSharpProgramAsset.AnyUdonSharpScriptHasError();
         }
 
         // ------------------------------------------------------------------
@@ -191,8 +233,26 @@ namespace Wasdon
             return go;
         }
 
-        private static GameObject CreateLinuxBoot()
+        /// The Linux Boot panel. Its program is built locally (the kernel is
+        /// not redistributed); without it the panel says how to prepare it
+        /// and keeps Start disabled until then.
+        private static GameObject CreateLinuxBoot(bool interactive)
         {
+            WasdonProgramAsset asset = AssetDatabase.LoadAssetAtPath<WasdonProgramAsset>(WasdonLinuxPrepare.AssetPath) ?? FindProgram("linux-boot");
+            if (asset == null && interactive && !Application.isBatchMode && EditorUtility.DisplayDialog("Linux boot example",
+                    "The Linux program is built on this machine: the kernel image (about 30 MB) is downloaded and " +
+                    "translated with the Wasdon CLI. Prepare it now?\n\nYou can also do it later with " + WasdonLinuxPrepare.MenuName + ".",
+                    "Prepare now", "Later"))
+            {
+                try { asset = WasdonLinuxPrepare.Prepare(true); }
+                catch (OperationCanceledException) { }
+                catch (Exception e)
+                {
+                    Debug.LogError("Wasdon: Linux preparation failed: " + e.Message);
+                    EditorUtility.DisplayDialog("Linux boot example", e.Message, "OK");
+                }
+            }
+
             var go = new GameObject("Linux Boot");
             var size = new Vector2(4.15f, 2.35f);
             Canvas panel = CreatePanel(go, size);
@@ -205,28 +265,48 @@ namespace Wasdon
             console.color = new Color(0.55f, 0.94f, 0.74f);
             console.verticalOverflow = VerticalWrapMode.Truncate;
 
+            status.text = "KERNEL PROGRAM REQUIRED";
+            console.text = "The Linux program is built on this machine and is not part of the package.\n\n" +
+                "Run " + WasdonLinuxPrepare.MenuName + ": it downloads the kernel image, translates it with the Wasdon CLI " +
+                "and connects this panel.";
+            if (!IsCompiled(typeof(WasdonLinuxBoot)))
+            {
+                status.text = "LINUX CONTROLLER UNAVAILABLE";
+                console.text += "\nFix the UdonSharp compilation errors in the Console and create this panel again.";
+                var inactive = CreateControls(go.transform, -1.02f, size.x - 0.25f);
+                CreateButton(inactive.transform, "Start", 0, 2).interactable = false;
+                CreateButton(inactive.transform, "Reload", 1, 2).interactable = false;
+                return go;
+            }
             var boot = go.AddUdonSharpComponent<WasdonLinuxBoot>();
             boot.status = status;
             boot.console = console;
-            WasdonProgramAsset asset = FindProgram("linux-boot");
-            if (asset != null)
-            {
-                var kernel = new GameObject("Linux kernel");
-                kernel.transform.SetParent(go.transform, false);
-                boot.kernel = AddProgram(kernel, asset);
-                boot.kernel.SyncMethod = Networking.SyncType.None;
-            }
-            else
-            {
-                status.text = "KERNEL ASSET REQUIRED";
-                console.text = "Generate linux-boot with zig build unity -Dlinux=/path/to/vmlinux.wasm, then re-create this example.";
-            }
-
             UdonSharpEditorUtility.CopyProxyToUdon(boot);
             Canvas controls = CreateControls(go.transform, -1.02f, size.x - 0.25f);
-            AddControl(controls, "Start", 0, 2, UdonSharpEditorUtility.GetBackingUdonBehaviour(boot), nameof(WasdonLinuxBoot.ClickStart)).interactable = asset != null;
-            AddControl(controls, "Reload", 1, 2, UdonSharpEditorUtility.GetBackingUdonBehaviour(boot), nameof(WasdonLinuxBoot.ClickReload)).interactable = asset != null;
+            AddControl(controls, "Start", 0, 2, UdonSharpEditorUtility.GetBackingUdonBehaviour(boot), nameof(WasdonLinuxBoot.ClickStart)).interactable = false;
+            AddControl(controls, "Reload", 1, 2, UdonSharpEditorUtility.GetBackingUdonBehaviour(boot), nameof(WasdonLinuxBoot.ClickReload)).interactable = false;
+            if (asset != null) AttachLinuxKernel(boot, asset);
             return go;
+        }
+
+        /// Give a Linux Boot panel its kernel program and enable its buttons.
+        internal static void AttachLinuxKernel(WasdonLinuxBoot boot, WasdonProgramAsset asset)
+        {
+            Transform panel = boot.transform;
+            var kernel = new GameObject("Linux kernel");
+            Undo.RegisterCreatedObjectUndo(kernel, "Connect Linux kernel");
+            kernel.transform.SetParent(panel, false);
+            boot.kernel = AddProgram(kernel, asset);
+            boot.kernel.SyncMethod = Networking.SyncType.None;
+            if (boot.status != null) boot.status.text = "READY  /  Linux WASM on Udon";
+            if (boot.console != null) boot.console.text = "";
+            foreach (Button button in panel.GetComponentsInChildren<Button>(true))
+                if (button.name == "Start" || button.name == "Reload") button.interactable = true;
+            UdonSharpEditorUtility.CopyProxyToUdon(boot);
+            EditorUtility.SetDirty(boot);
+            if (boot.status != null) EditorUtility.SetDirty(boot.status);
+            if (boot.console != null) EditorUtility.SetDirty(boot.console);
+            UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(boot.gameObject.scene);
         }
 
         private static GameObject CreateSortBenchmark()
@@ -329,25 +409,21 @@ namespace Wasdon
         {
             WasdonProgramAsset asset = FindProgram(name);
             if (asset != null) return AddProgram(go, asset);
-            Debug.LogError($"Wasdon: program asset '{name}' not found. Is Wasdon/Examples in the project?", go);
-            return go.AddComponent<UdonBehaviour>();
+            throw new InvalidOperationException($"The program asset '{name}' was not found. Is the Wasdon package installed?");
         }
 
-        private static WasdonProgramAsset FindProgram(string name)
-        {
-            foreach (string guid in AssetDatabase.FindAssets(name + " t:" + nameof(WasdonProgramAsset)))
-            {
-                string path = AssetDatabase.GUIDToAssetPath(guid);
-                if (Path.GetFileNameWithoutExtension(path) != name) continue;
-                return AssetDatabase.LoadAssetAtPath<WasdonProgramAsset>(path);
-            }
-            return null;
-        }
+        // GUID of the examples assembly definition, preserved by both VPM and Assets installs.
+        private static string ExamplesFolder => Path.GetDirectoryName(
+            AssetDatabase.GUIDToAssetPath("b32a90b183fd599899b45f8340c7a76b")).Replace('\\', '/');
+
+        private static WasdonProgramAsset FindProgram(string name) =>
+            AssetDatabase.LoadAssetAtPath<WasdonProgramAsset>(ExamplesFolder + "/" + name + ".asset");
 
         private static UdonBehaviour AddProgram(GameObject go, WasdonProgramAsset asset)
         {
-            var udon = go.AddComponent<UdonBehaviour>();
             asset.RefreshProgram();
+            if (!asset.BuildSucceeded) throw new InvalidOperationException($"{asset.name} did not assemble: {asset.BuildError}");
+            var udon = go.AddComponent<UdonBehaviour>();
             udon.programSource = asset;
             var serialized = new SerializedObject(udon);
             serialized.FindProperty("serializedProgramAsset").objectReferenceValue = asset.SerializedProgramAsset;

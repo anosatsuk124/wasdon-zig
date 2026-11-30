@@ -1,0 +1,200 @@
+#:schema ./wasdon-language.schema.json
+interfaceVersion = 2
+id = "go"
+displayName = "Go"
+version = "0.2.0"
+
+[test]
+events = ["_start"]
+logs = ["[info] Hello from Wasdon"]
+
+[names]
+style = "pascal"
+types = "pascal"
+overloading = false
+function = "{{owner_type}}_{{name}}"
+receiver = "h"
+param = "{{port}}"
+keywords = [
+  "break", "case", "chan", "const", "continue",
+  "default", "defer", "else", "fallthrough", "for",
+  "func", "go", "goto", "if", "import",
+  "interface", "map", "package", "range", "return",
+  "select", "struct", "switch", "type", "var",
+  "bool", "byte", "complex64", "complex128", "error",
+  "float32", "float64", "int", "int8", "int16", "int32", "int64",
+  "rune", "string", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr",
+  "true", "false", "iota", "nil", "any", "comparable",
+  "append", "cap", "clear", "close", "complex", "copy", "delete",
+  "imag", "len", "make", "max", "min", "new", "panic", "print", "println", "real", "recover",
+  "sys", "udon", "boolToI32", "Raw", "AsObject", "IsValid",
+]
+
+[types]
+SystemBoolean = "bool"
+SystemByte = "uint8"
+SystemSByte = "int8"
+SystemChar = "uint16"
+SystemInt16 = "int16"
+SystemUInt16 = "uint16"
+SystemInt32 = "int32"
+SystemUInt32 = "uint32"
+SystemInt64 = "int64"
+SystemUInt64 = "uint64"
+SystemSingle = "float32"
+SystemDouble = "float64"
+
+[wasm]
+i32 = "int32"
+i64 = "int64"
+f32 = "float32"
+f64 = "float64"
+
+[convert]
+call = "sys.{{symbol}}({{args}})"
+to_raw.SystemBoolean = "{{#cell}}int32({{expr}}){{/cell}}{{^cell}}boolToI32({{expr}}){{/cell}}"
+to_raw.value = "{{raw_type}}({{expr}})"
+to_raw.handle = "int32({{expr}})"
+to_raw.cell = "int32({{expr}})"
+from_raw.SystemBoolean = "({{expr}}) != 0"
+from_raw.value = "{{type}}({{expr}})"
+from_raw.handle = "{{type}}({{expr}})"
+
+[bindings]
+describe = "{{#receiver.handle}}func ({{receiver.name}} {{owner_type}}) {{name}}({{#arguments}}{{name}} {{type}}{{^last}}, {{/last}}{{/arguments}}){{#result}} {{type}}{{/result}}{{/receiver.handle}}{{^receiver.handle}}func udon.{{function}}({{#params}}{{name}} {{type}}{{^last}}, {{/last}}{{/params}}){{#result}} {{type}}{{/result}}{{/receiver.handle}}"
+
+[probe]
+chunk = 64
+remove = ["*.go"]
+
+[[tools]]
+name = "go"
+version = "1.27.4"
+released = 2026-11-10
+find = [
+  { run = ["sh", "-c", "for p in \"$1\"/go-1.2[2-7]*/bin/go; do [ -x \"$p\" ] && printf '%s\\n' \"$p\" && exit 0; done; exit 1", "sh", "{{data}}"] },
+  { run = ["sh", "-c", "p=$(command -v go 2>/dev/null || true); [ -n \"$p\" ] && [ -x \"$p\" ] && printf '%s\\n' \"$p\"", "sh"] },
+]
+check = [{ run = ["{{tools.go}}", "version"], expect = "go version go1." }]
+
+[tools.download.macos-aarch64]
+url = "https://go.dev/dl/go1.27.4.darwin-arm64.tar.gz"
+sha256 = "91a44a2b8a716600ad94a4f143e156116620db8828086a6e3602291be9bd0bb4"
+path = "go/bin/go"
+
+[tools.download.macos-x86_64]
+url = "https://go.dev/dl/go1.27.4.darwin-amd64.tar.gz"
+sha256 = "2b799377704ef12db39bd254995d5c348c9cc8d86562ca817724390e56c38f43"
+path = "go/bin/go"
+
+[tools.download.linux-aarch64]
+url = "https://go.dev/dl/go1.27.4.linux-arm64.tar.gz"
+sha256 = "3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92"
+path = "go/bin/go"
+
+[tools.download.linux-x86_64]
+url = "https://go.dev/dl/go1.27.4.linux-amd64.tar.gz"
+sha256 = "7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840"
+path = "go/bin/go"
+
+[tools.download.windows-x86_64]
+url = "https://go.dev/dl/go1.27.4.windows-amd64.zip"
+sha256 = "178ab98950ac69ab25069307dc6ade79f3816e414cce95b4da166a115cde1e7e"
+path = "go/bin/go.exe"
+
+[[tools]]
+name = "tinygo"
+version = "0.44.0"
+released = 2026-10-28
+find = [
+  { run = ["sh", "-c", "[ -x \"$1\" ] && printf '%s\\n' \"$1\"", "sh", "{{data}}/tinygo-0.44.0/bin/tinygo"] },
+  { run = ["sh", "-c", "p=$(command -v tinygo 2>/dev/null || true); [ -n \"$p\" ] && [ -x \"$p\" ] && printf '%s\\n' \"$p\"", "sh"] },
+]
+check = [{ run = ["{{tools.tinygo}}", "version"], expect = "tinygo version 0.44.0" }]
+
+[tools.download.macos-aarch64]
+url = "https://github.com/tinygo-org/tinygo/releases/download/v0.44.0/tinygo0.44.0.darwin-arm64.tar.gz"
+sha256 = "696a37db149c2c37ed0da96cc1f2cca2630fca0c4dd19823a2a481c9b4a6a748"
+path = "tinygo/bin/tinygo"
+
+[tools.download.macos-x86_64]
+url = "https://github.com/tinygo-org/tinygo/releases/download/v0.44.0/tinygo0.44.0.darwin-amd64.tar.gz"
+sha256 = "405b8241e20825cd3e7267706eb27c4f40fe372f3548a4d7f80ef2eb640957a7"
+path = "tinygo/bin/tinygo"
+
+[tools.download.linux-aarch64]
+url = "https://github.com/tinygo-org/tinygo/releases/download/v0.44.0/tinygo0.44.0.linux-arm64.tar.gz"
+sha256 = "48cece9e1e886a176caad0918182d90f8348ad3084774e6239f42e5e11e40990"
+path = "tinygo/bin/tinygo"
+
+[tools.download.linux-x86_64]
+url = "https://github.com/tinygo-org/tinygo/releases/download/v0.44.0/tinygo0.44.0.linux-amd64.tar.gz"
+sha256 = "ed0f45543a49ff2a99120a5a1b8814a0750e1fda1a66f8e2a0a172576134aaf9"
+path = "tinygo/bin/tinygo"
+
+[tools.download.windows-x86_64]
+url = "https://github.com/tinygo-org/tinygo/releases/download/v0.44.0/tinygo0.44.0.windows-amd64.zip"
+sha256 = "b2c1672260a7c81e239bb5febb9ee114be752416c0a584b913a361001e7bd03b"
+path = "tinygo/bin/tinygo.exe"
+
+[[tools]]
+name = "wasm-opt"
+version = "133"
+released = 2026-09-21
+find = [
+  { run = ["sh", "-c", "[ -x \"$1\" ] && printf '%s\\n' \"$1\"", "sh", "{{data}}/binaryen-133/bin/wasm-opt"] },
+  { run = ["sh", "-c", "p=$(command -v wasm-opt 2>/dev/null || true); [ -n \"$p\" ] && [ -x \"$p\" ] && printf '%s\\n' \"$p\"", "sh"] },
+]
+check = [{ run = ["{{tools.wasm-opt}}", "--version"], expect = "wasm-opt version 133" }]
+
+[tools.download.macos-aarch64]
+url = "https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-arm64-macos.tar.gz"
+sha256 = "ad66da82ac13f163e424b1643f16c6dfcccc98b5966296b43e52d3cab04f84a8"
+path = "binaryen-version_133/bin/wasm-opt"
+
+[tools.download.macos-x86_64]
+url = "https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-x86_64-macos.tar.gz"
+sha256 = "13a9b90be775c6389ce3d1f879cb8627bea56708ba8c122983941d53a8199b95"
+path = "binaryen-version_133/bin/wasm-opt"
+
+[tools.download.linux-aarch64]
+url = "https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-aarch64-linux.tar.gz"
+sha256 = "89c07ea56faf38d0fbecf36ca8ec0721756716185f265b568e133d427f299bf8"
+path = "binaryen-version_133/bin/wasm-opt"
+
+[tools.download.linux-x86_64]
+url = "https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-x86_64-linux.tar.gz"
+sha256 = "2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489"
+path = "binaryen-version_133/bin/wasm-opt"
+
+[tools.download.windows-x86_64]
+url = "https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-x86_64-windows.tar.gz"
+sha256 = "17a2cbeac6b5693c5fbafab3838d3c65fd9c1eb38b05f5baec6c657e8c84995b"
+path = "binaryen-version_133/bin/wasm-opt.exe"
+
+[build]
+output = "{{out}}/program.wasm"
+metadata = "{{out}}/metadata.json"
+env = { GOROOT = "{{tool_dirs.go}}/.." }
+
+[[build.steps]]
+cwd = "{{pack}}/tools/build"
+run = [
+  "{{tools.go}}", "run", ".",
+  "-project", "{{project}}",
+  "-out", "{{out}}",
+  "-go", "{{tools.go}}",
+  "-tinygo", "{{tools.tinygo}}",
+  "-wasm-opt", "{{tools.wasm-opt}}",
+  "--",
+  "build",
+  "-target=wasm-unknown",
+  "{{#release}}-opt=z{{/release}}",
+  "{{#release}}-no-debug{{/release}}",
+  "{{#debug}}-opt=1{{/debug}}",
+  "-panic=trap",
+  "-scheduler=none",
+  "-gc=leaking",
+  "-o", "{{out}}/program.wasm",
+  ".",
+]

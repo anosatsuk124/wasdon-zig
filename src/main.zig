@@ -5,14 +5,21 @@ const std = @import("std");
 const Io = std.Io;
 
 const wasdon_zig = @import("wasdon_zig");
+const build_options = @import("build_options");
 const udon = wasdon_zig.udon;
 
 const usage =
     \\Usage:
-    \\  wasdon language <new|add|list|validate|doctor|setup|bindings> [--help]
+    \\  wasdon doctor [--json]
+    \\      Report this installation: version, paths, packs, skills, project.
+    \\  wasdon skills <list|install> [--agent claude|agents|all] [--global] [--project <dir>]
+    \\      Install the bundled agent skills into .claude/skills and .agents/skills.
+    \\  wasdon language <new|add|list|schema|info|context|validate|conformance|doctor|setup|bindings> [--help]
     \\  wasdon init [directory] --lang <id>
     \\  wasdon build [project] [--output <directory>] [--json]
-    \\  wasdon nodes search <text> [--lang <id>] [--json]
+    \\  wasdon nodes <search|show|catalog|types|events|names> [--json] [--help]
+    \\      Use --lang <id> with search or show to include the pack's declarations.
+    \\  wasdon version
     \\  wasdon-zig translate <input.wasm> [-o <output.uasm>] [--meta <file.json>] [--strict] [--stats]
     \\      Translate a WebAssembly module to Udon Assembly (stdout without -o).
     \\      A module built for WASI (wasm32-wasi, wasm32-wasip1) needs nothing
@@ -71,7 +78,19 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
     if (std.mem.eql(u8, cmd, "node-catalog")) return udon.nodes.writeCatalog(&cli.out.interface, rest);
-    for ([_][]const u8{ "language", "init", "build", "nodes" }) |sdk_cmd|
+    if (std.mem.eql(u8, cmd, "node-list")) {
+        // A closed pipe (`| head`) is the reader's choice, not a failure.
+        cli.out.interface.writeAll(udon.nodes.list_text) catch {};
+        cli.out.interface.flush() catch {};
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "switch-test")) return runSwitchTest(&cli, rest);
+    if (std.mem.eql(u8, cmd, "linux-boot")) return runLinuxBoot(&cli, rest);
+    if (std.mem.eql(u8, cmd, "version") or std.mem.eql(u8, cmd, "--version")) {
+        try cli.out.interface.print("{s}\n", .{build_options.version});
+        return 0;
+    }
+    for ([_][]const u8{ "language", "init", "build", "nodes", "skills", "doctor" }) |sdk_cmd|
         if (std.mem.eql(u8, cmd, sdk_cmd)) return runSdk(&cli, args[1..]);
     if (std.mem.eql(u8, cmd, "translate")) return runTranslate(&cli, rest);
     if (std.mem.eql(u8, cmd, "inspect")) return runInspect(&cli, rest);
@@ -314,4 +333,90 @@ fn runProgram(cli: *Cli, args: []const []const u8) !u8 {
         }
     }
     return status;
+}
+
+/// `switch-test <program.uasm>`: the shared-switch scenario of the starter
+/// templates on two VM heaps with a simulated network — the owner toggles,
+/// a late joiner receives the synced state, ownership moves and comes back.
+fn runSwitchTest(cli: *Cli, args: []const []const u8) !u8 {
+    if (args.len != 1) return cli.fail("switch-test takes one .uasm path", .{});
+    const prog = (try loadProgram(cli, args[0])) orelse return 1;
+    const Vm = udon.vm.Vm;
+    const S = struct {
+        fn start(vm: *Vm, is_owner: bool) !void {
+            vm.host.is_owner = is_owner;
+            const target = try vm.newObject("UnityEngineGameObject");
+            if (!vm.setVar("target", .{ .object = target })) return error.NoTargetField;
+            if (!try vm.runEvent("_start")) return error.NoStartEvent;
+            try expectState(vm, false);
+        }
+        fn expectState(vm: *Vm, enabled: bool) !void {
+            const on = vm.getVar("switchOn") orelse return error.NoSwitchField;
+            if (on != .boolean) return error.SwitchIsNotBoolean;
+            if (on.boolean != enabled) return error.WrongSwitchState;
+            const target = vm.getVar("target").?.object;
+            const active = target.get("activeSelf") orelse return error.TargetNeverSet;
+            if (active.boolean != enabled) return error.WrongTargetState;
+        }
+        fn deliver(sender: *Vm, receiver: *Vm) !void {
+            const index = sender.prog.varIndex("switchOn") orelse return error.NoSwitchField;
+            if (sender.prog.vars[index].sync == null) return error.SwitchNotSynced;
+            if (!sender.host.is_owner or sender.host.serializations == 0) return error.NoSerialization;
+            _ = receiver.setVar("switchOn", sender.heap[index]);
+            if (!try receiver.runEvent("_onDeserialization")) return error.NoDeserializationEvent;
+        }
+        fn scenario(a: std.mem.Allocator, p: *const udon.program.Program) !void {
+            const owner = try Vm.init(a, p, .{});
+            try start(owner, true);
+            if (!try owner.runEvent("_interact")) return error.NoInteractEvent;
+            try owner.serialize();
+            try expectState(owner, true);
+            const joiner = try Vm.init(a, p, .{});
+            try start(joiner, false);
+            try deliver(owner, joiner);
+            try expectState(joiner, true);
+            _ = try joiner.runEvent("_interact");
+            try joiner.serialize();
+            try expectState(joiner, false);
+            if (!joiner.host.is_owner) return error.OwnershipNotTaken;
+            owner.host.is_owner = false;
+            try deliver(joiner, owner);
+            try expectState(owner, false);
+        }
+    };
+    S.scenario(cli.arena, &prog) catch |e| return cli.fail("{s}: shared switch scenario failed: {t}", .{ args[0], e });
+    try cli.out.interface.print("{s}: shared switch scenario passed\n", .{args[0]});
+    return 0;
+}
+
+/// `linux-boot <vmlinux.wasm> -o <out.uasm>` (not in the usage text): the
+/// Unity Linux example's program, exactly what `zig build unity -Dlinux=`
+/// writes. The Unity editor runs it to prepare the example locally, since
+/// the GPL kernel image is not redistributed with the package.
+fn runLinuxBoot(cli: *Cli, args: []const []const u8) !u8 {
+    var input: ?[]const u8 = null;
+    var output: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "-o") and i + 1 < args.len) {
+            i += 1;
+            output = args[i];
+        } else if (input == null and !std.mem.startsWith(u8, args[i], "-")) {
+            input = args[i];
+        } else return cli.fail("usage: linux-boot <vmlinux.wasm> -o <out.uasm>", .{});
+    }
+    const in_path = input orelse return cli.fail("usage: linux-boot <vmlinux.wasm> -o <out.uasm>", .{});
+    const out_path = output orelse return cli.fail("linux-boot requires -o <out.uasm>", .{});
+    const gpa = cli.init.gpa;
+    const io = cli.init.io;
+    const wasm = std.Io.Dir.cwd().readFileAlloc(io, in_path, gpa, .limited(1 << 30)) catch |e|
+        return cli.fail("cannot read {s}: {t}", .{ in_path, e });
+    defer gpa.free(wasm);
+    var text: Io.Writer.Allocating = .init(gpa);
+    defer text.deinit();
+    @import("linux_boot").translate(gpa, wasm, null, &text.writer) catch |e|
+        return cli.fail("{s}: {t}", .{ in_path, e });
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_path, .data = text.written() }) catch |e|
+        return cli.fail("cannot write {s}: {t}", .{ out_path, e });
+    return 0;
 }

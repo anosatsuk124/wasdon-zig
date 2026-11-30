@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 158" width="840" height="158" role="img" aria-labelledby="title desc">
+<title id="title">From source code to UdonSharp</title>
+<desc id="desc">A language compiler emits .wasm. Wasdon translates it into Udon Assembly. An UdonBehaviour runs the program and exchanges events and fields with UdonSharp.</desc>
+<rect x=".5" y=".5" width="839" height="157" rx="12" fill="#0C0B12" stroke="#322E3D"/>
+<g stroke="#302B3B" fill="none"><path d="M268 24v110m258-110v110"/></g>
+<g font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13" letter-spacing="1.1">
+  <text x="26" y="37" fill="#67E8F9">COMPILE</text>
+  <text x="297" y="37" fill="#B59AFF">TRANSLATE</text>
+  <text x="559" y="37" fill="#FFBE69">RUN IN VRCHAT</text>
+</g>
+<g font-family="Inter, Helvetica, Arial, sans-serif" font-size="23" font-weight="650" fill="#F8F5FA">
+  <text x="26" y="79">Source</text><text x="148" y="79">.wasm</text>
+  <text x="297" y="79">Wasdon</text>
+  <text x="559" y="79">UdonBehaviour</text>
+</g>
+<g fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path stroke="#67E8F9" d="M114 72h22m-5-4 5 4-5 4"/>
+  <path stroke="#B59AFF" d="M229 72h54m-5-4 5 4-5 4"/>
+  <path stroke="#B59AFF" d="M306 90v19h15m-5-4 5 4-5 4"/>
+  <path stroke="#FFBE69" d="M466 109h26q9 0 15-9l12-19q6-9 16-9h12m-5-4 5 4-5 4"/>
+  <path stroke="#FFBE69" d="M568 88v26m-4-21 4-5 4 5m-8 16 4 5 4-5"/>
+</g>
+<g font-family="Inter, Helvetica, Arial, sans-serif" font-size="18" fill="#D9D4E2">
+  <text x="26" y="116">Zig, Rust, C, …</text>
+  <text x="329" y="116">Udon Assembly</text>
+  <text x="585" y="117">UdonSharp</text>
+</g>
+</svg>

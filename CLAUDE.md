@@ -13,11 +13,13 @@ Read the `docs/` specs before designing or changing any translation logic; the W
 - Zig is pinned via `mise` (`mise.toml`); `build.zig.zon` requires `minimum_zig_version = "0.16.0"`.
 - Build the CLI: `zig build` → `zig-out/bin/wasdon_zig`
 - Run the CLI: `zig build run -- <args>` (`inspect`, `translate`, `check`, `run`)
-- Run all tests: `zig build test` (add `-Drust` to include the Rust examples; needs `cargo` + the `wasm32v1-none` and `wasm32-wasip1` targets. `-Drhai` adds `examples/rhai-bench` and `-Dmruby` adds `examples/mruby-bench`, whole interpreters in Rust and C: run them after any change to `lower.zig` — they are the tests that find miscompilations. `-Dlinux=<path to vmlinux.wasm>` translates and boots a Linux kernel, see `examples/linux`)
+- Run all tests: `zig build test` (includes the fuzz targets' seed runs; `zig build fuzz --fuzz` fuzzes continuously, see `docs/fuzzing.md`) (add `-Drust` to include the Rust examples; needs `cargo` + the `wasm32v1-none` and `wasm32-wasip1` targets. `-Drhai` adds `examples/rhai-bench` and `-Dmruby` adds `examples/mruby-bench`, whole interpreters in Rust and C: run them after any change to `lower.zig` — they are the tests that find miscompilations. `-Dlinux=<path to vmlinux.wasm>` translates and boots a Linux kernel, see `examples/linux`)
 - Build the example modules: `zig build examples`
+- SDK: `zig build test-sdk` (bundled packs' conformance, external packs, skills, catalog; needs each bundled pack's toolchain); `python tools/test_bindings.py zig-out/bin/wasdon` (every extern through every bundled pack); `zig-out/bin/wasdon language conformance <pack dir> --coverage all` for one pack
 - Size / executed-instruction table for every example: `zig build stats` (`-- --profile <example>` for an extern profile)
-- Regenerate the examples' Unity assets: `zig build unity` — required after any change to the translator's output; `zig build test` fails while `unity/Wasdon/Examples/*.uasm.txt` is stale
+- Regenerate the examples' Unity assets: `zig build unity` — refreshes the packaged .wasm binaries after example changes; `zig build test` checks them against fresh builds
 - There is no separate lint step; rely on `zig fmt` / the compiler.
+- Supply chain: adopt a new release of any tool, action, crate or pack toolchain only after it has been public for seven days, except a release that fixes a vulnerability (`docs/supply-chain.md`; Dependabot and CI enforce it).
 
 ## Module layout
 
@@ -27,9 +29,11 @@ Read the `docs/` specs before designing or changing any translation logic; the W
 - `src/udon/` — Udon Assembly. `asm.zig` builds and writes programs; `program.zig` reads the text back; `check.zig` validates it; `vm.zig` + `externs.zig` execute it; `nodes.zig` is the node list and signature parser. Knows nothing about WASM.
 - `src/translator/` — the lowering. `translate.zig` is module level (what exists, events, init); `lower.zig` lowers function bodies; `callgraph.zig` finds recursion; `liveness.zig` finds the locals live at each call and the ones that are only conditions; `threads.zig` rewrites atomics for the one thread there is; `unroll.zig` gives the first levels of small self-recursive functions copies of their own; `wasi.zig` links host interfaces into a module as WebAssembly — WASI preview 1, and the imports `__udon_meta.imports` binds; `inspect.zig` reports what a module needs.
 - `src/root.zig` — the public library module (`@import("wasdon_zig")`).
-- `src/main.zig` — the CLI; the only place that touches `std.process.Init`/stdio.
+- `src/main.zig` — the CLI; the only place that touches `std.process.Init`/stdio. SDK commands (`language`, `init`, `build`, `nodes`, `skills`, `doctor`) are forwarded to the Python host.
+- `sdk/` — the Python SDK host for projects, the enriched node catalog, declarative interface-2 packs (TOML, Mustache, pinned toolchains and build steps) and legacy interface-1 commands. `sdk/schema/` defines the manifest and template context, `sdk/scaffold/` contains the native and text starters, and `sdk/packs/c/` implements interface 2. Bundled and example packs must pass `wasdon language conformance --coverage all`; do not hand-edit generated bindings. See `docs/language-pack-manifest.md` and `docs/language-packs.md`.
+- `skills/` — the agent skills shipped in the CLI, the VPM package, `npx skills add` and the Claude plugin marketplace (`.claude-plugin/`): `wasdon-worlds` and `wasdon-add-new-wasm-language`. They must work without this repository: keep them self-contained, and keep the copies `tools/test_sdk.py` compares (scripts, installers, reference programs) identical.
 
-Unit tests live next to the code. Integration tests live in `test/`: `fixtures.zig` lists the examples (their WASM binaries are built by `build.zig` and imported by name — nothing generated is copied into `src/`), `examples_test.zig` verifies them, `stats.zig` measures them. `tools/unity_assets.zig` writes the examples' translations to `unity/Wasdon/Examples/`, the one place generated output is checked in.
+Unit tests live next to the code. Integration tests live in `test/`: `fixtures.zig` lists the examples (their WASM binaries are built by `build.zig` and imported by name — nothing generated is copied into `src/`), `examples_test.zig` verifies them, `stats.zig` measures them. `tools/unity_assets.zig` writes the examples' WebAssembly binaries and program assets to `unity/Wasdon/Examples/`, the one place generated output is checked in.
 
 Examples (`examples/README.md`) keep their logic in a `core.zig` with no Udon in it; the tests compile that natively and compare the Udon run with it bit for bit. `examples/bench` is the benchmark against UdonSharp, whose assembly is reproduced by `examples/bench/usharp/emit_usharp.py`.
 
@@ -96,4 +100,8 @@ Rule of thumb: if a file appears only because of *your* tool / editor / OS, it's
 - `docs/spec_variable_conversion.md` — naming of every variable the translator emits.
 - `docs/spec_heap_size.md` — why programs failed with a heap-size error, and how the size is now computed and applied.
 - `docs/producer_guide.md` — producer-side guide: target features, host imports, sharing state, events, recursion, memory, and the build → translate → check → run pipeline.
+- `docs/fuzzing.md` — the fuzz and property tests (parsers, checker, emulator, translator vs a reference interpreter), how to run them, how to reproduce a failure, and the bugs they found.
+- `docs/supply-chain.md` — the seven-day minimum release age for every tool and dependency, its security exception, and where each is enforced.
 - `docs/benchmarks.md` — the running record of output size and executed-instruction counts per example, including the comparison with UdonSharp.
+- `docs/language-pack-manifest.md` — interface-2 manifest, Mustache, template context, toolchains and build steps.
+- `docs/language-packs.md` — SDK host, enriched catalog, conformance suite, scaffolds, bundled/example packs, skills distribution and release verification.

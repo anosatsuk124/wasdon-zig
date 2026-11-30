@@ -1,0 +1,20 @@
+
+UDON_EVENT(Probe) {
+    GameObject go = gameObject();
+    Transform tr = GameObject_get_transform(go);
+    UnityEngineObject found = GameObject_GetComponent_T(go, udon_type_of(Transform_as_object(tr)));
+    if (String_get_Length(udon_str("abc")) == 3) udon_log_str("string OK");
+    if (UnityEngineObject_op_Equality(found, UDON_CAST(UnityEngineObject, tr))) udon_log_str("generic OK");
+
+    Vector3Array position = UDON_CELL_NEW(Vector3Array);
+    QuaternionArray rotation = UDON_CELL_NEW(QuaternionArray);
+    Transform_GetPositionAndRotation(tr, position, rotation);
+    if (Vector3_get_x(UDON_CELL_GET(Vector3Array, position)) == 2.0f &&
+        Quaternion_get_w(UDON_CELL_GET(QuaternionArray, rotation)) == 1.0f) udon_log_str("multiple out OK");
+
+    Vector3 origin = Vector3_ctor_SystemSingle_SystemSingle_SystemSingle(40, 0, 0);
+    Vector3 forward = Vector3_ctor_SystemSingle_SystemSingle_SystemSingle(0, 0, 1);
+    RaycastHitArray hits = UDON_CELL_NEW(RaycastHitArray);
+    if (Physics_Raycast_UnityEngineVector3_UnityEngineVector3_UnityEngineRaycastHitRef(origin, forward, hits) &&
+        RaycastHit_get_distance(UDON_CELL_GET(RaycastHitArray, hits)) == 4.5f) udon_log_str("raycast OK");
+}

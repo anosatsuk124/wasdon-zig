@@ -1,0 +1,26 @@
+{{> header}}
+#ifndef WASDON_UDON_TYPES_H
+#define WASDON_UDON_TYPES_H
+#include <stdint.h>
+#include <stdbool.h>
+/* Layer 2: one nominal handle type per Udon handle type (a struct wrapping the heap slot). */
+{{#handles}}
+typedef struct { int32_t h; } {{type}}; /* {{name}} */
+{{/handles}}
+
+__attribute__((import_module("udon.static"), import_name("SystemString.__Copy__SystemString__SystemString")))
+int32_t udon_sys_string_copy(const void *bytes, int32_t length);
+static inline __attribute__((always_inline)) int32_t udon__strlen(const char *s) {
+  if (__builtin_constant_p(__builtin_strlen(s))) return (int32_t)__builtin_strlen(s);
+  int32_t n = 0; while (s[n]) n++; return n;
+}
+static inline __attribute__((always_inline)) int32_t udon__h_text(const char *s) { return udon_sys_string_copy(s, udon__strlen(s)); }
+{{#handles}}
+static inline __attribute__((always_inline)) int32_t udon__h_{{type}}({{type}} v) { return v.h; }
+{{/handles}}
+#define UDON_HANDLE(x) _Generic((x), \
+  char *: udon__h_text, const char *: udon__h_text, \
+{{#handles}}
+  {{type}}: udon__h_{{type}}{{^last}}, \{{/last}}{{#last}})(x){{/last}}
+{{/handles}}
+#endif

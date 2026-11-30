@@ -51,12 +51,9 @@ test "every example translates to valid Udon Assembly and behaves as expected" {
 test "the Unity Linux console boots in bounded events and reload starts fresh" {
     const linux = fixtures.find("linux") orelse return error.SkipZigTest;
     const gpa = testing.allocator;
-    var raw: std.Io.Writer.Allocating = .init(gpa);
-    defer raw.deinit();
-    _ = try wasdon.translateWithMeta(gpa, linux.wasm, linux.meta, &raw.writer, .{ .disable = .{ .stack_return = true } });
     var sliced: std.Io.Writer.Allocating = .init(gpa);
     defer sliced.deinit();
-    try @import("linux_boot").write(gpa, raw.written(), &sliced.writer);
+    try @import("linux_boot").translate(gpa, linux.wasm, linux.meta, &sliced.writer);
     var program = try wasdon.udon.program.parse(gpa, sliced.written(), null);
     defer program.deinit();
 
@@ -94,14 +91,14 @@ test "the Unity Linux console boots in bounded events and reload starts fresh" {
     try testing.expect(std.mem.startsWith(u8, vm.getVar("bootConsole").?.string, "Linux version "));
 }
 
-test "the Unity assets hold what the translator produces now" {
+test "the Unity assets hold the current example binaries" {
     inline for (.{ "wasm-bench", "udon-orbit", "pi", "mandelbrot", "image-codec", "ragdoll", "blockfall", "bench-zig", "wasi-hello", "sort-bench-zig", "grid-bench" }) |name| {
-        try expectUnityAsset(name, @embedFile("unity/" ++ name ++ ".uasm.txt"));
+        try expectUnityAsset(name, @embedFile("unity/" ++ name ++ ".wasm"));
     }
     const with_rust = comptime fixtures.find("sort-bench-rs") != null;
     if (with_rust) {
-        try expectUnityAsset("sort-bench-rs", @embedFile("unity/sort-bench-rs.uasm.txt"));
-        try expectUnityAsset("grid-bench-rs", @embedFile("unity/grid-bench-rs.uasm.txt"));
+        try expectUnityAsset("sort-bench-rs", @embedFile("unity/sort-bench-rs.wasm"));
+        try expectUnityAsset("grid-bench-rs", @embedFile("unity/grid-bench-rs.wasm"));
     }
     // Every example with an asset is in the list above.
     var with_asset: usize = 0;
@@ -109,14 +106,49 @@ test "the Unity assets hold what the translator produces now" {
     try testing.expectEqual(@as(usize, 11) + @as(usize, if (with_rust) 2 else 0), with_asset);
 }
 
+test "every Julia gallery lane is valid Udon Assembly and renders the reference kernel" {
+    const lanes = @import("build_options").julia_lanes;
+    comptime var has_reference = false;
+    inline for (lanes) |id| {
+        const binary = @embedFile("julia/" ++ id ++ ".wasm");
+        const metadata = @embedFile("julia/" ++ id ++ ".json");
+        var fresh: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer fresh.deinit();
+        _ = try wasdon.translateWithMeta(testing.allocator, binary, if (metadata.len == 0) null else metadata, &fresh.writer, .{});
+        try expectJuliaLane(fresh.written());
+        if (comptime std.mem.eql(u8, id, "reference")) {
+            has_reference = true;
+            try expectUnityAsset("julia-reference", binary);
+            try testing.expectEqualStrings(fixtures.find("julia-reference").?.meta.?, metadata);
+        }
+    }
+    // The gallery always has the reference lane.
+    try testing.expect(has_reference);
+}
+
+fn expectJuliaLane(text: []const u8) !void {
+    const gpa = testing.allocator;
+    var program = try wasdon.udon.program.parse(gpa, text, null);
+    defer program.deinit();
+    var report = try wasdon.udon.check.check(gpa, &program);
+    defer report.deinit();
+    if (!report.ok()) {
+        for (report.errors[0..@min(report.errors.len, 20)]) |finding| std.debug.print("  line {d}: {s}\n", .{ finding.line, finding.message });
+        return error.TestUnexpectedResult;
+    }
+    const vm = try wasdon.udon.vm.Vm.init(gpa, &program, .{ .strict_stack = true });
+    defer vm.deinit();
+    try testing.expect(try vm.runEvent("SelfTest"));
+    try testing.expectEqualStrings(fixtures.julia_self_test, try vm.logText());
+    try fixtures.juliaVerify(vm);
+}
+
 fn expectUnityAsset(name: []const u8, asset: []const u8) !void {
     const ex = fixtures.find(name).?;
-    try testing.expect(fixtures.hasUnityAsset(ex));
-    var fresh: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer fresh.deinit();
-    _ = try wasdon.translateBytes(testing.allocator, ex.wasm, &fresh.writer, .{});
-    if (!std.mem.eql(u8, asset, fresh.written())) {
-        std.debug.print("unity/Wasdon/Examples/{s}.uasm.txt is out of date: run `zig build unity` (add `-Drust` for Rust)\n", .{name});
+    const fresh = try fixtures.packageWasm(testing.allocator, ex.wasm);
+    defer testing.allocator.free(fresh);
+    if (!std.mem.eql(u8, asset, fresh)) {
+        std.debug.print("unity/Wasdon/Examples/{s}.wasm is out of date: run `zig build unity` (add `-Drust` for Rust)\n", .{name});
         return error.TestUnexpectedResult;
     }
 }

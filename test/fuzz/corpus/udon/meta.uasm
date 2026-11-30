@@ -1,0 +1,37 @@
+.data_start
+    # wasdon-zig heap-size: 18
+    __G__memory: %SystemByteArray, null
+    __G__memory_size_pages: %SystemInt32, 1
+    __G____udon_meta_ptr: %SystemInt32, 16
+    __G____udon_meta_len: %SystemInt32, 130
+    __G__g2: %SystemInt32, 0
+    __init_RA: %SystemUInt32, 0
+    __inited: %SystemBoolean, null
+    __c_i32_0: %SystemInt32, 0
+    __c_i32_65536: %SystemInt32, 65536
+    __data_0: %SystemString, "eyJ2ZXJzaW9uIjoxLCJmdW5jdGlvbnMiOnsidGljayI6eyJzb3VyY2UiOnsia2luZCI6ImV4cG9ydCIsIm5hbWUiOiJ0aWNrIn0sImV2ZW50IjoiVXBkYXRlIn19LCJvcHRpb25zIjp7Im1lbW9yeSI6eyJtYXhQYWdlcyI6Mn19fQ=="
+    __data_bytes: %SystemByteArray, null
+    __c_i32_16: %SystemInt32, 16
+    __c_i32_130: %SystemInt32, 130
+    __c_i32_1: %SystemInt32, 1
+.data_end
+
+.code_start
+        PUSH, __c_i32_0
+        PUSH, __c_i32_0
+        PUSH, __inited
+        EXTERN, "SystemInt32.__op_Equality__SystemInt32_SystemInt32__SystemBoolean"
+        PUSH, __c_i32_65536
+        PUSH, __G__memory
+        EXTERN, "SystemByteArray.__ctor__SystemInt32__SystemByteArray"
+        PUSH, __data_0
+        PUSH, __data_bytes
+        EXTERN, "SystemConvert.__FromBase64String__SystemString__SystemByteArray"
+        PUSH, __data_bytes
+        PUSH, __c_i32_0
+        PUSH, __G__memory
+        PUSH, __c_i32_16
+        PUSH, __c_i32_130
+        EXTERN, "SystemBuffer.__BlockCopy__SystemArray_SystemInt32_SystemArray_SystemInt32_SystemInt32__SystemVoid"
+        JUMP_INDIRECT, __init_RA
+.code_end
