@@ -1,21 +1,24 @@
 # Conformance
 
 ```sh
-wasdon language conformance <pack-dir> [--case NAME …] [--coverage N|all|0] [--json]
+wasdon language conformance . --case release-age --case bindings --json
+wasdon language conformance . --coverage all --json
 ```
 
 The expectations are built into the CLI. A pack passes when every case
-passes; the JSON report names the failing case and shows the difference.
-`wasdon language validate` is the quick subset (no coverage).
+passes. The JSON report names each case and includes an error for failures.
+`wasdon language validate .` runs release-age, bindings, template, the enabled
+switch test, and abi/julia when their directories exist.
 
 | case | what it builds | passes when |
 |---|---|---|
-| `bindings` | `bindings generate` into a temp dir; `describe` for a few nodes | files were written; every described extern maps to a non-empty string |
+| `release-age` | loads the manifest and inspects each tool pin | each `released` date is at least seven days old, or the tool's `security` URL identifies the vulnerability this release fixes. Future dates fail. |
+| `bindings` | renders `templates/bindings/`, copies `library/`, runs optional binding steps, renders `bindings.describe` | output is nonempty and every catalog extern has a nonempty declaration |
 | `template` | `template/` | it builds, translates, checks, and running the manifest's `test.events` logs every `test.logs` line |
-| `switch` | `template/` | the two-VM shared-switch scenario passes (below) |
+| `switch` | `template/` | the two-VM shared-switch scenario passes (below). Full conformance reports this case as skipped when `test.switch = false`. |
 | `abi` | `conformance/abi/` | running `_start,_interact,_interact,Ping` logs exactly the 14 lines below, nothing else |
 | `julia` | `conformance/julia/` | `SelfTest` logs the checksum line; `Load`, `Step`, `Run`, `Read`, `SelfTest` are exported and run without a fault |
-| `coverage` | probe projects (binding-layers.md) | every probed extern appears as an `EXTERN` in the assembly |
+| `coverage` | probe templates rendered in staged starters | every sampled extern appears in the assembly. With `--coverage all`, the case's `externs` equals `of`. Zero skips the case. |
 
 Each project is staged like `wasdon init` does: a copy with fresh
 `bindings/` and `wasdon.json`. Use the given `wasdon.meta.json` files, or
@@ -25,9 +28,10 @@ embedded `__udon_meta` is ignored).
 
 Reference implementations written against the bare ABI, in Zig, are in
 [`assets/reference/`](../assets/reference/): `starter.zig`, `abi.zig`,
-`julia.zig` with their metadata. Port their behaviour to your language
-**using your library (Layer 3) and typed layer (Layer 2)** — the point is to
-prove those layers work, not to call raw imports again.
+`julia.zig` with their metadata, plus `expected.json` with the exact event
+sequences and logs. First port the bare ABI program by hand and pass
+`wasdon language conformance . --case abi`. Once the wrappers and library
+exist, exercise them in all three programs and rerun the same tests.
 
 ## Starter (`template/`)
 
@@ -160,9 +164,8 @@ runtime helpers — look at `wasdon run … --profile`.
   --events … --profile`.
 - `Events not exported`: the export name or signature is wrong (must be
   `() -> ()`), or the linker dropped it.
-- `no import named 'x'`: the metadata declares field `x` but the module
-  never imports it (unused getter optimized away, or a different module
-  name); use every declared field or remove it from metadata only where the
-  case allows.
+- A metadata field reports a missing import when neither its getter nor a
+  declared setter survives with the specified module/name. Use or retain the
+  accessor in the native source and inspect the final module's imports.
 - A fault inside an extern: wrong argument order or type, a handle created
   from an integer, or a missing receiver.

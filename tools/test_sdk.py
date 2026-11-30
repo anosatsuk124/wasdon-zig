@@ -3,7 +3,6 @@
 python tools/test_sdk.py <wasdon executable> [--packs rust,zig,c] [--coverage N]
 """
 import argparse
-import filecmp
 import json
 import os
 from pathlib import Path
@@ -15,13 +14,6 @@ import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def same_tree(a, b):
-    cmp = filecmp.dircmp(a, b, ignore=["__pycache__"])
-    assert not cmp.left_only and not cmp.right_only and not cmp.diff_files, (a, b, cmp.left_only, cmp.right_only, cmp.diff_files)
-    for sub in cmp.common_dirs:
-        same_tree(Path(a) / sub, Path(b) / sub)
 
 
 def check_sources():
@@ -38,6 +30,14 @@ def check_sources():
     for path in reference.iterdir():
         assert (assets / path.name).read_bytes() == path.read_bytes(), path.name
     assert (assets / "expected.json").read_bytes() == (ROOT / "sdk/conformance/expected.json").read_bytes()
+    c_pack = ROOT / "sdk/packs/c"
+    example = assets / "c-pack"
+    expected = {Path("wasdon-language.toml"), Path("library/udon.h")}
+    expected.update(p.relative_to(c_pack) for p in (c_pack / "templates").rglob("*") if p.is_file())
+    actual = {p.relative_to(example) for p in example.rglob("*") if p.is_file()}
+    assert actual == expected, actual ^ expected
+    for path in sorted(expected):
+        assert (example / path).read_bytes() == (c_pack / path).read_bytes(), path
     assert (assets / "starter.meta.json").read_bytes() == (ROOT / "sdk/scaffold/native/template/wasdon.meta.json").read_bytes()
     for case in ("abi", "julia"):
         assert (ROOT / f"sdk/scaffold/native/conformance/{case}/wasdon.meta.json").read_bytes() == \

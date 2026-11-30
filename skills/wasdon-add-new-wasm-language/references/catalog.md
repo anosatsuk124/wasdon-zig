@@ -7,7 +7,9 @@ you never need a copy of the Wasdon repository.
 ## Getting it
 
 ```sh
-wasdon nodes catalog --output catalog.json      # what the bindings action receives (JSON)
+wasdon nodes catalog --output catalog.json      # language-independent catalog
+wasdon language context . --output ../context.json  # manifest-specific data for templates
+wasdon nodes names UnityEngineGameObject.__GetComponent__ --style snake --markdown
 wasdon nodes catalog --raw --output udon_nodes.txt   # the plain rows
 wasdon nodes search GetComponent --limit 10 --json   # substring search
 wasdon nodes show UnityEngineTransform.__get_position__UnityEngineVector3 --json
@@ -15,7 +17,8 @@ wasdon nodes types Vector3 --json                # types with short names
 wasdon nodes events PlayerJoined --json          # labels and argument variables
 ```
 
-Add `--lang <id>` to `search`/`show` to get your pack's `describe` output.
+Add `--lang <registered-id>` to `search`/`show` to get the declaration
+rendered by your pack's `[bindings].describe`.
 
 ## Raw rows (`udon_nodes.txt`)
 
@@ -32,7 +35,7 @@ event), and names containing `.__` (externs). Extern names follow
 argument segment is absent for no arguments. Do not parse names for types:
 use the ports.
 
-## JSON (the bindings request)
+## Catalog JSON
 
 ```json
 {
@@ -65,7 +68,7 @@ use the ports.
   "types": [
     {"name": "UnityEngineGameObject", "short": "GameObject", "wasm": "i32", "passing": "handle", "element": null, "externs": 46},
     {"name": "SystemInt32Array", "short": "Int32Array", "wasm": "i32", "passing": "handle", "element": "SystemInt32", "externs": 39},
-    {"name": "SystemSingle", "short": "Single", "wasm": "f32", "passing": "value", "element": null, "externs": 61}
+    {"name": "SystemSingle", "short": "Single", "wasm": "f32", "passing": "value", "element": null, "externs": 38}
   ],
   "events": [{"name": "OnPlayerJoined", "label": "_onPlayerJoined", "variables": ["…"]}],
   "typeParameters": ["IEnumerableT", "ListT", "T", "T[]", "TArray"]
@@ -100,9 +103,9 @@ same way):
   share it) and `signature` (`"Array.GetValue(Int32 index1, Int32 index2)
   -> Object"`). `unique` names never collide within an owner in any style
   (a getter `get_Length` and a method `GetLength(dimension)` become
-  `get_length` and `get_length_int32`). `wasdon nodes names --style
-  snake|camel|pascal [--overloads unique|plain] [--markdown] [query]`
-  prints the table.
+  `get_length` and `get_length_int32`). Use `wasdon nodes names` with a
+  specific owner and method substring to keep the table small. Select a
+  style with `--style` and the naming policy with `--overloads`.
 
 Types also carry `names` (`{"snake": "vrc_player_api", "camel":
 "vrcPlayerApi", "pascal": "VRCPlayerApi"}`). Type fields: `short` drops a namespace prefix (`UnityEngine`, `System`,
@@ -111,9 +114,10 @@ otherwise it is the full name (`SystemObject` and `UnityEngineObject` stay
 long). `element` names the element type of array types. `passing: value`
 marks the 12 scalar types.
 
-Generic placeholders (`T`, `TArray`, `T[]`, `ListT`, `IEnumerableT`) appear
-as port types but are not types: map them to your Object handle (or Object
-array) type.
+Generic placeholders (`T`, `TArray`, `T[]`, `ListT`, `IEnumerableT`) occur
+as port types. The CLI falls back to the SystemObject handle when a handle
+type has no declaration. Use the native `type` from the template context.
+The separate generic type argument takes a SystemType handle.
 
 The behaviour type for variables is `VRCUdonUdonBehaviour`; externs call it
 `VRCUdonCommonInterfacesIUdonEventReceiver`. Map both to one handle type in

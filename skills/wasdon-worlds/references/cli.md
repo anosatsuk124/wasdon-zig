@@ -29,7 +29,10 @@ ancestor that has one).
 | `wasdon language add PATH\|URL` | register a pack directory or a ZIP URL (pins version + SHA-256 in `wasdon.lock.json`; commit it, ignore `.wasdon/`) |
 | `wasdon language doctor\|setup ID\|DIR` | toolchain status / install |
 | `wasdon language bindings ID\|DIR --output DIR` | regenerate a bindings package |
-| `wasdon language validate ID\|DIR` | quick check: bindings, starter, switch, abi, julia |
+| `wasdon language info ID\|DIR` | manifest identity, version and pack interface |
+| `wasdon language schema --output DIR` | write both interface-2 editor schemas |
+| `wasdon language context ID\|DIR --output FILE` | inspect the data the CLI renders into the pack's templates |
+| `wasdon language validate ID\|DIR` | release age, bindings, starter, enabled switch and any supplied ABI/Julia projects |
 | `wasdon language conformance ID\|DIR [--case …] [--coverage N\|all\|0]` | the full acceptance suite for pack authors |
 | `wasdon language new ID [--output DIR] [--template native\|text]` | scaffold a new pack (see the add-language skill) |
 
@@ -41,6 +44,7 @@ ancestor that has one).
 | `wasdon nodes show NAME [--lang ID]` | one node by exact name, with ports |
 | `wasdon nodes types [TEXT]` | Udon types: full and short names, value vs handle |
 | `wasdon nodes events [TEXT]` | standard events: label (`_onPlayerJoined`) and argument variables (`onPlayerJoinedPlayer`) |
+| `wasdon nodes names [TEXT] --style snake\|camel\|pascal --markdown` | catalog naming table for the selected style |
 | `wasdon nodes catalog [--raw] [--output FILE]` | the entire catalog as JSON, or the raw `udon_nodes.txt` rows |
 
 ## Translator, checker, emulator

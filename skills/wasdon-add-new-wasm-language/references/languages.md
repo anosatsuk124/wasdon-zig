@@ -1,135 +1,320 @@
-# Language notes
+# Language recipes
 
-Starting points for common languages. Toolchains change: confirm flags and
-download URLs against the language's current documentation, pin a version,
-and record its SHA-256 in `lang/toolchain.py`.
+Use the closest backend below. Merge its fragments into the scaffold's existing tables and replace the placeholder tool and build step. For each supported host add an official, SHA-256-verified download or pinned installation steps. The [C example](../assets/reference/c-pack/wasdon-language.toml) includes six real download entries for the Zig toolchain used by C, C++, Zig and the Faust harness.
 
-General rule: pick the **freestanding / minimal-runtime** flavour (no GC
-runtime, no scheduler, no exceptions), target `wasm32`, disable SIMD,
-multi-value, reference types, tail calls and exceptions, enable bulk memory
-if possible, build without an entry point and export only events.
+## Fill the scalar tables
 
-## Import and export syntax
+Each snippet below shows representative `[types]` entries. Fill the rest from this table. Use the `SystemInt32`, `SystemInt64`, `SystemSingle` and `SystemDouble` spellings for `[wasm]` `i32`, `i64`, `f32` and `f64`, respectively. Even a typed Boolean crosses the raw ABI as `i32`.
 
-| language | import from `wasdon.v1` | export an event |
-|---|---|---|
-| C / C++ (clang, `zig cc`) | `__attribute__((import_module("wasdon.v1"), import_name("Owner.__m__…"))) extern int32_t sym(int32_t);` | `__attribute__((export_name("_start"))) void start(void) {…}` |
-| Rust | `#[link(wasm_import_module = "wasdon.v1")] unsafe extern "C" { #[link_name = "Owner.__m__…"] fn sym(p0: i32) -> i32; }` | `#[unsafe(no_mangle)] pub extern "C" fn _start() {…}` |
-| Zig | `const sym = @extern(*const fn (i32) callconv(.c) i32, .{ .library_name = "wasdon.v1", .name = "Owner.__m__…" });` | `export fn _start() void {…}` |
-| Swift (Embedded) | `@_extern(c) @_extern(wasm, module: "wasdon.v1", name: "Owner.__m__…") func sym(_ p0: Int32) -> Int32` (needs `-enable-experimental-feature Extern`; without `@_extern(c)` Swift's calling convention adds hidden parameters) | `@_expose(wasm, "_start") @_cdecl("_start") public func start() {…}` |
-| Go (TinyGo) | `//go:wasmimport wasdon.v1 Owner.__m__…` above `func sym(p0 int32) int32` | `//export _start` (TinyGo) or `//go:wasmexport _start` (Go ≥ 1.24) |
-| AssemblyScript | `@external("wasdon.v1", "Owner.__m__…") declare function sym(p0: i32): i32;` | `export function _start(): void {…}` |
-
-Names contain dots and double underscores: every syntax above takes the
-import name as a string, so the local identifier can be `node.symbol`.
-Languages that compile through C (Nim, V, Odin's C output, …) emit the C
-attribute form. Check the module with `wasdon inspect program.wasm`: the
-import list must show module `wasdon.v1` and the exact names.
+| Udon scalar | C / C++ / Faust harness | Zig / Rust | Go | Swift |
+|---|---|---|---|---|
+| SystemBoolean | bool | bool | bool | Bool |
+| SystemByte | uint8_t | u8 | uint8 | UInt8 |
+| SystemSByte | int8_t | i8 | int8 | Int8 |
+| SystemChar | uint16_t | u16 | uint16 | UInt16 |
+| SystemInt16 | int16_t | i16 | int16 | Int16 |
+| SystemUInt16 | uint16_t | u16 | uint16 | UInt16 |
+| SystemInt32 | int32_t | i32 | int32 | Int32 |
+| SystemUInt32 | uint32_t | u32 | uint32 | UInt32 |
+| SystemInt64 | int64_t | i64 | int64 | Int64 |
+| SystemUInt64 | uint64_t | u64 | uint64 | UInt64 |
+| SystemSingle | float | f32 | float32 | Float |
+| SystemDouble | double | f64 | float64 | Double |
 
 ## C
 
-`zig cc -target wasm32-freestanding -mcpu=mvp -Oz -nostdlib` compiles and
-links (Zig ships `wasm-ld`; Apple's clang has no wasm linker). Link with
-`-Wl,--no-entry -Wl,--export-dynamic` (or `-Wl,--export=_start …`). Add
-`-mbulk-memory` for `memcpy`/`memset` as single instructions. No libc in
-freestanding mode: provide what you use (`memcpy`, `memset` are emitted by
-the compiler for struct copies — implement them or enable bulk memory).
-Macros: X-macros and `#define` for fields/events; `static const char
-meta[]` + exported `__udon_meta_ptr/len` functions for embedded metadata.
+Use `__attribute__((import_module("wasdon.v1"), import_name("…")))` on raw declarations and `__attribute__((export_name("_start")))` on the event. Zig ships clang and the WASM linker. Take the complete header templates, tool pin, download hashes and flags from the [worked example](../assets/reference/c-pack/).
+
+```toml
+[types]
+SystemBoolean = "bool"
+SystemInt32 = "int32_t"
+
+[convert]
+call = "{{symbol}}({{args}})"
+to_raw.value = "({{raw_type}}){{expr}}"
+to_raw.handle = "{{expr}}.h"
+to_raw.cell = "{{expr}}.h"
+from_raw.value = "({{type}}){{expr}}"
+from_raw.SystemBoolean = "({{expr}}) != 0"
+from_raw.handle = "({{type}}){ {{expr}} }"
+
+[[tools]]
+name = "zig"
+command = "zig"
+version = "0.16.0"
+released = 2026-04-13
+version_args = ["version"]
+
+[build]
+output = "{{out}}/program.wasm"
+steps = [{ run = ["{{tools.zig}}", "cc", "-target", "wasm32-freestanding", "-mcpu=mvp+bulk_memory",
+  "-std=gnu11", "-nostdlib", "-ffreestanding", "-Wl,--no-entry", "-I", "{{project}}",
+  "{{#release}}-Oz{{/release}}", "{{#debug}}-O1{{/debug}}", "-o", "{{out}}/program.wasm",
+  { glob = "**/*.c", exclude = ["bindings/**", ".wasdon/**"] }] }]
+```
+
+Freestanding builds need definitions for any runtime functions the compiler emits. Bulk memory can lower copies inline. The example's `UDON_BEHAVIOUR` macro generates field imports and metadata in one declaration. Its `UDON_EVENT` macro exports the event label.
 
 ## C++
 
-Same toolchain (`zig c++`), plus `-fno-exceptions -fno-rtti
--fno-threadsafe-statics`, no standard library beyond freestanding headers
-(`<cstdint>`, `<type_traits>`, `<utility>` usually work; anything that
-allocates or throws does not). Classes with one `int32_t` member make
-zero-cost handle types; templates give `Cell<T>`, `cast<T>()`; `constexpr`
-string concatenation or a macro builds the metadata.
+Start with the C manifest's native scalar and WASM tables, Zig downloads and `import_module`/`export_name` attributes. Use `extern "C"` on raw imports, one-field handle structs, and inline typed wrappers. Use unique member names if different Udon overloads collapse onto the same C++ parameter types.
+
+```toml
+[types]
+SystemBoolean = "bool"
+SystemInt64 = "int64_t"
+
+[convert]
+call = "::{{symbol}}({{args}})"
+to_raw.value = "static_cast<{{raw_type}}>({{expr}})"
+to_raw.handle = "{{expr}}.h"
+to_raw.cell = "{{expr}}.h"
+from_raw.value = "static_cast<{{type}}>({{expr}})"
+from_raw.handle = "{{type}}{ {{expr}} }"
+
+[[tools]]
+name = "zig"
+command = "zig"
+version = "0.16.0"
+released = 2026-04-13
+version_args = ["version"]
+
+[build]
+output = "{{out}}/program.wasm"
+steps = [{ run = ["{{tools.zig}}", "c++", "-target", "wasm32-freestanding", "-mcpu=mvp+bulk_memory",
+  "-std=c++20", "-fno-exceptions", "-fno-rtti", "-fno-threadsafe-statics", "-nostdlib", "-ffreestanding",
+  "-Wl,--no-entry", "-I", "{{project}}", "{{#release}}-Oz{{/release}}", "{{#debug}}-O1{{/debug}}",
+  "-o", "{{out}}/program.wasm", { glob = "**/*.cpp", exclude = [".wasdon/**"] }] }]
+```
+
+Keep the library freestanding. Templates can express `Cell<T>` and handle casts. Use a macro or `constexpr` metadata rather than dynamic initialization.
 
 ## Rust
 
-Target `wasm32v1-none` (MVP features only; `rustup target add
-wasm32v1-none`), `crate-type = ["cdylib"]`, `#![no_std]`, a
-`#[panic_handler]` that loops or calls an abort import, profile
-`panic = "abort"`, `opt-level = "s"` (or `3` for kernels), `lto = true`.
-Add `-C target-feature=+bulk-memory` for `memory.copy`. 33k `extern`
-declarations compile fine. `macro_rules!` can generate field imports and a
-`concat!`-built metadata string; a proc-macro crate can do attributes but
-must be built for the host.
+Use a Cargo library with `crate-type = ["cdylib"]`, `#![no_std]`, a panic handler and `panic = "abort"` in both profiles. Import from `#[link(wasm_import_module = "wasdon.v1")] unsafe extern "C"` with a `#[link_name = "…"]` per function. Export events with `#[unsafe(no_mangle)] pub extern "C" fn _start()`. Newtype handles wrap one `i32`. Keep methods for scalar owners in a local namespace or generate free functions.
+
+```toml
+[types]
+SystemBoolean = "bool"
+SystemUInt32 = "u32"
+
+[convert]
+call = "unsafe { sys::{{symbol}}({{args}}) }"
+to_raw.value = "{{expr}} as {{wasm}}"
+to_raw.handle = "{{expr}}.0"
+to_raw.cell = "{{expr}}.0"
+from_raw.SystemBoolean = "({{expr}}) != 0"
+from_raw.value = "({{expr}}) as {{type}}"
+from_raw.handle = "{{type}}({{expr}})"
+
+[[tools]]
+name = "rustup"
+command = "rustup"
+version = "1.29.0"
+released = 2026-03-12
+check = [{ run = ["{{tools.rustup}}", "--version"], expect = "rustup 1.29.0 " }]
+
+# Insert the cargo tool from manifest.md here. It resolves cargo and installs
+# and checks the wasm32v1-none target for the pinned Rust distribution.
+[build]
+env = { RUSTC = "{{tool_dirs.cargo}}/rustc{{exe}}" }
+output = ".wasdon/cargo-target/wasm32v1-none/{{profile}}/*.wasm"
+depfiles = [".wasdon/cargo-target/wasm32v1-none/{{profile}}/*.d"]
+steps = [{ run = ["{{tools.cargo}}", "build", "--target", "wasm32v1-none",
+  "--target-dir", "{{project}}/.wasdon/cargo-target", "{{#release}}--release{{/release}}"] }]
+```
+
+Use a `#[repr(transparent)]` `struct Name(i32)` with an accessible constructor. Add the optional `+bulk-memory` target feature when beneficial. Add the complete Cargo tool entry and a verified rustup download for each host. [Tool lookup and Cargo target install](manifest.md#tools-and-release-age) · [Rustup release](https://blog.rust-lang.org/2026/03/12/Rustup-1.29.0/)
 
 ## Zig
 
-`zig build-exe -target wasm32-freestanding -mcpu=mvp -OReleaseSmall
--fno-entry -rdynamic` with the bindings as a module (`--dep wasdon
--Mroot=main.zig -Mwasdon=bindings/root.zig`). Do not use the default
-`generic` CPU (it enables multi-value). `comptime` can build the metadata
-JSON and the field accessors from one struct declaration.
+Use `@extern(*const fn (…) callconv(.c) …, .{ .library_name = "wasdon.v1", .name = "…" })` for a raw symbol and `export fn _start() void` for an event. One non-exhaustive `enum(i32) { _ }` per handle gives a distinct type without storing a struct in memory. For the initial ABI proof, remove the module arguments and pass `main.zig` as the only input. Add the named module below once `bindings/root.zig` exists.
 
-## Swift
+```toml
+[types]
+SystemBoolean = "bool"
+SystemChar = "u16"
+handle = "t.{{name}}"
 
-Use **Embedded Swift** for wasm (`-target wasm32-unknown-none-wasm
--enable-experimental-feature Embedded -wmo -Osize -parse-as-library`,
-link with `-Xlinker --no-entry` and export events with `@_expose(wasm, …)`).
-It needs a swift.org toolchain (Xcode's Swift has no wasm standard library);
-install it without sudo (swiftly or the toolchain archive) into
-`data_dir()`, or a Swift SDK for WebAssembly that includes the embedded
-variant. Embedded Swift has no existentials or reflection; generics are
-specialized, which is ideal for zero-cost handle structs. Swift macros need
-a host-built compiler plugin; prefer plain code or result builders for
-Layer 3. Integer overflow traps: use `&+`, `&*` where wrapping is intended.
+[convert]
+call = "sys.{{symbol}}({{args}})"
+to_raw.value = "toRaw({{raw_type}}, {{expr}})"
+to_raw.handle = "@intFromEnum({{expr}})"
+to_raw.cell = "@intFromEnum({{expr}})"
+from_raw.value = "fromRaw({{type}}, {{expr}})"
+from_raw.handle = "@as({{type}}, @enumFromInt({{expr}}))"
 
-Flags that turned out to be required with Swift 6.4: `-Xcc -mcpu=mvp -Xcc
--mbulk-memory -Xcc -msign-ext -Xcc -mnontrapping-fptoint` (otherwise
-swiftc enables multi-value and reference types), `-Xfrontend
--disable-stack-protector` (stack buffers otherwise need
-`__stack_chk_guard`), and linking with `--gc-sections` but without
-`--export-dynamic` (which pulls in allocator symbols). Keep the 33k Layer
-1/2 declarations `internal` so whole-module optimization drops unused ones
-before code generation. On macOS the swift.org toolchain `.pkg` can be
-unpacked without sudo (`pkgutil --expand` + extract the payload) into
-`data_dir()`. Swift macros need a host-built plugin; a build step that
-generates field accessors from `wasdon.meta.json` works instead.
+[[tools]]
+name = "zig"
+command = "zig"
+version = "0.16.0"
+released = 2026-04-13
+version_args = ["version"]
 
-## Go
+[build]
+output = "{{out}}/program.wasm"
+steps = [{ run = ["{{tools.zig}}", "build-exe", "-target", "wasm32-freestanding",
+  "-mcpu=mvp+bulk_memory", "-fno-entry", "-rdynamic", "{{#release}}-OReleaseSmall{{/release}}",
+  "{{#debug}}-OReleaseSafe{{/debug}}", "-femit-bin={{out}}/program.wasm",
+  "--dep", "wasdon", "-Mroot=main.zig", "-Mwasdon=bindings/root.zig"] }]
+```
 
-**TinyGo** (`tinygo build -target=wasm-unknown -opt=z -no-debug
--panic=trap -scheduler=none -gc=leaking`, or `-target=wasip1`) produces small
-modules with `//go:wasmimport` and `//export`. Install the release archive
-into `data_dir()` (it bundles its LLVM; it needs a Go toolchain of a
-supported version on PATH or installed alongside). The standard Go compiler
-(`GOOS=wasip1 GOARCH=wasm`, `//go:wasmexport`) works in principle but brings
-a large runtime (GC, goroutine scheduler) that costs far more EXTERNs; use
-it only if TinyGo cannot. Go has no macros: generate the metadata and field
-accessors in `lang/build.py` (a `go generate`-like step) or keep
-`wasdon.meta.json`. Go `int` is 32-bit on wasm in TinyGo; use `int32`
-explicitly in bindings.
+These two inline functions use the Zig scalar types in the table above. Put them in the same file as the typed wrappers.
 
-TinyGo's `wasm-unknown` target runs Binaryen's `wasm-opt` even with
-`-scheduler=none -gc=leaking`: install a pinned Binaryen release as part of
-`setup` and pass it with `WASMOPT=/path/to/wasm-opt`.
+```zig
+inline fn toRaw(comptime R: type, v: anytype) R {
+    const T = @TypeOf(v);
+    if (T == bool) return @intFromBool(v);
+    if (T == u32 or T == u64) return @bitCast(v);
+    return v;
+}
+inline fn fromRaw(comptime T: type, v: anytype) T {
+    if (T == @TypeOf(v)) return v;
+    if (T == bool) return v != 0;
+    if (T == u32 or T == u64) return @bitCast(v);
+    return @intCast(v);
+}
+```
 
-## Faust (and other DSP / domain-specific languages)
+Use `comptime` for fields and metadata. The [bare ABI project](../assets/reference/abi.zig) shows import syntax and an implementation without any generated files.
 
-Faust compiles a `.dsp` signal processor to C or C++ (`faust -lang c
--cn mydsp`), not to a standalone program. Make the pack's project a Faust
-file plus a C (or C++) harness generated or provided by the pack: the
-harness owns events, fields and logging through your C-level bindings, and
-calls the generated `computemydsp` to fill a sample buffer that is copied to
-an Udon `float[]` (`SystemSingleArray`) or used as data. Faust
-`ffunction(float udonSin(float), "udon.h", "")` can reach numeric externs
-from DSP code. The conformance programs may be mostly harness code where the
-DSP language cannot express strings or events; say so in the pack README,
-and keep the Julia kernel or an audio kernel in Faust where it can (a
-stateful iterator built with Faust's `~` recursion operator works for it;
-Faust's `/` is floating point, so integer truncating division needs an
-`ffunction`). Faust's generated C includes `<math.h>` and `<stdlib.h>`:
-with `-nostdlib` ship small shim headers in the pack's library. Do not name
-the generated class `dsp` (`-cn dsp` collides with a local variable of that
-name in Faust's output); derive it from the file stem, e.g. `<stem>_dsp`.
-Allocate DSP structs statically (there is no heap).
+## Swift (Embedded)
 
-## WasmGC-only languages
+Use a swift.org toolchain containing the Embedded wasm32 standard library and sibling `wasm-ld`. Pair `@_extern(c)` with `@_extern(wasm, module: "wasdon.v1", name: "…")` to avoid hidden parameters. Export events with `@_expose(wasm, "_start") @_cdecl("_start")`. Keep generated declarations internal so whole-module optimization can remove unused ones. [Toolchain release](https://github.com/swiftlang/swift/releases/tag/swift-6.4.3-RELEASE)
 
-Kotlin/Wasm, Dart, wasm_of_ocaml and Java via WasmGC emit GC types and
-reference types, which Wasdon rejects. Languages with an LLVM or C backend
-(Nim, D, Odin, V, Crystal via C) work like C.
+```toml
+[types]
+SystemBoolean = "Bool"
+SystemSingle = "Float"
+
+[convert]
+call = "{{symbol}}({{args}})"
+to_raw.value = "{{raw_type}}({{expr}})"
+to_raw.handle = "{{expr}}.rawHandle"
+to_raw.cell = "{{expr}}.rawHandle"
+to_raw.SystemBoolean = "{{#cell}}{{expr}}.rawHandle{{/cell}}{{^cell}}({{expr}} ? Int32(1) : Int32(0)){{/cell}}"
+to_raw.SystemUInt32 = "{{#cell}}{{expr}}.rawHandle{{/cell}}{{^cell}}Int32(bitPattern: {{expr}}){{/cell}}"
+to_raw.SystemUInt64 = "{{#cell}}{{expr}}.rawHandle{{/cell}}{{^cell}}Int64(bitPattern: {{expr}}){{/cell}}"
+from_raw.value = "{{type}}({{expr}})"
+from_raw.SystemBoolean = "({{expr}} != 0)"
+from_raw.SystemUInt32 = "UInt32(bitPattern: {{expr}})"
+from_raw.SystemUInt64 = "UInt64(bitPattern: {{expr}})"
+from_raw.handle = "{{type}}(rawHandle: {{expr}})"
+
+[[tools]]
+name = "swiftc"
+command = "swiftc"
+version = "6.4.3"
+released = 2026-11-20
+check = [{ run = ["{{tools.swiftc}}", "--version"], expect = "Swift version 6.4.3 " },
+         { run = ["{{tool_dirs.swiftc}}/wasm-ld{{exe}}", "--version"], expect = "LLD" }]
+
+[build]
+output = "{{out}}/program.wasm"
+
+[[build.steps]]
+run = ["{{tools.swiftc}}", "-target", "wasm32-unknown-none-wasm", "-enable-experimental-feature", "Embedded",
+       "-enable-experimental-feature", "Extern", "-wmo", "-parse-as-library", "-module-name", "WasdonProgram",
+       "{{#release}}-O{{/release}}", "{{#debug}}-Osize{{/debug}}", "-Xfrontend", "-disable-stack-protector",
+       "-Xcc", "-mcpu=mvp", "-Xcc", "-mbulk-memory", "-Xcc", "-msign-ext", "-Xcc", "-mnontrapping-fptoint",
+       "-c", "-o", "{{out}}/program.o", { glob = "**/*.swift", exclude = [".wasdon/**"] }]
+
+[[build.steps]]
+run = ["{{tool_dirs.swiftc}}/wasm-ld{{exe}}", "--no-entry", "--gc-sections",
+       "-o", "{{out}}/program.wasm", "{{out}}/program.o"]
+```
+
+Use `[names].shadowed` for `String`, `Array` and other standard types the generated owners could hide. Keep the exported symbol set small to avoid linking allocator/runtime helpers. If generating fields from a sidecar, render native field declarations before compilation and include the result in the swiftc argv only when present. Use wrapping multiplication for the Julia checksum.
+
+## Go (TinyGo)
+
+With TinyGo, put `//go:wasmimport wasdon.v1 <exact-name>` immediately above a bodyless raw declaration. Export an event with `//export _start` above its function. Declare `type GameObject int32` and analogous distinct handle types. Keep packages importable via the project's `go.mod`. Use Pascal-case exported names across package boundaries.
+
+```toml
+[types]
+SystemBoolean = "bool"
+SystemDouble = "float64"
+
+[convert]
+call = "sys.{{symbol}}({{args}})"
+to_raw.value = "{{raw_type}}({{expr}})"
+to_raw.handle = "int32({{expr}})"
+to_raw.cell = "int32({{expr}})"
+to_raw.SystemBoolean = "{{#cell}}int32({{expr}}){{/cell}}{{^cell}}boolToI32({{expr}}){{/cell}}"
+from_raw.value = "{{type}}({{expr}})"
+from_raw.SystemBoolean = "({{expr}} != 0)"
+from_raw.handle = "{{type}}({{expr}})"
+
+[[tools]]
+name = "go"
+command = "go"
+version = "1.27.4"
+released = 2026-11-10
+check = [{ run = ["{{tools.go}}", "version"], expect = "go1.27.4 " }]
+
+[[tools]]
+name = "wasmopt"
+command = "wasm-opt"
+version = "133"
+released = 2026-09-21
+check = [{ run = ["{{tools.wasmopt}}", "--version"], expect = "wasm-opt version 133" }]
+
+[[tools]]
+name = "tinygo"
+command = "tinygo"
+version = "0.44.0"
+released = 2026-10-28
+check = [{ run = ["{{tools.tinygo}}", "version"], expect = "tinygo version 0.44.0 " }]
+
+[build]
+env = { GOROOT = "{{tool_dirs.go}}/..", WASMOPT = "{{tools.wasmopt}}" }
+output = "{{out}}/program.wasm"
+steps = [{ run = ["{{tools.tinygo}}", "build", "-target=wasm-unknown", "-opt=z", "-no-debug",
+  "-panic=trap", "-scheduler=none", "-gc=leaking", "-o", "{{out}}/program.wasm", "."] }]
+```
+
+Provide `boolToI32` in Go (return 1 for true, 0 otherwise). TinyGo needs the compatible Go installation and Binaryen's optimizer. Ensure its subprocesses find the resolved executables in clean consumer directories. To generate field accessors, render metadata or run a helper as `["{{tools.go}}", "run", "{{pack}}/tools/fields.go", …]`. The standard Go WASI target has a larger runtime. [Go release history](https://go.dev/doc/devel/release) · [TinyGo release](https://github.com/tinygo-org/tinygo/releases/tag/v0.44.0) · [Binaryen release](https://github.com/WebAssembly/binaryen/releases/tag/version_133)
+
+## Faust (DSP with a C backend)
+
+Compile each DSP to a header. A freestanding C harness owns the event exports, fields, string handles and Udon calls, and invokes the generated DSP kernel. Use identifier-safe, unique DSP stems. Include the Zig tool entry, the remaining C scalar/conversion rules and the C binding/probe templates from the [worked example](../assets/reference/c-pack/).
+
+```toml
+[types]
+SystemSingle = "float"
+SystemInt32 = "int32_t"
+
+[convert]
+call = "{{symbol}}({{args}})"
+to_raw.value = "({{raw_type}}){{expr}}"
+to_raw.cell = "{{expr}}.h"
+to_raw.handle = "{{expr}}.h"
+from_raw.handle = "({{type}}){ {{expr}} }"
+from_raw.value = "({{type}}){{expr}}"
+from_raw.SystemBoolean = "({{expr}}) != 0"
+
+[[tools]]
+name = "faust"
+command = "faust"
+version = "2.81.2"
+released = 2025-07-01
+check = [{ run = ["{{tools.faust}}", "--version"], expect = "2.81.2" }]
+
+[build]
+output = "{{out}}/program.wasm"
+
+[[build.steps]]
+each = "*.dsp"
+run = ["{{tools.faust}}", "-lang", "c", "-cn", "{{stem}}_dsp", "-o", "{{out}}/{{stem}}_dsp.h", "{{file}}"]
+
+[[build.steps]]
+run = ["{{tools.zig}}", "cc", "-target", "wasm32-freestanding", "-mcpu=mvp+bulk_memory", "-O2",
+       "-ffreestanding", "-nostdlib", "-I", "{{out}}", "-I", "{{project}}", "-I", "{{project}}/bindings",
+       "-I", "{{project}}/bindings/faust_shim", "-Wl,--no-entry", "-o", "{{out}}/program.wasm",
+       { glob = "*.c" }]
+```
+
+Ship shim headers for freestanding `math.h` and `stdlib.h`. Allocate DSP state statically. `ffunction` imports can bridge Faust numeric code to native helpers. Keep the kernel in Faust where possible and document which parts need the C backend. [Faust release](https://github.com/grame-cncm/faust/releases/tag/2.81.2)
+
+For another language, identify its backend first. A C backend can reuse the raw C ABI. AssemblyScript can declare `@external("wasdon.v1", "…")` imports and export `_start`. A backend requiring WasmGC needs an alternative MVP-compatible compilation path before it can run on Wasdon.
