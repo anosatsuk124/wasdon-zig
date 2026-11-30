@@ -126,6 +126,41 @@ class ContextTest(unittest.TestCase):
         self.assertEqual(ctx["events"][0]["arguments"][0]["variable"], "onFooWidget")
         self.assertEqual(ctx["probe_chunks"][0]["externs"], ctx["externs"])
 
+    def test_overloading_disambiguates_identical_signatures(self):
+        m = load(SDK / "packs/c/wasdon-language.toml")
+        m["names"] = dict(m["names"], style="camel", overloading=True)
+        def port(name, type_name, role, passing):
+            return dict(name=name, type=type_name, direction="out" if role == "result" else "in",
+                        role=role, passing=passing, wasm="i32")
+        nodes = [dict(kind="type", name="Type_" + name, ports=[]) for name in
+                 ("SystemObject", "SystemType", "SystemInt32", "SystemChar", "SystemUInt16", "SystemSingle", "Widget")]
+        nodes += [
+            # Distinct native parameter types -> share plain name `set`
+            dict(kind="extern", name="Widget.__Set__SystemInt32__SystemVoid", ports=[
+                port("instance", "Widget", "receiver", "handle"), port("v", "SystemInt32", "argument", "value")]),
+            dict(kind="extern", name="Widget.__Set__SystemSingle__SystemVoid", ports=[
+                port("instance", "Widget", "receiver", "handle"), port("v", "SystemSingle", "argument", "value")]),
+            # Same native parameter type (Char and UInt16 both map to uint16_t) -> second disambiguated
+            dict(kind="extern", name="Widget.__Take__SystemChar__SystemVoid", ports=[
+                port("instance", "Widget", "receiver", "handle"), port("v", "SystemChar", "argument", "value")]),
+            dict(kind="extern", name="Widget.__Take__SystemUInt16__SystemVoid", ports=[
+                port("instance", "Widget", "receiver", "handle"), port("v", "SystemUInt16", "argument", "value")]),
+            # Same name & parameter type (method SetParent vs setter set_parent) -> second disambiguated
+            dict(kind="extern", name="Widget.__SetParent__Widget__SystemVoid", ports=[
+                port("instance", "Widget", "receiver", "handle"), port("p", "Widget", "argument", "handle")]),
+            dict(kind="extern", name="Widget.__set_parent__Widget__SystemVoid", ports=[
+                port("instance", "Widget", "receiver", "handle"), port("v", "Widget", "argument", "handle")]),
+        ]
+        ctx = Context(m, enrich(dict(nodes=nodes, sdkVersion="test"))).data
+        owner = next(o for o in ctx["owners"] if o["name"] == "Widget")
+        by_udon = {mem["udon_name"]: mem["name"] for mem in owner["members"]}
+        self.assertEqual(by_udon["Widget.__Set__SystemInt32__SystemVoid"], "set")
+        self.assertEqual(by_udon["Widget.__Set__SystemSingle__SystemVoid"], "set")
+        self.assertEqual(by_udon["Widget.__Take__SystemChar__SystemVoid"], "take")
+        self.assertNotEqual(by_udon["Widget.__Take__SystemUInt16__SystemVoid"], "take")
+        self.assertEqual(by_udon["Widget.__SetParent__Widget__SystemVoid"], "setParent")
+        self.assertNotEqual(by_udon["Widget.__set_parent__Widget__SystemVoid"], "setParent")
+
 
 class StepsTest(unittest.TestCase):
     def test_build_paths_and_dependencies(self):
