@@ -102,7 +102,7 @@ func Run() {
 func Read() {
 	target := GetData()
 	n := side * side
-	if target.IsValid() && target.Get_Length() >= n {
+	if target.IsValid() && target.GetLength() >= n {
 		udon.CopySliceToArray(GetMemory(), pixels[:n], target, 0)
 	}
 }

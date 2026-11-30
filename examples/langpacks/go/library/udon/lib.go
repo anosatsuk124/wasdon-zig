@@ -41,7 +41,7 @@ func StrBytes(b []byte) String {
 //
 //go:inline
 func Concat(a, b String) String {
-	return String_Concat_SystemString_SystemString(a, b)
+	return String_ConcatStringString(a, b)
 }
 
 // Concat3 joins three Udon strings.
@@ -69,35 +69,35 @@ func IsNullOrEmpty(s String) bool {
 //
 //go:inline
 func Int32String(v int32) String {
-	return Int32_ToString_void(v)
+	return Int32_ToString(v)
 }
 
 // Int64String formats an int64 on the Udon side via System.Int64.ToString.
 //
 //go:inline
 func Int64String(v int64) String {
-	return Int64_ToString_void(v)
+	return Int64_ToString(v)
 }
 
 // Float32String formats a float32 on the Udon side via System.Single.ToString.
 //
 //go:inline
 func Float32String(v float32) String {
-	return Single_ToString_void(v)
+	return Single_ToString(v)
 }
 
 // Float64String formats a float64 on the Udon side via System.Double.ToString.
 //
 //go:inline
 func Float64String(v float64) String {
-	return Double_ToString_void(v)
+	return Double_ToString(v)
 }
 
 // BoolString formats a bool on the Udon side via System.Boolean.ToString.
 //
 //go:inline
 func BoolString(b bool) String {
-	return Boolean_ToString_void(b)
+	return Boolean_ToString(b)
 }
 
 // BoolToInt32 converts a bool to 0 or 1.
@@ -116,42 +116,42 @@ func BoolToInt32(b bool) int32 {
 //
 //go:inline
 func Log[T ~int32](h T) {
-	Debug_Log_SystemObject(SystemObject(h))
+	Debug_Log(SystemObject(h))
 }
 
 // LogStr writes a Go string literal or slice to Unity's Debug.Log.
 //
 //go:inline
 func LogStr(s string) {
-	Debug_Log_SystemObject(Str(s).AsObject())
+	Debug_Log(Str(s).AsObject())
 }
 
 // Warn writes any Udon handle to Unity's Debug.LogWarning.
 //
 //go:inline
 func Warn[T ~int32](h T) {
-	Debug_LogWarning_SystemObject(SystemObject(h))
+	Debug_LogWarning(SystemObject(h))
 }
 
 // WarnStr writes a Go string to Unity's Debug.LogWarning.
 //
 //go:inline
 func WarnStr(s string) {
-	Debug_LogWarning_SystemObject(Str(s).AsObject())
+	Debug_LogWarning(Str(s).AsObject())
 }
 
 // Error writes any Udon handle to Unity's Debug.LogError.
 //
 //go:inline
 func Error[T ~int32](h T) {
-	Debug_LogError_SystemObject(SystemObject(h))
+	Debug_LogError(SystemObject(h))
 }
 
 // ErrorStr writes a Go string to Unity's Debug.LogError.
 //
 //go:inline
 func ErrorStr(s string) {
-	Debug_LogError_SystemObject(Str(s).AsObject())
+	Debug_LogError(Str(s).AsObject())
 }
 
 // ---------------------------------------------------------------- networking
@@ -160,28 +160,28 @@ func ErrorStr(s string) {
 //
 //go:inline
 func LocalPlayer() VRCPlayerApi {
-	return Networking_Get_LocalPlayer()
+	return VRCSDKBaseNetworking_GetLocalPlayer()
 }
 
 // SetOwner transfers network ownership of obj to player.
 //
 //go:inline
 func SetOwner(player VRCPlayerApi, obj GameObject) {
-	Networking_SetOwner(player, obj)
+	VRCSDKBaseNetworking_SetOwner(player, obj)
 }
 
 // TakeOwnership transfers network ownership of obj to the local player.
 //
 //go:inline
 func TakeOwnership(obj GameObject) {
-	Networking_SetOwner(Networking_Get_LocalPlayer(), obj)
+	VRCSDKBaseNetworking_SetOwner(VRCSDKBaseNetworking_GetLocalPlayer(), obj)
 }
 
 // IsOwner reports whether the local player owns obj.
 //
 //go:inline
 func IsOwner(obj GameObject) bool {
-	return Networking_IsOwner_UnityEngineGameObject(obj)
+	return VRCSDKBaseNetworking_IsOwner(obj)
 }
 
 // RequestSerialization asks VRChat to sync this behaviour's synced fields.
@@ -202,7 +202,7 @@ func SendCustomEvent(target UdonBehaviour, name string) {
 //
 //go:inline
 func SendCustomNetworkEvent(target UdonBehaviour, networkTarget NetworkEventTarget, name string) {
-	target.SendCustomNetworkEvent_VRCUdonCommonInterfacesNetworkEventTarget_SystemString(networkTarget, Str(name))
+	target.SendCustomNetworkEvent(networkTarget, Str(name))
 }
 
 // SetProgramVariable sets a named variable on another Udon behaviour.
@@ -225,14 +225,14 @@ func GetProgramVariable(target UdonBehaviour, name string) SystemObject {
 //
 //go:inline
 func CopyToArray(mem ByteArray, ptr uintptr, dst ByteArray, dstOffset, count int32) {
-	Buffer_BlockCopy(Cast[Array](mem), int32(ptr), Cast[Array](dst), dstOffset, count)
+	SystemBuffer_BlockCopy(Cast[Array](mem), int32(ptr), Cast[Array](dst), dstOffset, count)
 }
 
 // CopyFromArray copies count bytes from src at srcOffset into WASM linear memory at ptr.
 //
 //go:inline
 func CopyFromArray(src ByteArray, srcOffset int32, mem ByteArray, ptr uintptr, count int32) {
-	Buffer_BlockCopy(Cast[Array](src), srcOffset, Cast[Array](mem), int32(ptr), count)
+	SystemBuffer_BlockCopy(Cast[Array](src), srcOffset, Cast[Array](mem), int32(ptr), count)
 }
 
 // CopySliceToArray copies a Go byte slice from linear memory into an Udon byte[].
@@ -326,7 +326,7 @@ func TypeOf[T ~int32](h T) Type {
 //
 //go:inline
 func TypeByName(name string) Type {
-	return Type_GetType_SystemString(Str(name))
+	return Type_GetTypeString(Str(name))
 }
 
 // ---------------------------------------------------------------- math & time
@@ -335,14 +335,14 @@ func TypeByName(name string) Type {
 //
 //go:inline
 func DeltaTime() float32 {
-	return Time_Get_deltaTime()
+	return Time_GetDeltaTime()
 }
 
 // TimeNow returns UnityEngine.Time.time.
 //
 //go:inline
 func TimeNow() float32 {
-	return Time_Get_time()
+	return Time_GetTime()
 }
 
 // Sqrtf returns UnityEngine.Mathf.Sqrt(f).
@@ -363,14 +363,14 @@ func RoundToInt(f float32) int32 {
 //
 //go:inline
 func Sqrt(f float64) float64 {
-	return Math_Sqrt(f)
+	return SystemMath_Sqrt(f)
 }
 
 // ToInt32 converts a float64 to int32 via System.Convert.ToInt32.
 //
 //go:inline
 func ToInt32(f float64) int32 {
-	return Convert_ToInt32_SystemDouble(f)
+	return SystemConvert_ToInt32Double(f)
 }
 
 // DivRem computes quotient and remainder via System.Math.DivRem using an Int32 cell.
@@ -378,6 +378,6 @@ func ToInt32(f float64) int32 {
 //go:inline
 func DivRem(a, b int32) (int32, int32) {
 	cell := NewInt32Cell()
-	q := Math_DivRem_SystemInt32_SystemInt32_SystemInt32Ref(a, b, cell)
+	q := SystemMath_DivRem(a, b, cell)
 	return q, cell.Get(0)
 }

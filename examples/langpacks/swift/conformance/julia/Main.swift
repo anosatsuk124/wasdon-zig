@@ -88,7 +88,7 @@ public func Run() {
 public func Read() {
     let target = Fields.data
     let n = gSide &* gSide
-    if target.isValid && target.get_Length() >= n {
+    if target.isValid && target.getLength() >= n {
         withUnsafePointer(to: &pixels) { ptr in
             Udon.copyToArray(memory: Fields.memory, from: ptr, count: n, into: target, offset: 0)
         }

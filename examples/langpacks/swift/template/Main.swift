@@ -39,6 +39,6 @@ public func _onDeserialization() {
 public func _onPlayerJoined() {
     let player = Fields.onPlayerJoinedPlayer
     if player.isValid {
-        Udon.log(player.get_displayName())
+        Udon.log(player.getDisplayName())
     }
 }

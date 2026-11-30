@@ -30,13 +30,13 @@ enum Udon {
     /// Concatenate two Udon strings.
     @inline(__always)
     static func concat(_ a: SystemString, _ b: SystemString) -> SystemString {
-        SystemString.concat_SystemString_SystemString(a, b)
+        SystemString.concat(a, b)
     }
 
     /// Concatenate three Udon strings.
     @inline(__always)
     static func concat(_ a: SystemString, _ b: SystemString, _ c: SystemString) -> SystemString {
-        SystemString.concat_SystemString_SystemString_SystemString(a, b, c)
+        SystemString.concat(a, b, c)
     }
 
     /// Concatenate four Udon strings.
@@ -47,7 +47,7 @@ enum Udon {
         _ c: SystemString,
         _ d: SystemString
     ) -> SystemString {
-        SystemString.concat_SystemString_SystemString_SystemString_SystemString(a, b, c, d)
+        SystemString.concat(a, b, c, d)
     }
 
     // MARK: Logging
@@ -55,37 +55,37 @@ enum Udon {
     /// Log a string literal to the Unity / Udon console (`[info] ...`).
     @inline(__always)
     static func log(_ text: StaticString) {
-        Debug.log_SystemObject(str(text).asObject())
+        Debug.log(str(text).asObject())
     }
 
     /// Log any Udon handle (e.g. `SystemString`, `GameObject`, `SystemObject`).
     @inline(__always)
     static func log<T: UdonHandle>(_ value: T) {
-        Debug.log_SystemObject(value.asObject())
+        Debug.log(value.asObject())
     }
 
     /// Log a warning string literal.
     @inline(__always)
     static func warn(_ text: StaticString) {
-        Debug.logWarning_SystemObject(str(text).asObject())
+        Debug.logWarning(str(text).asObject())
     }
 
     /// Log a warning for any Udon handle.
     @inline(__always)
     static func warn<T: UdonHandle>(_ value: T) {
-        Debug.logWarning_SystemObject(value.asObject())
+        Debug.logWarning(value.asObject())
     }
 
     /// Log an error string literal.
     @inline(__always)
     static func error(_ text: StaticString) {
-        Debug.logError_SystemObject(str(text).asObject())
+        Debug.logError(str(text).asObject())
     }
 
     /// Log an error for any Udon handle.
     @inline(__always)
     static func error<T: UdonHandle>(_ value: T) {
-        Debug.logError_SystemObject(value.asObject())
+        Debug.logError(value.asObject())
     }
 
     // MARK: Networking
@@ -93,19 +93,19 @@ enum Udon {
     /// The local `VRCPlayerApi`.
     @inline(__always)
     static func localPlayer() -> VRCPlayerApi {
-        Networking.get_LocalPlayer()
+        VRCSDKBaseNetworking.getLocalPlayer()
     }
 
     /// Transfer ownership of `gameObject` to the local player.
     @inline(__always)
     static func takeOwnership(_ gameObject: GameObject) {
-        Networking.setOwner(Networking.get_LocalPlayer(), gameObject)
+        VRCSDKBaseNetworking.setOwner(VRCSDKBaseNetworking.getLocalPlayer(), gameObject)
     }
 
     /// Returns `true` if the local player owns `gameObject`.
     @inline(__always)
     static func isOwner(_ gameObject: GameObject) -> Bool {
-        Networking.isOwner_UnityEngineGameObject(gameObject)
+        VRCSDKBaseNetworking.isOwner(gameObject)
     }
 
     /// Request manual sync serialization on `behaviour`.
@@ -133,7 +133,7 @@ enum Udon {
         _ recipient: NetworkEventTarget,
         _ name: StaticString
     ) {
-        target.sendCustomNetworkEvent_VRCUdonCommonInterfacesNetworkEventTarget_SystemString(
+        target.sendCustomNetworkEvent(
             recipient,
             str(name)
         )
@@ -167,7 +167,7 @@ enum Udon {
         offset: Int32 = 0
     ) {
         let addr = Int32(Int(bitPattern: ptr))
-        Buffer.blockCopy(memory.cast(to: SystemArray.self), addr, dst.cast(to: SystemArray.self), offset, count)
+        SystemBuffer.blockCopy(memory.cast(to: SystemArray.self), addr, dst.cast(to: SystemArray.self), offset, count)
     }
 
     /// Copy `count` bytes from an Udon `ByteArray` at `offset` into WASM linear memory at `ptr`.
@@ -180,7 +180,7 @@ enum Udon {
         count: Int32
     ) {
         let addr = Int32(Int(bitPattern: ptr))
-        Buffer.blockCopy(src.cast(to: SystemArray.self), offset, memory.cast(to: SystemArray.self), addr, count)
+        SystemBuffer.blockCopy(src.cast(to: SystemArray.self), offset, memory.cast(to: SystemArray.self), addr, count)
     }
 
     // MARK: Runtime types (for generic extern ports)
@@ -194,7 +194,7 @@ enum Udon {
     /// Look up a `SystemType` by assembly-qualified name.
     @inline(__always)
     static func typeNamed(_ name: StaticString) -> SystemType {
-        SystemType.getType_SystemString(str(name))
+        SystemType.getType(str(name))
     }
 
     // MARK: Time & Math convenience wrappers
@@ -202,13 +202,13 @@ enum Udon {
     /// `UnityEngine.Time.deltaTime`
     @inline(__always)
     static func deltaTime() -> Float {
-        Time.get_deltaTime()
+        Time.getDeltaTime()
     }
 
     /// `UnityEngine.Time.time`
     @inline(__always)
     static func time() -> Float {
-        Time.get_time()
+        Time.getTime()
     }
 
     /// `UnityEngine.Mathf.Sqrt`
@@ -226,19 +226,19 @@ enum Udon {
     /// `System.Math.Sqrt`
     @inline(__always)
     static func sqrt(_ x: Double) -> Double {
-        Math.sqrt(x)
+        SystemMath.sqrt(x)
     }
 
     /// `System.Convert.ToInt32(double)`
     @inline(__always)
     static func toInt32(_ x: Double) -> Int32 {
-        Convert.toInt32_SystemDouble(x)
+        SystemConvert.toInt32(x)
     }
 
     /// `System.Math.DivRem(int, int, out int)` using a `Cell<Int32>`.
     @inline(__always)
     static func divRem(_ a: Int32, _ b: Int32, remainder: Cell<Int32>) -> Int32 {
-        Math.divRem_SystemInt32_SystemInt32_SystemInt32Ref(a, b, remainder)
+        SystemMath.divRem(a, b, remainder.cast(to: Int32Array.self))
     }
 }
 
@@ -248,13 +248,13 @@ extension SystemString {
     /// Concatenate two Udon strings using `+`.
     @inline(__always)
     static func + (lhs: SystemString, rhs: SystemString) -> SystemString {
-        SystemString.concat_SystemString_SystemString(lhs, rhs)
+        SystemString.concat(lhs, rhs)
     }
 
     /// Character length (`System.String.Length`).
     @inline(__always)
     var length: Int32 {
-        get_Length()
+        getLength()
     }
 
     /// `System.String.IsNullOrEmpty(self)`.
@@ -269,35 +269,35 @@ extension SystemString {
 extension Int32 {
     @inline(__always)
     func toUdonString() -> SystemString {
-        Int32Ops.toString_void(self)
+        SystemInt32.toString(self)
     }
 }
 
 extension Int64 {
     @inline(__always)
     func toUdonString() -> SystemString {
-        Int64Ops.toString_void(self)
+        SystemInt64.toString(self)
     }
 }
 
 extension Float {
     @inline(__always)
     func toUdonString() -> SystemString {
-        SingleOps.toString_void(self)
+        Single.toString(self)
     }
 }
 
 extension Double {
     @inline(__always)
     func toUdonString() -> SystemString {
-        DoubleOps.toString_void(self)
+        SystemDouble.toString(self)
     }
 }
 
 extension Bool {
     @inline(__always)
     func toUdonString() -> SystemString {
-        BooleanOps.toString_void(self)
+        Boolean.toString(self)
     }
 }
 

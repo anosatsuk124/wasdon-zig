@@ -4,11 +4,11 @@ Write VRChat Udon behaviours in **Go**, compiled to freestanding WebAssembly (`w
 
 ## Installation & Toolchain
 
-The pack uses:
+This pack uses **interface version 2** (`wasdon-language.toml`, Mustache templates under `templates/`, and a Go build/codegen helper under `tools/build/`). It uses:
 
-- **TinyGo 0.44.0** (pinned, SHA-256 verified, installed to `~/.local/share/wasdon/toolchains/tinygo-0.44.0`)
-- **Go 1.22–1.27** (uses an existing compatible real `go` binary if present, or installs pinned **Go 1.27.4** into `~/.local/share/wasdon/toolchains/go-1.27.4`)
-- **Binaryen 133 (`wasm-opt`)** (pinned, SHA-256 verified, installed to `~/.local/share/wasdon/toolchains/binaryen-133`; required by TinyGo's `wasm-unknown` target)
+- **TinyGo 0.44.0** (pinned, SHA-256 verified, installed to `~/.local/share/wasdon/toolchains/go/tinygo/0.44.0` or reused from `~/.local/share/wasdon/toolchains/tinygo-0.44.0`)
+- **Go 1.22–1.27** (uses an existing compatible `go` binary if present, or installs pinned **Go 1.27.4** into `~/.local/share/wasdon/toolchains/go/go/1.27.4`)
+- **Binaryen 133 (`wasm-opt`)** (pinned, SHA-256 verified, installed to `~/.local/share/wasdon/toolchains/go/wasm-opt/133` or reused from `~/.local/share/wasdon/toolchains/binaryen-133`; required by TinyGo's `wasm-unknown` target)
 
 Register and set up the pack:
 
@@ -38,14 +38,14 @@ MyWorld/
     ├── sys/sys.go       # Layer 1: raw //go:wasmimport for all 33,291 Udon externs
     └── udon/
         ├── types.go     # Layer 2: nominal handle types (GameObject, Transform, ...)
-        ├── typed_*.go   # Layer 2: typed instance methods and static wrappers
+        ├── typed.go     # Layer 2: typed instance methods and static wrappers
         └── lib.go       # Layer 3: idiomatic, allocation-free Udon library
 ```
 
 ## Binding Layers
 
 1. **Layer 1 (`wasdon/bindings/sys`)** — One `//go:wasmimport wasdon.v1 <node.name>` function per Udon extern (all 33,291 externs) using raw WASM scalar types (`int32`, `int64`, `float32`, `float64`), plus `sys.CopyString` (`udon.static`).
-2. **Layer 2 (`wasdon/bindings/udon`)** — Nominal `int32`-backed handle types (`type GameObject int32`, `type String int32`, `type Transform int32`, …) with `.Raw()`, `.AsObject()`, `.IsValid()`, generic `udon.Cast[To](h)` and `udon.FromRaw[T](raw)`. Instance externs are Go methods (`target.SetActive(true)`); static externs, constructors, and value-type methods are package-level functions (`udon.Mathf_Sqrt(x)`, `udon.Int32Array_Ctor(1)`).
+2. **Layer 2 (`wasdon/bindings/udon`)** — Nominal `int32`-backed handle types (`type GameObject int32`, `type String int32`, `type Transform int32`, …) with `.Raw()`, `.AsObject()`, `.IsValid()`, generic `udon.Cast[To](h)` and `udon.FromRaw[T](raw)`. Member names come from the CLI naming table (`style = "pascal"`, `overloading = false`), with a doc comment carrying the C#-like signature and exact Udon node name on every wrapper. Instance externs on handle types are Go methods (`target.SetActive(true)`, `player.GetDisplayName()`); static externs, constructors, and value-type methods are package-level functions (`udon.Mathf_Sqrt(x)`, `udon.Int32Array_Ctor(1)`).
 3. **Layer 3 (`wasdon/bindings/udon`)** — Hand-written, allocation-free helpers:
    - **Strings**: `udon.Str(s)`, `udon.StrBytes(b)`, `udon.Concat(a, b)`, `udon.Concat3`, `udon.Concat4`, `udon.IsNullOrEmpty(s)`, `udon.Int32String(v)`, `udon.Int64String(v)`, `udon.Float32String(v)`, `udon.Float64String(v)`, `udon.BoolString(b)`
    - **Logging**: `udon.Log(h)`, `udon.LogStr(s)`, `udon.Warn(h)`, `udon.WarnStr(s)`, `udon.Error(h)`, `udon.ErrorStr(s)`
@@ -57,7 +57,7 @@ MyWorld/
 
 ## Declarative Fields, Sync, and Events
 
-Annotate a struct with `//wasdon:behaviour` and `udon:"..."` struct tags. During `wasdon build`, the pack automatically generates `udon_fields_gen.go` containing the `//go:wasmimport wasdon.field` imports and typed `Get<Field>()` / `Set<Field>(v)` accessors. If the project has no `wasdon.meta.json`, the build also emits `metadata.json` from the struct declaration.
+Annotate a struct with `//wasdon:behaviour` and `udon:"..."` struct tags. During `wasdon build`, the pack runs its Go build helper (`tools/build/main.go`, using Go's `go/parser`, `go/ast`, and `reflect.StructTag` via the pinned Go toolchain) to scan the project, generate `udon_fields_gen.go` containing the `//go:wasmimport wasdon.field` imports and typed `Get<Field>()` / `Set<Field>(v)` accessors, emit `metadata.json` when the project has no `wasdon.meta.json`, and invoke TinyGo with `GOROOT`, `WASMOPT`, and `PATH` configured. Keeping the struct-tag codegen helper in Go preserves Go-idiomatic field declarations without requiring a separate `wasdon.meta.json` in user projects.
 
 Export standard Udon events (`_start`, `_update`, `_interact`, `_onDeserialization`, `_onPlayerJoined`, …) and custom events (`Ping`, `Run`, …) using TinyGo's `//export <Name>` directive on zero-argument, zero-return functions.
 
@@ -110,7 +110,7 @@ func _onDeserialization() {
 func _onPlayerJoined() {
 	player := GetOnPlayerJoinedPlayer()
 	if udon.IsValidHandle(player) {
-		udon.Log(player.Get_displayName())
+		udon.Log(player.GetDisplayName())
 	}
 }
 
