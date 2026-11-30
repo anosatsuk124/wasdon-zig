@@ -19,6 +19,7 @@ Read the `docs/` specs before designing or changing any translation logic; the W
 - Size / executed-instruction table for every example: `zig build stats` (`-- --profile <example>` for an extern profile)
 - Regenerate the examples' Unity assets: `zig build unity` — refreshes the packaged .wasm binaries after example changes; `zig build test` checks them against fresh builds
 - There is no separate lint step; rely on `zig fmt` / the compiler.
+- Supply chain: adopt a new release of any tool, action, crate or pack toolchain only after it has been public for seven days, except a release that fixes a vulnerability (`docs/supply-chain.md`; Renovate and CI enforce it).
 
 ## Module layout
 
@@ -100,5 +101,6 @@ Rule of thumb: if a file appears only because of *your* tool / editor / OS, it's
 - `docs/spec_heap_size.md` — why programs failed with a heap-size error, and how the size is now computed and applied.
 - `docs/producer_guide.md` — producer-side guide: target features, host imports, sharing state, events, recursion, memory, and the build → translate → check → run pipeline.
 - `docs/fuzzing.md` — the fuzz and property tests (parsers, checker, emulator, translator vs a reference interpreter), how to run them, how to reproduce a failure, and the bugs they found.
+- `docs/supply-chain.md` — the seven-day minimum release age for every tool and dependency, its security exception, and where each is enforced.
 - `docs/benchmarks.md` — the running record of output size and executed-instruction counts per example, including the comparison with UdonSharp.
 - `docs/language-packs.md` — the SDK host, pack protocol (interface version 1), enriched catalog, conformance suite, native scaffold, bundled/example packs, skills distribution and release verification.

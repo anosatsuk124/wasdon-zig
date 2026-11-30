@@ -18,6 +18,10 @@ jobs:
           - {runner: macos-15, platform: macos-arm64, target: aarch64-macos.11.0}
           - {runner: macos-15-intel, platform: macos-x64, target: x86_64-macos.11.0}
     runs-on: ${{ matrix.runner }}
+    env:
+      # Supply-chain policy (docs/supply-chain.md): mise resolves no tool
+      # release younger than seven days.
+      MISE_MINIMUM_RELEASE_AGE: 7d
     defaults:
       run:
         shell: bash
@@ -27,6 +31,8 @@ jobs:
         with:
           python-version: '3.12'
       - uses: jdx/mise-action@v5
+        with:
+          minimum_release_age: 7d   # the mise binary itself
       - uses: astral-sh/setup-uv@v10.4.0
       # The packs install their pinned compilers into the per-user toolchain cache
       # (`wasdon language setup`); keep it between runs.
