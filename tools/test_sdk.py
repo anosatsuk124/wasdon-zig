@@ -85,6 +85,8 @@ def test(cli, root, packs, coverage):
     author = root / "fourth pack"
     call("language", "new", "fourth", "--template", "text", "--output", author)
     call("language", "validate", author, "--json")
+    switch = call("language", "conformance", author, "--case", "switch", "--json")
+    assert switch["cases"][0]["skipped"]
     call("language", "add", author, cwd=consumer)
     assert ("fourth", "local") in {(p["id"], p["source"]) for p in call("language", "list", "--json", cwd=consumer)["languages"]}
     call("init", "--lang", "fourth", cwd=consumer)
@@ -111,12 +113,22 @@ def test(cli, root, packs, coverage):
     source.write_text("Changed on save", encoding="utf-8")
     assert "[info] Changed on save" in call("run", compile_world()["assembly"])
 
-    # The native scaffold is a complete protocol implementation awaiting lang/.
+    # A new native pack's manifest and templates work before the author fills in the compiler.
     native = root / "native pack"
     call("language", "new", "sixth", "--output", native)
-    assert (native / "lang/bindings.py").is_file() and (native / "conformance/julia/wasdon.meta.json").is_file()
+    assert not list(native.rglob("*.py"))
+    assert (native / "templates/bindings/raw.mustache").is_file() and (native / "conformance/julia/wasdon.meta.json").is_file()
+    assert (native / "wasdon-language.toml").read_text().startswith("#:schema ./wasdon-language.schema.json\n")
+    schemas = root / "schemas"
+    call("language", "schema", "--output", schemas)
+    for name in ("wasdon-language.schema.json", "wasdon-context.schema.json"):
+        assert (schemas / name).read_bytes() == (native / name).read_bytes()
+        assert (schemas / name).read_bytes() == (ROOT / "sdk/packs/c" / name).read_bytes()
     assert "TODO(lang)" in call("language", "doctor", native, "--json")["missing"]
-    assert "wrote nothing" in call("language", "conformance", native, "--case", "bindings", "--json", fail=True)
+    assert "TODO(lang)-compiler" in call("language", "validate", native, "--json", fail=True)
+    with (native / "wasdon-language.toml").open("a", encoding="utf-8") as f:
+        f.write("\n[unknown_table]\n")
+    assert "$.unknown_table: unknown property" in call("language", "validate", native, fail=True)
 
     # ZIP distribution pinned by digest.
     zip_root = root / "zip-registry"
@@ -166,6 +178,7 @@ if __name__ == "__main__":
     parser.add_argument("--coverage", type=int, default=512, help="externs probed per pack")
     args = parser.parse_args()
     check_sources()
+    subprocess.run([sys.executable, "-B", ROOT / "tools/test_pack_v2.py"], check=True)
     cli = args.cli.resolve().with_suffix(".exe" if os.name == "nt" else "")
     packs = [p for p in args.packs.split(",") if p]
     with tempfile.TemporaryDirectory() as temp:
