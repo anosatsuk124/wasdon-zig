@@ -1,12 +1,12 @@
 //! Thin Zig wrappers around the Udon externs used by udon-orbit.
 //!
 //! Each extern is declared with its verbatim signature from
-//! `docs/udon_nodes.txt` and re-exposed under a small Unity-shaped namespace
+//! `Library/Wasdon/udon_nodes.txt` and re-exposed under a small Unity-shaped namespace
 //! so call sites read like Unity API code. Instance methods take the
 //! receiver as the first WASM argument
 //! (`docs/spec_host_import_conversion.md`).
 
-// ---------- Raw externs (verbatim from docs/udon_nodes.txt) ----------
+// ---------- Raw externs (verbatim from Library/Wasdon/udon_nodes.txt) ----------
 
 extern "env" fn @"UnityEngineDebug.__Log__SystemString__SystemVoid"(
     ptr: [*]const u8,

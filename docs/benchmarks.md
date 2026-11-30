@@ -537,8 +537,11 @@ per button press 1363 → 727; per frame while a trio falls 213 → 151.
 
 `examples/bench` holds one benchmark in four programs: UdonSharp, Zig,
 Rust, and Rust with `std` built for WASI (`examples/bench/README.md`). The
-UdonSharp side is the assembly its compiler emits, reproduced from the
-compiler's emit routines, and run in the same emulator.
+emulator measurements use Wasdon’s reconstruction of UdonSharp’s output for these workloads.
+
+> [!NOTE]
+> The benchmark generator models the UdonSharp emission patterns used by the sample.
+> The comparison can be reproduced from the [benchmark sources and methodology](../examples/bench/README.md).
 
 The first measurement had the translated recursion *slower* than
 UdonSharp's: every local, every block-result slot and the return address

@@ -19,6 +19,7 @@ import tempfile
 import zipfile
 
 import catalog as node_catalog
+import catalog_setup
 import conformance
 import declarative
 import manifest
@@ -256,13 +257,15 @@ def doctor(core, sdk, registry):
         problem = None
     except PackError as exc:
         languages, problem = [], str(exc)
+    status, catalog_info = execute_status([core, "node-catalog", "", "1"])
     return {
         "version": execute([core, "version"]).strip(),
         "executable": str(core),
         "sdk": str(sdk),
         "python": sys.executable,
         "platform": f"{platform.system()} {platform.machine()}",
-        "sdkVersion": json.loads(execute([core, "node-catalog", "", "1"]))["sdkVersion"],
+        "sdkVersion": json.loads(catalog_info)["sdkVersion"] if status == 0 else None,
+        "catalogHelp": None if status == 0 else catalog_info.strip(),
         "registry": str(registry),
         "project": str(project / PROJECT) if (project / PROJECT).is_file() else None,
         "languages": languages,
@@ -341,6 +344,9 @@ def parser():
     show = sub(nodes, "show", "Show one node by its exact name")
     show.add_argument("name")
     show.add_argument("--lang")
+    setup = sub(nodes, "setup", "Generate a local catalog from the official Worlds SDK using the .NET SDK")
+    setup.add_argument("--sdk-zip", type=Path, help="use a local official Worlds SDK 3.10.6 ZIP")
+    setup.add_argument("--output", type=Path, help="catalog destination (default: .wasdon/udon_nodes.txt)")
     dump = sub(nodes, "catalog", "Write the whole catalog the bindings action receives")
     dump.add_argument("--output", type=Path, help="file to write (default: stdout)")
     dump.add_argument("--raw", action="store_true", help="the plain udon_nodes.txt rows instead of JSON")
@@ -361,6 +367,17 @@ def parser():
 def dispatch(core, sdk, args):
     cwd = Path.cwd()
     start = project_dir(args.project) if args.command == "build" else cwd
+    catalog_start = args.directory.resolve() if args.command == "init" else start
+    # Child pack commands may change directories before calling the core CLI.
+    path = os.environ.get("WASDON_NODE_CATALOG")
+    if path:
+        os.environ["WASDON_NODE_CATALOG"] = str(Path(path).resolve())
+    else:
+        local = catalog_setup.project_catalog(catalog_start)
+        if not local and catalog_start != cwd:
+            local = catalog_setup.project_catalog(cwd)
+        if local:
+            os.environ["WASDON_NODE_CATALOG"] = str(local)
     registry = args.registry.resolve() if getattr(args, "registry", None) else registry_root(start)
     if getattr(args, "limit", None) is not None and args.limit <= 0:
         raise PackError("--limit must be positive")
@@ -406,12 +423,15 @@ def dispatch(core, sdk, args):
         return build(core, get_pack(sdk, registry, config["language"]), start,
                      (args.output or start / ".wasdon" / "build").resolve(), registry, args.profile)
     # nodes
+    if args.action == "setup":
+        return catalog_setup.setup(sdk, args.sdk_zip, args.output or cwd / ".wasdon/udon_nodes.txt")
     if args.action == "catalog":
         text = execute([core, "node-list"]) if args.raw else json.dumps(catalog(core), indent=None if args.json else 1)
+        data = (text if text.endswith("\n") else text + "\n").encode("utf-8")
         if args.output:
-            args.output.write_text(text if text.endswith("\n") else text + "\n", encoding="utf-8")
+            args.output.write_bytes(data)
             return {"path": str(args.output.resolve()), "raw": args.raw}
-        sys.stdout.write(text if text.endswith("\n") else text + "\n")
+        sys.stdout.buffer.write(data)
         sys.exit(0)
     if args.action == "types":
         data = catalog(core)

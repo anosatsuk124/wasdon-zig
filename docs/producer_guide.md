@@ -97,7 +97,7 @@ watchdog halts the behaviour.
 ## 4. Calling Udon (host imports)
 
 An import whose **name** is an Udon extern signature from
-`docs/udon_nodes.txt` is called as that extern. Full rules:
+`Library/Wasdon/udon_nodes.txt` is called as that extern. Full rules:
 `docs/spec_host_import_conversion.md`.
 
 ```zig
@@ -355,7 +355,7 @@ Udon Assembly Program Asset only holds programs of up to 512 heap slots.
 ## Checklist
 
 - [ ] Bulk memory enabled; no multi-value or reference types.
-- [ ] Every extern import name appears verbatim in `docs/udon_nodes.txt`
+- [ ] Every extern import name appears verbatim in `Library/Wasdon/udon_nodes.txt`
       (`translate --strict` checks).
 - [ ] Handles never stored in memory or used as numbers.
 - [ ] `__udon_meta_ptr` / `_len` fold to constants (or no metadata at all).

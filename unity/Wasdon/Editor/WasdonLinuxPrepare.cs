@@ -186,6 +186,7 @@ namespace Wasdon
             if (File.Exists(temp)) File.Delete(temp);
             try
             {
+                WasdonNodeExporter.EnsureProjectCatalog();
                 WasdonSdk.RunWithProgress(Title, "Translating the kernel into Udon Assembly", 20, cli.Path,
                     "linux-boot", Path.GetFullPath(kernel), "-o", temp);
             }

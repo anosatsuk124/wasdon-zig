@@ -1,4 +1,4 @@
-//! The Udon node list (`docs/udon_nodes.txt`) and extern-signature parsing.
+//! The project-local Udon node catalog and extern-signature parsing.
 //!
 //! The list is the ground truth for what the Udon VM can call: a program
 //! whose `EXTERN` names a signature that is not in it loads, then halts
@@ -8,12 +8,69 @@
 
 const std = @import("std");
 
-const catalog = @embedFile("udon_nodes");
-const header_end = std.mem.indexOfScalar(u8, catalog, '\n').?;
-pub const sdk_version = catalog["# wasdon-nodes-v1\t".len..header_end];
-const list = catalog[header_end + 1 ..];
-/// The whole node list as `docs/udon_nodes.txt` has it, header included.
-pub const list_text = catalog;
+const header = "# wasdon-nodes-v1\t";
+pub const project_path = "Library/Wasdon/udon_nodes.txt";
+
+pub const Catalog = struct {
+    text: []const u8 = "",
+    version: []const u8 = "",
+    rows: []const u8 = "",
+
+    fn split(text: []const u8) !Catalog {
+        const end = std.mem.indexOfScalar(u8, text, '\n') orelse return error.InvalidCatalog;
+        if (!std.mem.startsWith(u8, text[0..end], header) or end == header.len)
+            return error.InvalidCatalog;
+        return .{ .text = text, .version = text[header.len..end], .rows = text[end + 1 ..] };
+    }
+
+    /// Slices borrow the input, which must outlive all lookups and parsed signatures.
+    pub fn parse(text: []const u8) !Catalog {
+        const result = try split(text);
+        if (result.rows.len == 0 or !std.unicode.utf8ValidateSlice(text) or
+            std.mem.indexOfAny(u8, text, "\r\x00") != null) return error.InvalidCatalog;
+        var previous: []const u8 = "";
+        var rows = std.mem.splitScalar(u8, std.mem.trimEnd(u8, result.rows, "\n"), '\n');
+        while (rows.next()) |row| {
+            var fields = std.mem.splitScalar(u8, row, '\t');
+            const name = fields.next().?;
+            if (std.mem.order(u8, previous, name) != .lt) return error.InvalidCatalog;
+            previous = name;
+            while (fields.next()) |field| {
+                var port = std.mem.splitScalar(u8, field, ':');
+                _ = std.meta.stringToEnum(@FieldType(Port, "direction"), port.next().?) orelse return error.InvalidCatalog;
+                if (port.next() == null or port.next() == null or port.next() != null) return error.InvalidCatalog;
+            }
+        }
+        return result;
+    }
+};
+
+/// Set once before using the translator, checker or VM on any thread.
+/// Library callers can supply a borrowed Catalog.parse() result directly.
+pub var catalog: Catalog = if (@import("builtin").is_test)
+    Catalog.split(@embedFile("test_nodes")) catch unreachable
+else
+    .{};
+
+pub fn loadForProcess(init: std.process.Init) !void {
+    const arena = init.arena.allocator();
+    const path = init.environ_map.get("WASDON_NODE_CATALOG") orelse path: {
+        var parent: []const u8 = try std.process.currentPathAlloc(init.io, arena);
+        while (true) {
+            for ([_][]const u8{ project_path, ".wasdon/udon_nodes.txt" }) |rel| {
+                const candidate = try std.fs.path.join(arena, &.{ parent, rel });
+                std.Io.Dir.cwd().access(init.io, candidate, .{}) catch |err| switch (err) {
+                    error.FileNotFound => continue,
+                    else => return err,
+                };
+                break :path candidate;
+            }
+            parent = std.fs.path.dirname(parent) orelse return error.FileNotFound;
+        }
+    };
+    const text = try std.Io.Dir.cwd().readFileAlloc(init.io, path, init.arena.allocator(), .limited(64 << 20));
+    catalog = try Catalog.parse(text);
+}
 
 fn nodeName(row: []const u8) []const u8 {
     return row[0 .. std.mem.indexOfScalar(u8, row, '\t') orelse row.len];
@@ -25,6 +82,7 @@ pub fn exists(name: []const u8) bool {
 }
 
 fn lookup(name: []const u8) ?[]const u8 {
+    const list = catalog.rows;
     var lo: usize = 0;
     var hi: usize = list.len;
     while (lo < hi) {
@@ -169,8 +227,10 @@ fn genericName(name: []const u8) bool {
 pub fn writeCatalog(out: *std.Io.Writer, args: []const []const u8) !u8 {
     if (args.len != 2) return 1;
     const limit = try std.fmt.parseInt(usize, args[1], 10);
-    try out.writeAll("{\"abi\":\"wasdon.v1\",\"sdkVersion\":\"" ++ sdk_version ++ "\",\"nodes\":[");
-    var rows = std.mem.tokenizeScalar(u8, list, '\n');
+    try out.writeAll("{\"abi\":\"wasdon.v1\",\"sdkVersion\":");
+    try std.json.Stringify.value(catalog.version, .{}, out);
+    try out.writeAll(",\"nodes\":[");
+    var rows = std.mem.tokenizeScalar(u8, catalog.rows, '\n');
     var count: usize = 0;
     while (rows.next()) |row| {
         var fields = std.mem.splitScalar(u8, row, '\t');
@@ -337,8 +397,8 @@ test "exists: first, last and middle entries" {
     try testing.expect(exists("SystemBuffer.__BlockCopy__SystemArray_SystemInt32_SystemArray_SystemInt32_SystemInt32__SystemVoid"));
     try testing.expect(!exists("SystemInt32.__op_Modulus__SystemInt32_SystemInt32__SystemInt32"));
     try testing.expect(!exists(""));
-    const last_start = std.mem.lastIndexOfScalar(u8, std.mem.trimEnd(u8, list, "\n"), '\n').? + 1;
-    try testing.expect(exists(nodeName(std.mem.trimEnd(u8, list[last_start..], "\n"))));
+    const last_start = std.mem.lastIndexOfScalar(u8, std.mem.trimEnd(u8, catalog.rows, "\n"), '\n').? + 1;
+    try testing.expect(exists(nodeName(std.mem.trimEnd(u8, catalog.rows[last_start..], "\n"))));
 }
 
 test "types and events" {
@@ -414,7 +474,7 @@ test "non-signatures are rejected" {
 }
 
 test "every extern-shaped node parses" {
-    var it = std.mem.splitScalar(u8, list, '\n');
+    var it = std.mem.splitScalar(u8, catalog.rows, '\n');
     var n: usize = 0;
     while (it.next()) |line| {
         if (std.mem.indexOf(u8, line, ".__") == null) continue;
@@ -425,5 +485,10 @@ test "every extern-shaped node parses" {
         try testing.expect(s.ret.len > 0);
         n += 1;
     }
-    try testing.expect(n > 30000);
+    try testing.expect(n > 0);
+}
+
+test "catalog rejects invalid ports and unsorted rows" {
+    try testing.expectError(error.InvalidCatalog, Catalog.parse(header ++ "test\nA\tsideways:x:T\n"));
+    try testing.expectError(error.InvalidCatalog, Catalog.parse(header ++ "test\nB\nA\n"));
 }

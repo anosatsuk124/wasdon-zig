@@ -17,7 +17,7 @@ const usage =
     \\  wasdon language <new|add|list|schema|info|context|validate|conformance|doctor|setup|bindings> [--help]
     \\  wasdon init [directory] --lang <id>
     \\  wasdon build [project] [--output <directory>] [--json]
-    \\  wasdon nodes <search|show|catalog|types|events|names> [--json] [--help]
+    \\  wasdon nodes <setup|search|show|catalog|types|events|names> [--json] [--help]
     \\      Use --lang <id> with search or show to include the pack's declarations.
     \\  wasdon version
     \\  wasdon-zig translate <input.wasm> [-o <output.uasm>] [--meta <file.json>] [--strict] [--stats]
@@ -77,23 +77,31 @@ pub fn main(init: std.process.Init) !u8 {
         try cli.out.interface.writeAll(usage);
         return 0;
     }
-    if (std.mem.eql(u8, cmd, "node-catalog")) return udon.nodes.writeCatalog(&cli.out.interface, rest);
-    if (std.mem.eql(u8, cmd, "node-list")) {
-        // A closed pipe (`| head`) is the reader's choice, not a failure.
-        cli.out.interface.writeAll(udon.nodes.list_text) catch {};
-        cli.out.interface.flush() catch {};
-        return 0;
-    }
-    if (std.mem.eql(u8, cmd, "switch-test")) return runSwitchTest(&cli, rest);
-    if (std.mem.eql(u8, cmd, "linux-boot")) return runLinuxBoot(&cli, rest);
     if (std.mem.eql(u8, cmd, "version") or std.mem.eql(u8, cmd, "--version")) {
         try cli.out.interface.print("{s}\n", .{build_options.version});
         return 0;
     }
     for ([_][]const u8{ "language", "init", "build", "nodes", "skills", "doctor" }) |sdk_cmd|
         if (std.mem.eql(u8, cmd, sdk_cmd)) return runSdk(&cli, args[1..]);
-    if (std.mem.eql(u8, cmd, "translate")) return runTranslate(&cli, rest);
     if (std.mem.eql(u8, cmd, "inspect")) return runInspect(&cli, rest);
+    for ([_][]const u8{ "translate", "run", "check", "linux-boot", "switch-test", "node-list", "node-catalog" }) |name| {
+        if (!std.mem.eql(u8, cmd, name)) continue;
+        udon.nodes.loadForProcess(init) catch |err| return cli.fail(
+            "could not load the node catalog ({s}, {t}). Open your Worlds project in Unity, run `wasdon nodes setup` here with the .NET SDK, or set WASDON_NODE_CATALOG to an exported file.",
+            .{ init.environ_map.get("WASDON_NODE_CATALOG") orelse "project catalog", err },
+        );
+        break;
+    }
+    if (std.mem.eql(u8, cmd, "node-catalog")) return udon.nodes.writeCatalog(&cli.out.interface, rest);
+    if (std.mem.eql(u8, cmd, "node-list")) {
+        // A closed pipe (`| head`) is the reader's choice, not a failure.
+        cli.out.interface.writeAll(udon.nodes.catalog.text) catch {};
+        cli.out.interface.flush() catch {};
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "switch-test")) return runSwitchTest(&cli, rest);
+    if (std.mem.eql(u8, cmd, "linux-boot")) return runLinuxBoot(&cli, rest);
+    if (std.mem.eql(u8, cmd, "translate")) return runTranslate(&cli, rest);
     if (std.mem.eql(u8, cmd, "run")) return runProgram(&cli, rest);
     if (std.mem.eql(u8, cmd, "check")) return runCheck(&cli, rest);
     return cli.fail("unknown subcommand '{s}'\n\n{s}", .{ cmd, usage });

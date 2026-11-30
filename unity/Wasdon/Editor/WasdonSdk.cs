@@ -65,7 +65,11 @@ namespace Wasdon
                 return output.Result;
             }
         }
-        internal static string Run(params string[] args) => ProcessOutput(Executable, args);
+        internal static string Run(params string[] args)
+        {
+            WasdonNodeExporter.EnsureProjectCatalog();
+            return ProcessOutput(Executable, args);
+        }
 
         /// Run a long command with a cancellable progress bar (none in batch
         /// mode). `expectedSeconds` only paces the bar.

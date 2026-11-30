@@ -99,6 +99,11 @@ an optimizing compiler in front of the translator wins.
 
 ## The UdonSharp side
 
+> [!NOTE]
+> `usharp/emit_usharp.py` generates the comparison program from Wasdon’s benchmark model.
+> Its instruction counts describe that fixture. Unity timings elsewhere in this repository
+> come from runs of the compiled benchmark. [UdonSharp source and MIT license](https://github.com/vrchat-community/UdonSharp/blob/master/LICENSE)
+
 UdonSharp runs inside the Unity editor, which the test environment does not
 have. `usharp/UdonBench.uasm` is therefore **reproduced**: written by
 `usharp/emit_usharp.py`, whose helpers follow the emit routines of the

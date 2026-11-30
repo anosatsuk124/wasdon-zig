@@ -154,7 +154,8 @@ pub const Vm = struct {
     halted: bool = false,
     host: Host,
 
-    pub fn init(gpa: std.mem.Allocator, prog: *const Program, options: Options) Error!*Vm {
+    pub fn init(gpa: std.mem.Allocator, prog: *const Program, options: Options) (Error || error{MissingNodeCatalog})!*Vm {
+        if (nodes.catalog.rows.len == 0) return error.MissingNodeCatalog;
         const self = try gpa.create(Vm);
         errdefer gpa.destroy(self);
         self.* = .{
@@ -443,7 +444,7 @@ pub const Vm = struct {
                 if (is_null) return .{ .v = .{ 0, 0, 0, 0 } };
             } else @compileError("unsupported extern parameter type " ++ @typeName(T)),
         }
-        return self.raise("Cannot retrieve heap variable of type '{s}' as type '{s}' (slot {s})", .{
+        return self.raise("slot {2s} contains {0s}, expected {1s}", .{
             v.typeName(), netName(T), self.slotName(idx),
         });
     }
@@ -564,7 +565,7 @@ pub const Vm = struct {
                     if (self.sp == base_sp) return self.raise("JUMP_IF_FALSE on an empty stack", .{});
                     self.sp -= 1;
                     const cond = heap[self.stack[self.sp]];
-                    if (cond != .boolean) return self.raise("Cannot retrieve heap variable of type '{s}' as type 'Boolean' (JUMP_IF_FALSE on {s})", .{
+                    if (cond != .boolean) return self.raise("JUMP_IF_FALSE slot {1s} contains {0s}, expected Boolean", .{
                         cond.typeName(), self.slotName(self.stack[self.sp]),
                     });
                     if (strict and self.sp != base_sp) return self.raise("stack not empty after JUMP_IF_FALSE", .{});
@@ -621,7 +622,7 @@ pub const Vm = struct {
                 .jump_indirect => {
                     if (c.param >= heap.len) return self.raise("JUMP_INDIRECT 0x{X:0>8}: address outside the heap of {d} slots", .{ c.param, heap.len });
                     const t = heap[c.param];
-                    if (t != .uint32) return self.raise("Cannot retrieve heap variable of type '{s}' as type 'UInt32' (JUMP_INDIRECT on {s})", .{
+                    if (t != .uint32) return self.raise("JUMP_INDIRECT slot {1s} contains {0s}, expected UInt32", .{
                         t.typeName(), self.slotName(c.param),
                     });
                     pc = t.uint32;
@@ -789,7 +790,7 @@ test "typed reads are strict: Int32 slot passed as UInt32 faults" {
     const vm = try Vm.init(testing.allocator, prog, .{});
     defer vm.deinit();
     try testing.expectError(error.UdonFault, vm.runEvent("go"));
-    try testing.expect(std.mem.indexOf(u8, vm.fault.?.message, "'SystemInt32' as type 'UInt32'") != null);
+    try testing.expect(std.mem.indexOf(u8, vm.fault.?.message, "slot a contains SystemInt32, expected UInt32") != null);
     try testing.expect(vm.halted);
 }
 

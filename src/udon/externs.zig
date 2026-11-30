@@ -551,7 +551,7 @@ pub fn arraySet(vm: *Vm, arr: *Array, index: i32, v: Value) Error!void {
         .uint64 => v == .uint64,
         .double => v == .double,
     };
-    if (!ok) return vm.raise("Cannot retrieve heap variable of type '{s}' as type '{s}' (array element)", .{ v.typeName(), arr.elemTypeName() });
+    if (!ok) return vm.raise("array element contains {s}, expected {s}", .{ v.typeName(), arr.elemTypeName() });
     switch (arr.kind) {
         .value => arr.values[i] = v,
         .boolean => b[i] = @intFromBool(v.boolean),
@@ -1004,7 +1004,7 @@ const unity = struct {
     fn loadRawTextureData(vm: *Vm, tex: *Object, data: *Array) Error!void {
         if (data.kind != .byte) return vm.raise("LoadRawTextureData needs a byte[]", .{});
         if (rawTextureSize(tex)) |need| if (data.len < need)
-            return vm.raise("UnityException: LoadRawTextureData: not enough data provided (will result in overread).", .{});
+            return vm.raise("LoadRawTextureData received fewer bytes than this texture requires", .{});
         const copy = try vm.newArray("SystemByteArray", data.len);
         @memcpy(copy.bytes, data.bytes);
         try tex.put(vm.arena.allocator(), "rawTextureData", .{ .array = copy });

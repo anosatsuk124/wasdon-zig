@@ -1,8 +1,8 @@
 # The Udon node catalog
 
-The Worlds SDK exposes 33,291 externs, 1,135 types and the standard events.
-The CLI embeds the list (`udon_nodes.txt`, Worlds SDK 3.10.6) and serves it;
-you never need a copy of the Wasdon repository.
+Open the Worlds project in Unity to generate the local catalog. For standalone use, install
+the .NET 8 SDK and run `wasdon nodes setup` in the project directory. Set
+`WASDON_NODE_CATALOG` to select an existing export. `wasdon doctor --json` shows the SDK version.
 
 ## Getting it
 

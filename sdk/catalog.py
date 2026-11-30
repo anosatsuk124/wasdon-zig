@@ -11,6 +11,8 @@ import json
 import re
 import subprocess
 
+from registry import PackError
+
 # Longest prefix first. A short name is only offered when it is unique.
 NAMESPACES = (
     "UnityEngineUIExtensions", "UnityEngineUI", "UnityEngineAI", "UnityEngineRendering",
@@ -250,8 +252,10 @@ def enrich(catalog):
 
 
 def read(core, query, limit):
-    return json.loads(subprocess.run([str(core), "node-catalog", query, str(limit)], check=True,
-                                     capture_output=True, encoding="utf-8").stdout)
+    result = subprocess.run([str(core), "node-catalog", query, str(limit)], capture_output=True, encoding="utf-8")
+    if result.returncode:
+        raise PackError(result.stderr.strip())
+    return json.loads(result.stdout)
 
 
 @lru_cache(maxsize=1)

@@ -3,6 +3,15 @@
 Editor support for running wasdon-zig output in a VRChat world, and the
 repository's examples as ready-made assets.
 
+> [!NOTE]
+> Wasdon is an independent development tool for VRChat worlds. Wasdon's original code is
+> licensed under Apache-2.0. The Worlds SDK is installed separately under the
+> [VRChat Materials License Agreement](https://hello.vrchat.com/legal/sdk).
+
+After Unity finishes importing, Wasdon caches the installed SDK’s node definitions in
+`Library/Wasdon/udon_nodes.txt`. This works automatically and refreshes on SDK updates.
+Run `wasdon nodes search UnityEngineDebug.__Log__ --limit 1` from the project directory to verify the CLI can read it.
+
 Add the community repository below in ALCOM's **Packages → Add Repository**
 or VCC's **Settings → Packages → Add Repository**. In the project's package
 list, install **Wasdon Worlds SDK** (`io.github.anosatsuk124.wasdon`).

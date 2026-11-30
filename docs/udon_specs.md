@@ -2,7 +2,12 @@
 
 **Version**: 1.0
 **Scope**: An assembly language for generating bytecode executed by the VRChat Udon VM
-**Sources**: VRChat official documentation *"The Udon VM and Udon Assembly"* and *"【VRChat】Udon Assembly 詳解"* by akanevrc
+
+> [!NOTE]
+> Wasdon uses this community reference to check generated assembly. It draws on akanevrc’s
+> [Udon Assembly guide](https://akanevrc-main-blog.netlify.app/posts/2022-03-08_vrchatudon-assembly-%E8%A9%B3%E8%A7%A3/),
+> the [VRChat creator documentation](https://creators.vrchat.com/worlds/udon/vm-and-assembly/)
+> and the [version-specific VM observations](udon_vm.md).
 
 ---
 
@@ -124,8 +129,8 @@ The type specified in a variable declaration is strictly the **initial type**. A
 | First character | letters (`A–Z`, `a–z`), underscore (`_`) |
 | Subsequent characters | letters, digits (`0–9`), underscore (`_`), square brackets (`[`, `]`), angle brackets (`<`, `>`) |
 
-Valid examples: `x`, `X`, `abc123`, `_Number<0>`, `__this_is_a_variable[][]__>>>`
-Invalid examples: `1` (leading digit), `222x` (leading digit), `$abc` (`$` is not permitted)
+Valid examples: `lap`, `Lap2`, `_lane<4>`, `_frame[2]<slot>`
+Invalid examples: `1` (leading digit), `7laps` (leading digit), `$score` (`$` is not permitted)
 
 A variable name may coincide with a label name used in the code section; the two namespaces are distinguished by context.
 
@@ -187,7 +192,7 @@ else. In particular:
 - **Floating-point literals are always read as `float`.** Even for a `SystemDouble` variable, the literal is interpreted at `float` precision.
 - It is **not possible** to specify a non-null value for `SystemType` from Udon Assembly.
 - The same limitation applies to `SystemInt64`, `SystemUInt64`, `SystemSByte`, `SystemByte`, `SystemInt16`, `SystemUInt16`, and `SystemBoolean`. In particular, **it is impossible to successfully specify `true` or `false` for a `SystemBoolean` variable** from Udon Assembly.
-- **`Int32.MinValue` must be emitted as the hexadecimal bit-pattern literal `0x80000000`, not the decimal form `-2147483648`.** The Udon Assembler's literal parser splits sign and magnitude and calls `Int32.Parse` on the magnitude; for `MinValue` the magnitude (`2147483648`) exceeds `Int32.MaxValue`, throwing `OverflowException: Value was either too large or too small for an Int32.` at assemble time. Hex form is parsed as a bit pattern (`int.Parse(..., NumberStyles.HexNumber)`) and yields `Int32.MinValue` cleanly. Other negative `SystemInt32` values are unaffected because their magnitudes fit in `Int32`. This shows up in real producers: Rust `alloc::raw_vec`'s capacity-check idiom emits `i32.const -2147483648`, so any `alloc`-using bench triggers it.
+- Emit `Int32.MinValue` as `0x80000000`. The decimal spelling can overflow during assembly. This matters for Rust capacity checks that emit the minimum signed 32-bit integer.
 - These are limitations of the Udon Assembly assembler itself. They can only be circumvented by producing assembly via Udon Graph or UdonSharp.
 
 ### 4.8 Attributes
@@ -225,11 +230,10 @@ Marks the variable for network synchronization. This is equivalent to the "synce
 ```
 .data_start
 
-    .export _name
-    .sync   _name, none
-    _name:  %SystemString, "Akane"
-
-    _value: %SystemSingle, 12.345
+    .export lapCount
+    .sync lapCount, none
+    lapCount: %SystemInt32, 0
+    courseTitle: %SystemString, "Harbor"
 
 .data_end
 ```
@@ -254,7 +258,7 @@ The code section is composed of three kinds of element.
 
 A label denotes the bytecode address of the instruction that immediately follows it. The naming rules match those for variable names (§4.4).
 
-**Constraint:** Two or more labels must not point to the same bytecode position; doing so raises an `Address aliasing detected` error. This can be avoided by inserting a `NOP`.
+**Constraint:** Two or more labels must not point to the same bytecode position; the assembler rejects labels sharing an address. This can be avoided by inserting a `NOP`.
 
 ### 5.3 The `.export` Attribute (Event Publication)
 
@@ -308,7 +312,7 @@ A parameter may be any of the following.
 - **Parameters:** 0
 - **Size:** 4 bytes
 
-Does nothing. Normally there is no reason to emit it, but it is useful as padding to resolve the `Address aliasing detected` error.
+Does nothing. Normally there is no reason to emit it, but it is useful as padding to give successive labels distinct addresses.
 
 #### 6.2.2 `PUSH, <parameter>`
 
@@ -463,15 +467,13 @@ An extern name takes the form:
 
 Example:
 ```
-SystemDateTimeOffset.__TryParseExact__SystemString_SystemStringArray_SystemIFormatProvider_SystemGlobalizationDateTimeStyles_SystemDateTimeOffsetRef__SystemBoolean
+SystemMath.__DivRem__SystemInt32_SystemInt32_SystemInt32Ref__SystemInt32
 ```
 
-This corresponds to the C# method:
+The managed method returns the quotient and writes the remainder into a separate slot.
+
 ```csharp
-System.DateTimeOffset.TryParseExact(
-    string, string[], System.IFormatProvider, System.Globalization.DateTimeStyles,
-    out System.DateTimeOffset
-) : bool
+int quotient = System.Math.DivRem(laps, teamSize, out int remainder);
 ```
 
 ### 7.2 Structure of the Signature String
@@ -502,7 +504,7 @@ __<methodName>__<argTypeList>__<returnType>
 - **Generic methods:** Type parameters appear in the signature as "Udon type names" such as `T`. In addition, they have invisible extra `SystemType` parameters.
 - **`VRCUdon.UdonBehaviour`:** In extern signatures this is replaced by `VRCUdonCommonInterfacesIUdonEventReceiver` (with the `Array` suffix when applicable).
 - **`VRCInstantiate`:** The sole known example of a "falsified" Udon type name.
-- **Missing nodes silently halt at load time.** UdonBehaviour validates every EXTERN signature against the static Udon node list when the program is loaded. A signature that does not resolve sets `_isReady = false`, after which Udon dispatches no events at all — neither `_onEnable` nor `_start` runs, and the only log line is `[UdonBehaviour] Udon VM execution errored, this UdonBehaviour will be halted.` (no exception name, no node name, no PC). When debugging a producer that assembles cleanly but never executes, the first hypothesis to test is "did we emit a node not in `docs/udon_nodes.txt`?". Confirmed missing arithmetic nodes that translators must synthesize from primitives:
+- **Unresolved externs prevent events from running.** When assembly succeeds but even `_start` does not run, check the extern names against the local SDK catalog. Confirmed missing arithmetic nodes that translators must synthesize from primitives:
   - **Modulus / Remainder.** C# names the `%` operator method `op_Modulus`, but Udon's static node list calls it `op_Remainder` — and only ships the `SystemInt32` and `SystemDecimal` variants. `SystemUInt32`, `SystemInt64`, and `SystemUInt64` have **neither** `op_Modulus` nor `op_Remainder` exposed. The translator must therefore (a) emit `SystemInt32.__op_Remainder__` (not `__op_Modulus__`) for `i32.rem_s`, and (b) synthesize the other three as `a - (a/b)*b` using the corresponding `__op_Division__` / `__op_Multiplication__` / `__op_Subtraction__` nodes (all present in the node list).
 
 ### 7.5 Absence of a Complete Reference
@@ -647,7 +649,7 @@ EXTERN, "SomeType.__Foo__SystemInt32_SystemInt32__SystemInt32"
 
 1. **No local variables exist.** Every variable is a field on the heap. Recursive functions must be designed with this in mind.
 2. **No call/return instructions exist.** An equivalent must be built by hand from `JUMP_INDIRECT` and heap variables.
-3. **`Address aliasing detected` error:** two or more labels pointing at the same code position are forbidden.
+3. **Label addresses:** two or more labels pointing at the same code position are forbidden.
 4. **Assembler-level limitation:** non-null initial values for `SystemType`, `SystemInt64`, `SystemUInt64`, `SystemSByte`, `SystemByte`, `SystemInt16`, `SystemUInt16`, and `SystemBoolean` cannot be specified. In particular, **assigning `true` or `false` directly to a `SystemBoolean` variable is not possible.** These limitations can only be worked around by producing assembly through Udon Graph or UdonSharp.
 5. **Floating-point literals are always read as `float`.** Even `SystemDouble` initial values are therefore limited to `float` precision.
 6. **The format of extern signatures has exceptions and irregularities.** Tooling that relies entirely on parsing signatures is discouraged.
@@ -680,7 +682,3 @@ EXTERN, "SomeType.__Foo__SystemInt32_SystemInt32__SystemInt32"
 - **Code address** — A 32-bit value identifying an instruction's position within the bytecode.
 - **Udon type name** — The naming convention used to express C# types inside Udon Assembly.
 - **Extern** — A reference to a C# method, invoked via the `EXTERN` instruction.
-
----
-
-*This specification reorganizes the information contained in the sources listed above into a single coherent document. As noted on the VRChat official documentation ("This page was written by a member of the VRChat community. Thank you for your contribution!"), part of the information is outside the scope of any official guarantee.*

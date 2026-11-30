@@ -19,7 +19,7 @@ fn panic(_: &PanicInfo) -> ! {
     loop {}
 }
 
-// ---------- Raw externs (verbatim names from docs/udon_nodes.txt) ----------
+// ---------- Raw externs (verbatim names from Library/Wasdon/udon_nodes.txt) ----------
 
 #[link(wasm_import_module = "env")]
 unsafe extern "C" {

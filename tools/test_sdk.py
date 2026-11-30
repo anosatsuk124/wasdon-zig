@@ -103,7 +103,7 @@ def test(cli, root, packs, coverage):
     assert any(e["label"] == "_onPlayerJoined" and e["variables"][0]["name"] == "onPlayerJoinedPlayer"
                for e in call("nodes", "events", "PlayerJoined", "--json")["events"])
     raw = call("nodes", "catalog", "--raw")
-    assert raw.startswith("# wasdon-nodes-v1\t") and raw.count("\n") > 30000
+    assert raw.startswith("# wasdon-nodes-v1\t") and raw == Path(os.environ["WASDON_NODE_CATALOG"]).read_text()
     output = root / "Library/Wasdon"
 
     def compile_world():
@@ -211,6 +211,7 @@ if __name__ == "__main__":
     parser.add_argument("--packs", default="rust,zig,c", help="the packs the CLI must bundle")
     parser.add_argument("--coverage", type=int, default=512, help="externs probed per pack")
     args = parser.parse_args()
+    os.environ.setdefault("WASDON_NODE_CATALOG", str(ROOT / "test/catalog.txt"))
     check_sources()
     subprocess.run([sys.executable, "-B", ROOT / "tools/test_pack_v2.py"], check=True)
     cli = args.cli.resolve().with_suffix(".exe" if os.name == "nt" else "")

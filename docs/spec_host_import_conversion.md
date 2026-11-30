@@ -10,7 +10,7 @@ table that would need editing for every new extern.
 
 SDK language packs import exact node names from `wasdon.v1`. The translator
 reads receiver, argument and result slots from the Worlds SDK port definitions
-in `docs/udon_nodes.txt`. The pack receives the same slots as JSON. A generic
+in `Library/Wasdon/udon_nodes.txt`. The pack receives the same slots as JSON. A generic
 type argument is an explicit `SystemType` handle. Each `ref` or `out` argument
 is a handle to a one-element array of its SDK element type. The translator
 passes element zero to Udon and writes the updated value back after the call.
@@ -40,7 +40,7 @@ argument list omitted or `SystemVoid` for no arguments; see
 signature nor bound by `__udon_meta` (§6) is a translation error.
 
 **Existence check.** The signature is looked up in the node list
-(`docs/udon_nodes.txt`). A missing node would make the program load and
+(`Library/Wasdon/udon_nodes.txt`). A missing node would make the program load and
 then silently never run (`docs/udon_specs.md` §7.4), so the translator
 warns, or fails with `options.strict` / `--strict`.
 

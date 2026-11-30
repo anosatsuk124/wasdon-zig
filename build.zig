@@ -61,10 +61,10 @@ pub fn build(b: *std.Build) void {
     const langpack_dirs = b.option([]const u8, "langpack-dirs", "`zig build unity`: also write Julia gallery lanes for the packs in these directories (comma separated; a pack or a directory of packs)");
 
     // ---- library modules ----
-    const node_list = b.path("docs/udon_nodes.txt");
+    const test_nodes: std.Build.LazyPath = if (b.option([]const u8, "test-catalog", "Node catalog used by test binaries")) |path| .{ .cwd_relative = path } else b.path("test/catalog.txt");
     const wasm_mod = b.addModule("wasm", .{ .root_source_file = b.path("src/wasm/root.zig"), .target = target });
     const udon_mod = b.addModule("udon", .{ .root_source_file = b.path("src/udon/root.zig"), .target = target });
-    udon_mod.addAnonymousImport("udon_nodes", .{ .root_source_file = node_list });
+    udon_mod.addAnonymousImport("test_nodes", .{ .root_source_file = test_nodes });
     const translator_mod = b.addModule("translator", .{
         .root_source_file = b.path("src/translator/root.zig"),
         .target = target,
@@ -107,6 +107,9 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(exe);
     b.getInstallStep().dependOn(&b.addInstallBinFile(exe.getEmittedBin(), if (target.result.os.tag == .windows) "wasdon.exe" else "wasdon").step);
     b.installDirectory(.{ .source_dir = b.path("sdk"), .install_dir = .prefix, .install_subdir = "share/wasdon", .exclude_extensions = &.{".pyc"} });
+    inline for (.{ "NodeCatalog.csproj", "CompiledRegistries.cs", "SourceRegistries.cs", "Program.cs", "global.json", "packages.lock.json" }) |file| {
+        b.installFile("tools/node-catalog/" ++ file, "share/wasdon/node-catalog/" ++ file);
+    }
     const version_file = b.addWriteFiles().add("VERSION", b.fmt("{s}\n", .{version}));
     b.getInstallStep().dependOn(&b.addInstallFileWithDir(version_file, .prefix, "share/wasdon/VERSION").step);
     b.installDirectory(.{ .source_dir = b.path("skills"), .install_dir = .prefix, .install_subdir = "share/wasdon/skills" });

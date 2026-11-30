@@ -3,13 +3,8 @@
 ## 1. The error
 
 Assembling a translated program in a stock **Udon Assembly Program Asset**
-fails with
-
-```
-IndexOutOfRangeException: Address: '512' is larger than the UdonVM's heap size of '512'.
-```
-
-in the asset's "Assembly Error" box, and the UdonBehaviour has no program.
+can fail with an `IndexOutOfRangeException` if it needs a 513th slot. The Inspector shows
+an assembly error and the behaviour has no executable program.
 
 ## 2. Cause
 
