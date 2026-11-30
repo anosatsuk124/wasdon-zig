@@ -156,21 +156,27 @@ translated program keeps every function's locals in fixed heap slots. A
 second task running `schedule()` would overwrite the first one's. So the
 boot ends where the kernel stops being one sequential program.
 
-What going further would take, in increasing order of doubt:
+So today the kernel runs to its first context switch, and there is no
+shell. The way forward, in increasing order of doubt:
 
-- **One behaviour per task**, all sharing one `byte[]` as memory — the
-  same shape as the browser's one worker per task. Udon variables can hold
-  a reference to the same array.
-- **Suspending an event.** A task that switches away has to stop in the
-  middle of a call chain and continue later. Translated code keeps no
-  state outside the heap, so in principle the lowering could record a
-  resume address, end the event, and jump back in from a later one. It
-  does not do that today.
-- **User space.** `init` is a separate WebAssembly module which the host
-  compiles and instantiates when the kernel `exec`s it
-  (`wasm_load_executable`). An Udon program is fixed when it is assembled;
-  there is nothing to hand a new module to. A kernel that got this far
-  would end in "No working init found".
+- **Per-task execution state.** The Unity build already suspends and
+  resumes one flow of control: its example-only assembly pass ends the
+  `Boot`/`BootStep` events where the Udon operand stack is empty and
+  records where to continue (see above). Generalising that to one saved
+  state per task — locals, operand stack, resume address — with every task
+  sharing the same `byte[]` as linear memory gives the host a
+  `wasm_create_and_run_task`: it resumes whichever task the kernel's
+  scheduler picks. One behaviour per task, all referencing the same array,
+  is the same shape as the browser's one worker per task.
+- **User space translated ahead of time.** `init` (and BusyBox) are
+  separate WebAssembly modules which the browser host compiles when the
+  kernel `exec`s them (`wasm_load_executable`). An Udon program is fixed
+  when it is assembled, so they would be translated at build time and
+  shipped with the world; `exec` then selects and connects a translated
+  program instead of compiling one. Without this a kernel that got past
+  the task switch would end in "No working init found".
+- **A console.** Connect keyboard input to the `hvc0` console that already
+  prints, and a shell can run.
 - **Time.** Fifty million externs for the first phase of the boot is
   minutes of frames even when cut into pieces, if the Udon VM manages a
   few hundred thousand a second (an estimate; this has not been measured
