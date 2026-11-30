@@ -12,7 +12,8 @@ project downloads it itself, to a SHA-256.
 
 | What | How | Security exception |
 |---|---|---|
-| Version bumps: Zig in `mise.toml`, GitHub Actions, Cargo dependencies of the examples | Renovate (`renovate.json`): `minimumReleaseAge: "7 days"`; with `internalChecksFilter: "strict"` no PR is opened before then | `vulnerabilityAlerts` has `minimumReleaseAge: null`: a fix for a known advisory (GitHub alerts or OSV, `osvVulnerabilityAlerts`) gets a PR at once, labelled `security`. For a fix without an advisory, force the pending update from Renovate's Dependency Dashboard. |
+| Version bumps: GitHub Actions, Cargo dependencies of the examples | Dependabot version updates (`.github/dependabot.yml`) with `cooldown: default-days: 7` | Dependabot security updates (enabled for the repository) are not subject to the cooldown: a fix for a known advisory gets a PR at once. |
+| Version bumps: Zig in `mise.toml` | by hand (Dependabot has no mise ecosystem), following the steps below | link the advisory in the commit message |
 | The mise binary in CI | `jdx/mise-action` input `minimum_release_age: 7d` | Set the action's `version:` to the fixed release; an explicit version takes precedence. |
 | Tools mise resolves in CI (`latest`, `0.16`, …) | `MISE_MINIMUM_RELEASE_AGE=7d` in the workflow. Exact pins such as `zig = "0.16.0"` are not filtered; the bump that introduced them was. | `mise use <tool>@<version> --minimum-release-age 0s`, or an exact pin. |
 | Toolchains the language packs install (`wasdon language setup`) | Exact version and SHA-256 per platform in the pack manifest, plus the date the version was released; `wasdon language validate` rejects a pin released less than seven days ago (`docs/language-pack-manifest.md`, `[[tools]]`) | `security = "<advisory URL>"` on the tool skips the age check. |

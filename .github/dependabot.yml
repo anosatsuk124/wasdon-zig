@@ -1,0 +1,17 @@
+# Supply-chain policy (docs/supply-chain.md): version updates wait seven days after a
+# release (cooldown). Security updates for known advisories are not subject to the
+# cooldown and are opened at once (Dependabot security updates are enabled for the repo).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+  - package-ecosystem: cargo
+    directory: /            # the workspace of the Rust examples (Cargo.toml, Cargo.lock)
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7

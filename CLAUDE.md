@@ -19,7 +19,7 @@ Read the `docs/` specs before designing or changing any translation logic; the W
 - Size / executed-instruction table for every example: `zig build stats` (`-- --profile <example>` for an extern profile)
 - Regenerate the examples' Unity assets: `zig build unity` — refreshes the packaged .wasm binaries after example changes; `zig build test` checks them against fresh builds
 - There is no separate lint step; rely on `zig fmt` / the compiler.
-- Supply chain: adopt a new release of any tool, action, crate or pack toolchain only after it has been public for seven days, except a release that fixes a vulnerability (`docs/supply-chain.md`; Renovate and CI enforce it).
+- Supply chain: adopt a new release of any tool, action, crate or pack toolchain only after it has been public for seven days, except a release that fixes a vulnerability (`docs/supply-chain.md`; Dependabot and CI enforce it).
 
 ## Module layout
 
