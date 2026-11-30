@@ -4,18 +4,17 @@ Write VRChat world behaviours in freestanding Rust. The starter is a manually sy
 
 ## Install and build
 
-From your consumer directory with Wasdon 0.3.0 or later on PATH, run the following commands. Replace the first path with the location of this pack.
+Run these commands in the directory that will contain your world, using a Wasdon CLI with the bundled interface-2 Rust pack.
 
 ```sh
-wasdon language add /path/to/rust
 wasdon language setup rust
 wasdon init MyWorld --lang rust
 wasdon build MyWorld --json
 ```
 
-Setup reuses a complete Rust 1.94.0 toolchain when available. Otherwise it installs the minimal toolchain and `wasm32v1-none` target in Wasdon’s per-user toolchain directory. When rustup itself is missing, it downloads rustup 1.29.0 from the Rust distribution server and verifies the pinned host SHA-256. Rustup verifies the compiler and target component hashes. Bootstrap supports Apple Silicon and Intel macOS, ARM64 and x86-64 GNU/Linux, and ARM64 and x86-64 Windows. The pack was exercised on Apple Silicon macOS.
+Setup reuses a complete Rust 1.94.0 toolchain when available. Otherwise it installs the minimal toolchain and `wasm32v1-none` target in Wasdon’s per-user toolchain directory. When rustup 1.29.0 is unavailable, it downloads rustup 1.29.0 from the Rust distribution server and verifies the pinned host SHA-256. Rustup verifies the compiler and target component hashes. Bootstrap supports Apple Silicon and Intel macOS, ARM64 and x86-64 GNU/Linux, and ARM64 and x86-64 Windows. Cargo uses the rustc executable next to it in the selected toolchain, including when the user's default rustup toolchain differs.
 
-Edit `MyWorld/main.rs`. A project is an ordinary Cargo package: `Cargo.toml` declares a `cdylib` whose `[lib] path` is `main.rs`, depends on the generated `wasdon` crate in `bindings/`, and is built by `cargo build --target wasm32v1-none` — with `--release` for `wasdon build --profile release` (the default; size-optimized, LTO, aborting panics) and without it for `--profile debug`. Unity's Debug/Release setting on the program asset selects the same profile and rebuilds on save. Cargo's build cache lives in `MyWorld/.wasdon/cargo-target`. The generated `MyWorld/bindings/` crate contains the raw Wasm imports in `sys.rs`, nominal Rust types and their methods in `typed.rs`, and the Udon library in `mod.rs`, `fields.rs` and `cell_elements.rs`.
+Edit `MyWorld/main.rs`. A project is an ordinary Cargo package: `Cargo.toml` declares a `cdylib` whose `[lib] path` is `main.rs`, depends on the generated `wasdon` crate in `bindings/`, and is built by `cargo build --target wasm32v1-none` — with `--release` for `wasdon build --profile release` (the default; optimization level 3, LTO, aborting panics) and without it for `--profile debug`. Unity's Debug/Release setting on the program asset selects the same profile and rebuilds on save. Cargo's build cache lives in `MyWorld/.wasdon/cargo-target`. Wasdon renders bindings from the catalog and the pack's Mustache templates. The generated `MyWorld/bindings/` crate contains the raw Wasm imports in `sys.rs`, nominal Rust types and their methods in `typed.rs`, and the Udon library in `mod.rs`, `fields.rs` and `cell_elements.rs`.
 
 ### Using crates
 
@@ -39,8 +38,7 @@ This complete behaviour exposes a synchronized counter and a custom event.
 
 ```rust
 #![no_std]
-mod bindings;
-use bindings::*;
+use wasdon::*;
 
 behaviour! {
     sync "manual";
@@ -87,13 +85,13 @@ For example, the ABI program calls the managed two-result division operation thi
 
 ```rust
 let remainder = Cell::<i32>::new();
-let quotient = SystemMath::div_rem_system_int32_system_int32_system_int32_ref(
+let quotient = SystemMath::div_rem(
     31, 4, remainder.0,
 );
 log(concat(quotient.udon_text(), concat(text(","), remainder.value().udon_text())));
 ```
 
-The SDK 3.10.6 bindings cover 33,291 externs. Look up an import with `wasdon nodes search DivRem --lang rust` and its Rust method in `bindings/typed.rs`. Members use snake case with overload parameter types appended. Where names collide after conversion, the generator preserves the catalog spelling. Native scalar owners such as `SystemInt32` expose associated functions taking the value as their first argument. Advanced callers can use the unsafe raw functions in `bindings::sys`.
+The SDK 3.10.6 bindings cover 33,291 externs. Look up an import with `wasdon nodes search DivRem --lang rust` and its Rust method in `bindings/typed.rs`. The primary overload uses the snake-case member name (such as `div_rem` for i32), and other overloads append short parameter types (such as `div_rem_int64_int64_int64_ref`). Each generated member documents its managed signature and exact Udon node. Native scalar owners such as `SystemInt32` expose associated functions taking the value as their first argument. Advanced callers can use the unsafe raw functions in `wasdon::sys`.
 
 ## Runtime limits and verification
 
@@ -101,4 +99,4 @@ Keep managed handles in locals, parameters, returns and Udon fields. Their integ
 
 The runtime is single-threaded. Split expensive work across events. The Julia example exposes `Load`, `Step`, `Run`, `Read` and `SelfTest` and uses a fixed pixel buffer with no heap allocator. The ABI example exercises recursion, both widths of integer and floating-point arithmetic, cells, strings, fields, and custom events in both directions.
 
-Run `wasdon language conformance /path/to/rust --coverage all --json` to regenerate, compile and translate the full extern probe and execute the switch, ABI and Julia scenarios in the emulator. For Unity integration, open **Tools → Wasdon → Setup** after registering the pack in the consumer directory.
+Run `wasdon language conformance /path/to/rust --coverage all --json` to regenerate, compile and translate the full extern probe and execute the switch, ABI and Julia scenarios in the emulator. For Unity integration, open **Tools → Wasdon → Setup** in your Unity project.

@@ -10,15 +10,15 @@ pub const Transform = types.UnityEngineTransform;
 pub const String = types.SystemString;
 pub const ByteArray = types.SystemByteArray;
 pub const Mathf = types.UnityEngineMathf;
-pub const deltaTime = types.UnityEngineTime.get_deltaTime;
+pub const deltaTime = types.UnityEngineTime.getDeltaTime;
 
 /// Copy UTF-8 bytes into a managed string.
 pub inline fn str(text: []const u8) String {
     return String.fromRaw(sys.copyString(text.ptr, text.len));
 }
-pub const concat = String.concat_SystemString_SystemString;
-pub const intString = types.SystemInt32.toString_void;
-pub const floatString = types.SystemSingle.toString_void;
+pub const concat = String.concatStringString;
+pub const intString = types.SystemInt32.toString;
+pub const floatString = types.SystemSingle.toString;
 
 inline fn object(x: anytype) types.SystemObject {
     if (@typeInfo(@TypeOf(x)) == .@"enum") return x.asObject();
@@ -26,23 +26,23 @@ inline fn object(x: anytype) types.SystemObject {
 }
 /// Log UTF-8 text or any managed handle at the selected severity.
 pub inline fn log(x: anytype) void {
-    types.UnityEngineDebug.log_SystemObject(object(x));
+    types.UnityEngineDebug.log(object(x));
 }
 pub inline fn warn(x: anytype) void {
-    types.UnityEngineDebug.logWarning_SystemObject(object(x));
+    types.UnityEngineDebug.logWarning(object(x));
 }
 pub inline fn err(x: anytype) void {
-    types.UnityEngineDebug.logError_SystemObject(object(x));
+    types.UnityEngineDebug.logError(object(x));
 }
 
 /// Claim the GameObject for the local player before changing synced fields.
 pub inline fn takeOwnership(go: GameObject) void {
-    types.VRCSDKBaseNetworking.setOwner(types.VRCSDKBaseNetworking.get_LocalPlayer(), go);
+    types.VRCSDKBaseNetworking.setOwner(types.VRCSDKBaseNetworking.getLocalPlayer(), go);
 }
-pub const isOwner = types.VRCSDKBaseNetworking.isOwner_UnityEngineGameObject;
+pub const isOwner = types.VRCSDKBaseNetworking.isOwner;
 pub const requestSerialization = Self.requestSerialization;
 pub const sendCustomEvent = Self.sendCustomEvent;
-pub const sendCustomNetworkEvent = Self.sendCustomNetworkEvent_VRCUdonCommonInterfacesNetworkEventTarget_SystemString;
+pub const sendCustomNetworkEvent = Self.sendCustomNetworkEvent;
 pub const setProgramVariable = Self.setProgramVariable;
 pub const getProgramVariable = Self.getProgramVariable;
 

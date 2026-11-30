@@ -1,0 +1,9 @@
+# Compile just the generated raw imports for each coverage shard.
+[package]
+name = "wasdon-probe"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+path = "main.rs"
+crate-type = ["cdylib"]

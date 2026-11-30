@@ -79,7 +79,7 @@ behaviour! {
         fn Read() {
             let dest = data::get();
             let n = unsafe { K.side * K.side };
-            if Handle::is_valid(dest) && dest.get_Length() >= n {
+            if Handle::is_valid(dest) && dest.get_length() >= n {
                 copy_to_array(memory::get(), unsafe { &PIXELS[..n as usize] }, dest, 0);
             }
         }

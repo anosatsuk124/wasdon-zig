@@ -21,6 +21,15 @@ class Context:
         self.seen_functions = {n["symbol"] for n in catalog["nodes"] if n["kind"] == "extern"}
         self.owners = {}
         type_rows = {t["name"]: t for t in catalog["types"]}
+        # Some externs declare receivers and ref/out arrays without a Type_ node.
+        # Their port still identifies a concrete handle for the typed bindings.
+        for node in catalog["nodes"]:
+            if node["kind"] == "extern":
+                for port in node["params"]:
+                    if port["passing"] == "cell":
+                        type_rows.setdefault(port["type"] + "Array", {"passing": "handle", "element": port["type"]})
+                    elif port["role"] == "receiver" and port["passing"] == "handle":
+                        type_rows.setdefault(port["type"], {"passing": "handle"})
         owner_names = sorted(type_rows.keys() | {n["owner"] for n in catalog["nodes"] if n["kind"] == "extern"})
         native_names = set(self.keywords)
         for name in owner_names:

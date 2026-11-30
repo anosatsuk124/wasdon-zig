@@ -34,5 +34,5 @@ fn deserialize() callconv(.c) void {
 }
 fn joined() callconv(.c) void {
     const player = B.field("onPlayerJoinedPlayer").get();
-    if (player.isValid()) w.log(player.get_displayName());
+    if (player.isValid()) w.log(player.getDisplayName());
 }

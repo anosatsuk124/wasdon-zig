@@ -26,13 +26,13 @@ behaviour! {
             log(labelled("sum=", (1..=100).sum()));
             log(labelled("fib(20)=", fib(20)));
             let r = Cell::<i32>::new();
-            let q = SystemMath::div_rem_system_int32_system_int32_system_int32_ref(31, 4, r.0);
+            let q = SystemMath::div_rem(31, 4, r.0);
             log(concat(labelled("divrem=", q), labelled(",", r.value())));
             log(labelled("sqrt=", Mathf::round_to_int(Mathf::sqrt(1764.0))));
             log(labelled("len=", text("hello").get_length()));
             log(labelled("empty=", SystemString::is_null_or_empty(text("")) as i32));
             log(concat(text("i64="), (1_i64 << 40).udon_text()));
-            log(labelled("f64=", SystemConvert::to_int32_system_double(SystemMath::sqrt(2.0) * 1e6)));
+            log(labelled("f64=", SystemConvert::to_int32_double(SystemMath::sqrt(2.0) * 1e6)));
             log(labelled("count=", count::get()));
         }
         fn _interact() {

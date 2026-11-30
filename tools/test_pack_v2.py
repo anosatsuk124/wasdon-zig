@@ -96,6 +96,20 @@ class SchemaTest(unittest.TestCase):
 
 
 class ContextTest(unittest.TestCase):
+    def test_concrete_handles_without_type_nodes(self):
+        m = load(SDK / "packs/c/wasdon-language.toml")
+        nodes = [dict(kind="type", name="Type_SystemObject", ports=[]),
+                 dict(kind="type", name="Type_Widget", ports=[]),
+                 dict(kind="extern", name="Factory.__Try__WidgetRef__SystemVoid", ports=[
+                     dict(name="instance", type="Factory", direction="in", role="receiver", passing="handle", wasm="i32"),
+                     dict(name="value", type="Widget", direction="in", role="argument", passing="cell", wasm="i32")])]
+        ctx = Context(m, enrich(dict(nodes=nodes, sdkVersion="test"))).data
+        handles = {h["name"]: h for h in ctx["handles"]}
+        receiver, cell = handles["Factory"]["members"][0]["params"]
+        self.assertEqual(receiver["type"], "Factory")
+        self.assertEqual(cell["type"], "WidgetArray")
+        self.assertEqual(handles["WidgetArray"]["element"], "Widget")
+
     def test_abi(self):
         m = load(SDK / "packs/c/wasdon-language.toml")
         def port(name, type_name, role, passing):

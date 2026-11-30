@@ -1,0 +1,22 @@
+#![no_std]
+
+#[allow(dead_code, non_snake_case)]
+#[path = "bindings/sys.rs"]
+mod sys;
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! { core::arch::wasm32::unreachable() }
+
+#[no_mangle]
+pub extern "C" fn _start() {}
+{{#probe_chunks}}
+
+#[no_mangle]
+pub extern "C" fn Probe{{index}}() {
+    unsafe {
+{{#externs}}
+        sys::{{symbol}}({{zero_args}});
+{{/externs}}
+    }
+}
+{{/probe_chunks}}

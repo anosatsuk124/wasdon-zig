@@ -13,9 +13,8 @@ validate and complete the manifest with them, and `wasdon language validate`
 rejects anything they do not allow.
 
 Interface version 1 (an executable that answers JSON requests,
-`wasdon-language.json`) is deprecated. The host still loads CLI 0.2 packs,
-including the bundled Zig and Rust packs and the example packs during
-migration. A TOML manifest takes precedence if both files exist in a directory.
+`wasdon-language.json`) is deprecated. The host still loads CLI 0.2 packs.
+A TOML manifest takes precedence if both files exist in a directory.
 
 ## Layout
 
@@ -113,8 +112,8 @@ f64 = "f64"
 A handle port's type is its Udon type's handle type, or the `SystemObject`
 handle type when there is none (generic placeholders such as `T`). A cell
 port's type is the handle type of its array (`SystemInt32Array`), a generic
-port's is `SystemType`'s. The CLI decides these from the ABI; the pack only
-spells them.
+port's is `SystemType`'s. The CLI also provides handle types for concrete
+receivers and cell arrays that lack a corresponding `Type_` node.
 
 ### `[convert]` — moving values between Layer 2 and Layer 1
 

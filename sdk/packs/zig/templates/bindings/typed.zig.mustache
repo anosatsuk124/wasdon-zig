@@ -1,0 +1,25 @@
+const sys = @import("sys.zig");
+const abi = @import("abi.zig");
+const t = @This();
+
+{{#owners}}
+pub const {{type}} = {{#is_handle}}enum(i32) {
+    _,
+    pub const udonName = "{{name}}";
+    pub inline fn fromRaw(v: i32) @This() { return @enumFromInt(v); }
+    pub inline fn raw(v: @This()) i32 { return @intFromEnum(v); }
+    pub inline fn asObject(v: @This()) t.SystemObject { return v.cast(t.SystemObject); }
+    pub inline fn cast(v: @This(), comptime T: type) T { return @enumFromInt(v.raw()); }
+    pub inline fn isValid(v: @This()) bool { return sys.VRCSDKBaseUtilities_IsValid__SystemObject__SystemBoolean(v.raw()) != 0; }
+{{/is_handle}}{{^is_handle}}struct {
+{{/is_handle}}
+{{#members}}
+    /// {{signature}}
+    /// Udon node `{{udon_name}}`.
+    pub inline fn {{name}}({{> parameters}}) {{#result}}{{type}}{{/result}}{{^result}}void{{/result}} {
+        return {{value}};
+    }
+{{/members}}
+};
+
+{{/owners}}

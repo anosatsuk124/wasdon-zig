@@ -1,0 +1,4 @@
+pub const copyString = @extern(*const fn ([*]const u8, usize) callconv(.c) i32, .{ .library_name = "udon.static", .name = "SystemString.__Copy__SystemString__SystemString" });
+{{#externs}}
+pub const {{symbol}} = @extern(*const fn ({{#params}}{{raw_type}}{{^last}}, {{/last}}{{/params}}) callconv(.c) {{#result}}{{raw_type}}{{/result}}{{^result}}void{{/result}}, .{ .library_name = "wasdon.v1", .name = "{{name}}" });
+{{/externs}}

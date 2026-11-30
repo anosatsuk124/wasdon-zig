@@ -2,7 +2,7 @@
 fn probe() {
     let go = gameObject::get();
     let tr = go.get_transform();
-    let found = go.get_component_t(type_of(tr));
+    let found = go.get_component_generic(type_of(tr));
     if text("abc").get_length() == 3 { log("string OK"); }
     if UnityEngineObject::op_equality(found, tr.cast()) { log("generic OK"); }
 
@@ -11,9 +11,9 @@ fn probe() {
     tr.get_position_and_rotation(position.0, rotation.0);
     if position.value().get_x() == 2.0 && rotation.value().get_w() == 1.0 { log("multiple out OK"); }
 
-    let vector = UnityEngineVector3::ctor_system_single_system_single_system_single;
+    let vector = UnityEngineVector3::ctor_single_single_single;
     let hits = Cell::<UnityEngineRaycastHit>::new();
-    if UnityEnginePhysics::raycast_unity_engine_vector3_unity_engine_vector3_unity_engine_raycast_hit_ref(
+    if UnityEnginePhysics::raycast_vector3_vector3_raycast_hit_ref(
         vector(40.0, 0.0, 0.0), vector(0.0, 0.0, 1.0), hits.0,
     ) && hits.value().get_distance() == 4.5 { log("raycast OK"); }
 }

@@ -65,7 +65,7 @@ fn Run() callconv(.c) void {
 fn Read() callconv(.c) void {
     const target = B.field("data").get();
     const n = side * side;
-    if (target.isValid() and target.get_Length() >= n)
+    if (target.isValid() and target.getLength() >= n)
         w.copyToArray(B, pixels[0..@intCast(n)], target, 0);
 }
 
