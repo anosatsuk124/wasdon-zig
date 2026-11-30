@@ -46,30 +46,31 @@ in `sdk/packs/c` is a complete implementation.
 
 The [manifest contract](language-pack-manifest.md) defines the layout,
 template context, tool resolution and build steps. Use the two JSON Schemas
-and an actual context when writing a pack:
+and the pack's rendered context while writing its bindings:
 
 ```sh
 wasdon language new demo
 cd demo
-wasdon language context . --output context.json
-wasdon language bindings . --output /tmp/demo-bindings
-wasdon language validate .
-wasdon language conformance . --coverage all
+wasdon language schema --output .
+wasdon language info .
+wasdon language context . --output ../demo-context.json
+wasdon nodes names UnityEngineGameObject.__GetComponent__ --style snake --markdown
 ```
+
+Fill in the compiler and build step, then prove a hand-written program
+with `wasdon language conformance . --case abi`. The installed
+authoring skill includes the C manifest, binding and probe templates,
+and library header. Write any additional generator in the pack's language
+and invoke it as a manifest step.
 
 The host translates the built module with `--strict` and the declared
 metadata, checks the assembly and publishes `program.wasm`, `program.uasm`
 and optional `metadata.json` under their content hash. `build.json` records
 the latest successful result and the files Unity watches.
 
-### Deprecated interface 1
-
-Packs distributed for CLI 0.2 can keep their `wasdon-language.json` and
-executable protocol. The host runs the declared `doctor`, `setup`,
-`bindings` (generate, describe, probe) and `build` commands in the pack
-directory with `WASDON_SDK` and `WASDON_CLI`. Both stdin and stdout carry
-one JSON object with `interfaceVersion: 1`. The Rust, Zig and example packs
-continue to exercise this protocol during the migration.
+For compatibility the host also reads deprecated interface-1 packs
+distributed for CLI 0.2. A TOML manifest takes precedence over a legacy
+manifest in the same directory.
 
 ## The `wasdon.v1` ABI
 
@@ -131,7 +132,7 @@ in the CLI:
 | case | passes when |
 |---|---|
 | `release-age` | every interface-2 tool was `released` at least seven days ago or names the `security` advisory it fixes (`docs/supply-chain.md`); skipped for interface 1 |
-| `bindings` | generate writes files; describe maps every extern |
+| `bindings` | binding templates render files and `bindings.describe` renders a declaration for every extern in an interface-2 pack |
 | `template` | the starter builds and logs the manifest's lines |
 | `switch` | `switch-test`: owner toggles, a late joiner receives the synced state and `_onDeserialization` applies it, ownership moves and returns, `target` follows on both VMs |
 | `abi` | `conformance/abi` logs exactly `expected.json`'s 14 lines for `_start,_interact,_interact,Ping` (string handles, `ToString`, recursion, a cell, `f32`/`f64`/`i64` values, fields with setters, a synced bool, `SendCustomEvent` to itself) |
@@ -141,7 +142,8 @@ in the CLI:
 `wasdon language validate` runs `release-age`, `bindings`, `template`, `switch` (unless
 `test.switch` is false) and `abi`/`julia` when present. The reference
 programs in `sdk/conformance/reference/` are written against the bare ABI
-in Zig; `tools/test_sdk.py` keeps the skill's copies identical. The Julia
+in Zig. `tools/test_sdk.py` checks those copies and the C manifest,
+templates and library header shipped with the skill byte-for-byte. The Julia
 kernel is Q12 fixed point in `i32` with truncating division, so every
 language produces the same bytes; the reference executes 2,782,187 Udon
 instructions (639,576 EXTERNs) for `SelfTest` at `-OReleaseSmall`.
@@ -161,9 +163,7 @@ at `_start`. The integration suite builds it through local and ZIP registries.
 ## Bundled and example packs
 
 The CLI bundles Zig, Rust and C. The example packs provide C++, Swift, Go
-and Faust. The interface-1 implementations were originally developed from
-the released CLI and its authoring skill in isolated directories. The C
-pack now uses the declarative interface. Each pack's acceptance check is
+and Faust. Each pack's acceptance check is
 `wasdon language conformance --coverage all`. Releases prebuild every
 bundled pack's `bindings/` (`tools/release.py binary`). Example packs are
 registered with `wasdon language add examples/langpacks/<id>`.
