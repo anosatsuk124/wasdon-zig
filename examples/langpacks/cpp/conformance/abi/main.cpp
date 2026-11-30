@@ -19,13 +19,13 @@ void start() {
     number("sum=", sum);
     number("fib(20)=", fib(20));
     auto remainder = Cell<int>::make();
-    int q = SystemMath::divRem_SystemInt32_SystemInt32_SystemInt32Ref(31,4,remainder);
+    int q = SystemMath::divRem(31, 4, remainder);
     log(concat(concat(str("divrem="), toString(q)), concat(str(","), toString(remainder.value()))));
     number("sqrt=", Mathf::roundToInt(Mathf::sqrt(1764.f)));
-    number("len=", str("hello").get_Length());
+    number("len=", str("hello").getLength());
     number("empty=", int(String::isNullOrEmpty(str(""))));
     number("i64=", 1LL << 40);
-    number("f64=", SystemConvert::toInt32_SystemDouble(SystemMath::sqrt(2.) * 1e6));
+    number("f64=", SystemConvert::toInt32(SystemMath::sqrt(2.) * 1e6));
     number("count=", field::count());
 }
 void interact() {

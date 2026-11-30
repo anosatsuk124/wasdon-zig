@@ -1,0 +1,9 @@
+#pragma once
+namespace wasdon::sys {
+extern "C" {
+__attribute__((import_module("udon.static"), import_name("SystemString.__Copy__SystemString__SystemString"))) int copyString(const char*, int);
+{{#externs}}
+__attribute__((import_module("wasdon.v1"), import_name("{{name}}"))) {{#result}}{{raw_type}}{{/result}}{{^result}}void{{/result}} {{symbol}}({{#params}}{{raw_type}}{{^last}}, {{/last}}{{/params}});
+{{/externs}}
+}
+}
