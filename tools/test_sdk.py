@@ -55,6 +55,10 @@ def test(cli, root, packs, coverage):
         return json.loads(p.stdout) if "--json" in args else p.stdout
 
     assert call("version").strip()
+    help_text = call("--help")
+    for command, expected in [("language", {"schema", "info", "context"}), ("nodes", {"names"})]:
+        line = next(line for line in help_text.splitlines() if f"wasdon {command} <" in line)
+        assert expected <= set(line.split("<", 1)[1].split(">", 1)[0].split("|")), line
     doctor = call("doctor", "--json")
     assert doctor["sdkVersion"] and {s["name"] for s in call("skills", "list", "--json")["skills"]} >= {
         "wasdon-worlds", "wasdon-add-new-wasm-language"}
@@ -83,7 +87,8 @@ def test(cli, root, packs, coverage):
     consumer = root / "world workspace"
     consumer.mkdir()
     author = root / "fourth pack"
-    call("language", "new", "fourth", "--template", "text", "--output", author)
+    text_pack = call("language", "new", "fourth", "--template", "text", "--output", author, "--json")
+    assert "wasdon language validate ." in text_pack["nextSteps"]
     call("language", "validate", author, "--json")
     switch = call("language", "conformance", author, "--case", "switch", "--json")
     assert switch["cases"][0]["skipped"]
@@ -115,7 +120,10 @@ def test(cli, root, packs, coverage):
 
     # A new native pack's manifest and templates work before the author fills in the compiler.
     native = root / "native pack"
-    call("language", "new", "sixth", "--output", native)
+    created = call("language", "new", "sixth", "--output", native, "--json")
+    guidance = created["nextSteps"]
+    assert any("TODO(lang)-compiler" in step for step in guidance[:guidance.index("wasdon language doctor .")])
+    assert "wasdon language conformance . --case abi" in guidance
     assert not list(native.rglob("*.py"))
     assert (native / "templates/bindings/raw.mustache").is_file() and (native / "conformance/julia/wasdon.meta.json").is_file()
     assert (native / "wasdon-language.toml").read_text().startswith("#:schema ./wasdon-language.schema.json\n")
@@ -125,7 +133,33 @@ def test(cli, root, packs, coverage):
         assert (schemas / name).read_bytes() == (native / name).read_bytes()
         assert (schemas / name).read_bytes() == (ROOT / "sdk/packs/c" / name).read_bytes()
     assert "TODO(lang)" in call("language", "doctor", native, "--json")["missing"]
-    assert "TODO(lang)-compiler" in call("language", "validate", native, "--json", fail=True)
+    problem = json.loads(call("language", "validate", native, "--json", fail=True))["error"]
+    assert "toolchain unavailable" in problem and "TODO(lang)-compiler" in problem and "language setup" in problem
+
+    # The two inspection commands select the same externs, after naming overloads.
+    owners = ("--owner", "UnityEngineGameObject", "--owner", "UnityEngineComponent")
+    query = ".__gEtCoMpOnEnT__t"
+    expected = ["UnityEngineComponent.__GetComponent__T", "UnityEngineGameObject.__GetComponent__T"]
+    table = call("nodes", "names", query, *owners, "--json")["names"]
+    assert [row["node"] for row in table] == expected
+    markdown = call("nodes", "names", query, *owners, "--limit", "1", "--markdown").splitlines()
+    assert len(markdown) == 3 and expected[0] in markdown[-1]
+    preview = root / "preview.json"
+    args = ("language", "context", native, *owners, "--node", query)
+    call(*args, "--pretty", "--output", preview)
+    content = preview.read_text(encoding="utf-8")
+    assert content.startswith('{\n  "') and content == call(*args, "--pretty")
+    view = json.loads(content)
+    assert [e["name"] for e in view["externs"]] == expected
+    assert view["probe_chunks"] == [{"index": 0, "externs": view["externs"]}]
+    assert view["handles"] == view["owners"] and not view["events"]
+    for owner, row in zip(view["owners"], table, strict=True):
+        member, = owner["members"]
+        assert (owner["name"], member["name"], member["udon_name"]) == (row["owner"], row["member"], row["node"])
+    compact = call(*args, "--limit", "1")
+    assert len(compact.splitlines()) == 1 and json.loads(compact)["externs"] == view["externs"][:1]
+    for cmd in [("language", "context", native), ("nodes", "names")]:
+        assert "--limit must be positive" in call(*cmd, "--limit", "0", fail=True)
     with (native / "wasdon-language.toml").open("a", encoding="utf-8") as f:
         f.write("\n[unknown_table]\n")
     assert "$.unknown_table: unknown property" in call("language", "validate", native, fail=True)

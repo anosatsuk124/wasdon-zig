@@ -6,6 +6,7 @@ skills is here; the executable starts this script with itself as the first
 argument (`wasdon <command> …` -> `python host.py <exe> <command> …`).
 """
 import argparse
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -186,7 +187,10 @@ def build(core, pack, project, output, registry, profile="release"):
 
 
 def validate(core, pack):
-    """The quick check: template, switch and, when present, the reference programs."""
+    status = invoke(pack, "doctor")
+    if status.get("ready") is not True:
+        raise PackError(f"{pack.id} toolchain unavailable: {status.get('missing') or status}. "
+                        f"Run 'wasdon language setup .' from {pack.root}.")
     cases = ["release-age", "bindings", "template"]
     if pack.manifest["test"].get("switch", True):
         cases.append("switch")
@@ -213,9 +217,35 @@ def new_pack(sdk, ident, output, template):
     if template == "native":
         for folder in ("library", "tools", "templates/partials"):
             (dest / folder).mkdir(exist_ok=True)
+        next_steps = [
+            "In wasdon-language.toml, replace TODO(lang)-compiler and pin its version, released date and version check.",
+            "wasdon language doctor .",
+            "If tools are missing, run 'wasdon language setup .' and repeat the check.",
+            "Replace the TODO(lang) build step and write conformance/abi/ against the bare ABI.",
+            "wasdon language conformance . --case abi",
+        ]
+    else:
+        next_steps = ["wasdon language setup .", "wasdon language validate ."]
     for readme in dest.rglob("*.md"):
         readme.write_text(readme.read_text(encoding="utf-8").replace("{{id}}", ident), encoding="utf-8")
-    return dict(Pack(dest).info(), path=str(dest), template=template)
+    return dict(Pack(dest).info(), path=str(dest), template=template,
+                nextSteps=[f"Work in {dest}.", *next_steps])
+
+
+def inspect_context(core, pack, args):
+    if pack.manifest["interfaceVersion"] != 2:
+        raise PackError("language context requires an interface-2 TOML manifest")
+    ctx = declarative.context(pack, core, catalog)
+    data = ctx.data
+    if args.owner or args.node or args.limit is not None:
+        nodes = node_catalog.matching_externs(catalog(core), args.owner, args.node, args.limit)
+        data = ctx.inspection_view(nodes, args.owner if not args.node else ())
+    with (args.output.open("w", encoding="utf-8") if args.output else nullcontext(sys.stdout)) as stream:
+        json.dump(data, stream, indent=2 if args.pretty else None, separators=None if args.pretty else (",", ":"))
+        stream.write("\n")
+    if args.output:
+        return {"path": str(args.output.resolve())}
+    sys.exit(0)
 
 
 def doctor(core, sdk, registry):
@@ -251,6 +281,11 @@ def parser():
         cmd.add_argument("--registry", type=Path, help="directory containing the project language lock")
         return cmd
 
+    def extern_filters(cmd):
+        cmd.add_argument("--owner", action="append", default=[], metavar="TYPE",
+                         help="exact Udon owner type (repeat to include multiple owners)")
+        cmd.add_argument("--limit", type=int, metavar="N", help="maximum matching externs in catalog order")
+
     sub(commands, "doctor", "Report this installation, its packs, skills and the current project")
     skill_cmd = commands.add_parser("skills").add_subparsers(dest="action", required=True)
     sub(skill_cmd, "list", "List the agent skills bundled with this CLI")
@@ -279,6 +314,9 @@ def parser():
             p.add_argument("--output", type=Path, required=True)
         if name == "context":
             p.add_argument("--output", type=Path)
+            extern_filters(p)
+            p.add_argument("--node", default="", metavar="TEXT", help="substring of an extern node name (case-insensitive)")
+            p.add_argument("--pretty", action="store_true", help="indent the context JSON on stdout or in --output")
         if name == "conformance":
             p.add_argument("--case", action="append", choices=conformance.CASES,
                            help="run only these cases (repeatable); default: all")
@@ -312,6 +350,7 @@ def parser():
     events.add_argument("query", nargs="?", default="")
     names = sub(nodes, "names", "Table of Udon node names and readable member names in one naming style")
     names.add_argument("query", nargs="?", default="")
+    extern_filters(names)
     names.add_argument("--style", choices=("snake", "camel", "pascal"), default="snake")
     names.add_argument("--overloads", choices=("unique", "plain"), default="unique",
                        help="unique: one name per node (languages without overloading); plain: overloads share a name")
@@ -323,6 +362,8 @@ def dispatch(core, sdk, args):
     cwd = Path.cwd()
     start = project_dir(args.project) if args.command == "build" else cwd
     registry = args.registry.resolve() if getattr(args, "registry", None) else registry_root(start)
+    if getattr(args, "limit", None) is not None and args.limit <= 0:
+        raise PackError("--limit must be positive")
     if args.command == "doctor":
         return doctor(core, sdk, registry)
     if args.command == "skills":
@@ -343,17 +384,7 @@ def dispatch(core, sdk, args):
         if args.action == "info":
             return pack.info()
         if args.action == "context":
-            if pack.manifest["interfaceVersion"] != 2:
-                raise PackError("language context requires an interface-2 TOML manifest")
-            data = declarative.context(pack, core, catalog).data
-            if args.output:
-                with args.output.open("w", encoding="utf-8") as stream:
-                    json.dump(data, stream, separators=(",", ":"))
-                    stream.write("\n")
-                return {"path": str(args.output.resolve())}
-            json.dump(data, sys.stdout, separators=(",", ":"))
-            print()
-            sys.exit(0)
+            return inspect_context(core, pack, args)
         if args.action == "validate":
             return validate(core, pack)
         if args.action == "conformance":
@@ -387,9 +418,11 @@ def dispatch(core, sdk, args):
         return {"types": [t for t in data["types"] if args.query.lower() in t["name"].lower()]}
     if args.action == "names":
         data = catalog(core)
-        rows = [{"node": n["name"], "owner": n["owner"], "type": next((t["names"][args.style] for t in data["types"] if t["name"] == n["owner"]), n["owner"]),
+        nodes = node_catalog.matching_externs(data, args.owner, args.query, args.limit)
+        type_names = {t["name"]: t["names"][args.style] for t in data["types"]}
+        rows = [{"node": n["name"], "owner": n["owner"], "type": type_names.get(n["owner"], n["owner"]),
                  "member": n["names"][args.overloads][args.style], "signature": n["names"]["signature"]}
-                for n in data["nodes"] if n["kind"] == "extern" and args.query.lower() in n["name"].lower()]
+                for n in nodes]
         if args.markdown:
             lines = ["| Udon node | type | member | signature |", "|---|---|---|---|"]
             lines += [f"| `{r['node']}` | `{r['type']}` | `{r['member']}` | {r['signature']} |" for r in rows]
@@ -405,8 +438,6 @@ def dispatch(core, sdk, args):
         if not data["nodes"]:
             raise PackError(f"No node named {args.name!r}. Try wasdon nodes search.")
     else:
-        if args.limit <= 0:
-            raise PackError("--limit must be positive")
         data = catalog(core, args.query, args.limit)
     ident = args.lang
     config = project_dir(cwd) / PROJECT

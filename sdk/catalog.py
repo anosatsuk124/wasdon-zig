@@ -259,6 +259,15 @@ def full_catalog(core):
     return enrich(read(core, "", 0))
 
 
+def matching_externs(catalog, owners, query, limit):
+    """Select in catalog order, after enrichment has resolved overloads."""
+    owners = set(owners)
+    query = query.casefold()
+    matches = [n for n in catalog["nodes"] if n["kind"] == "extern"
+               and (not owners or n["owner"] in owners) and query in n["name"].casefold()]
+    return matches[:limit]
+
+
 def load(core, query="", limit=0):
     full = full_catalog(core)
     if not query and not limit:

@@ -86,6 +86,19 @@ class Context:
                   for i in range(0, len(externs), self.chunk)]
         return dict(externs=externs, probe_chunks=chunks)
 
+    def inspection_view(self, nodes, include_empty_owners):
+        """Keep the full projection's names and order in each inspection view."""
+        externs = [self.by_name[n["name"]] for n in nodes]
+        selected = {n["name"] for n in externs}
+        owners = {}
+        for owner in self.data["owners"]:
+            members = [m for m in owner["members"] if m["udon_name"] in selected]
+            if members or (not owner["members"] and owner["name"] in include_empty_owners):
+                owners[owner["name"]] = dict(owner, members=members)
+        handles = [owners[h["name"]] for h in self.data["handles"] if h["name"] in owners]
+        return dict(self.data, owners=list(owners.values()), handles=handles, events=[],
+                    **self.external_view(externs))
+
     def render(self, source, label, **data):
         return snippet(source, label, self.root).render(data)
 

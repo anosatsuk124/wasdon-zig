@@ -53,8 +53,8 @@ wasdon language new demo
 cd demo
 wasdon language schema --output .
 wasdon language info .
-wasdon language context . --output ../demo-context.json
-wasdon nodes names UnityEngineGameObject.__GetComponent__ --style snake --markdown
+wasdon language context . --owner UnityEngineGameObject --node __GetComponent__T --pretty
+wasdon nodes names GetComponent --owner UnityEngineGameObject --limit 3 --markdown
 ```
 
 Fill in the compiler and build step, then prove a hand-written program
@@ -122,8 +122,9 @@ number, until the name is unique within the owner in every style (a getter
 `get_Length` and a method `GetLength(Int32)` become `get_length` and
 `get_length_int32`). `signature` is the C#-like line for doc comments.
 Types carry the same three styles (`VRCPlayerApi` keeps its acronym in
-Pascal). `wasdon nodes names --style … [--overloads plain] [--markdown]`
-prints the table.
+Pascal). `wasdon nodes names [query] --style … [--overloads plain] [--markdown]`
+prints the table. Use `--owner TYPE` (repeatable, exact Udon name) and
+`--limit N` to read a sample in catalog order.
 
 Commands: `nodes search`, `nodes show`, `nodes types`, `nodes events`,
 `nodes catalog [--raw]`.
@@ -145,7 +146,10 @@ in the CLI:
 | `julia` | `conformance/julia` logs `julia 064x064 iter=032 fnv=0xb24c8a2f` and exports `Load`, `Step`, `Run`, `Read`, `SelfTest` |
 | `coverage` | probe programs, one per shard, call the sampled externs through the raw bindings; every one appears as an `EXTERN` in the translated program (`--coverage all` covers all 33,291) |
 
-`wasdon language validate` runs `release-age`, `bindings`, `template`, `switch` (unless
+`wasdon language validate` first checks toolchain readiness and reports
+any missing compiler or target before running cases. Run `wasdon language
+setup <pack>` to install pinned tools, then retry. Validation runs
+`release-age`, `bindings`, `template`, `switch` (unless
 `test.switch` is false) and `abi`/`julia` when present. The reference
 programs in `sdk/conformance/reference/` are written against the bare ABI
 in Zig. `tools/test_sdk.py` checks those copies and the C manifest,
@@ -158,8 +162,10 @@ instructions (639,576 EXTERNs) for `SelfTest` at `-OReleaseSmall`.
 
 `wasdon language new <id>` writes a native manifest, both editor schemas,
 sample raw, typed and probe templates, and the starter and conformance
-metadata. Fill in the `TODO(lang)` compiler, build command and source
-templates, then implement the three programs in the pack language.
+metadata. Its `nextSteps` output starts with the `TODO(lang)-compiler`
+pin and `wasdon language doctor .`, then the build step and a hand-written
+`conformance/abi/` program to prove with `wasdon language conformance .
+--case abi`.
 `wasdon language schema --output <dir>` refreshes the schema files.
 
 `--template text` creates a working external pack. Its Zig entry point

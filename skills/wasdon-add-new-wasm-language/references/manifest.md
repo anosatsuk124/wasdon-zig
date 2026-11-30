@@ -2,7 +2,7 @@
 
 Run `wasdon language new mylang` in an empty directory. It creates `mylang/` with the required manifest tables, schemas, sample templates, README and metadata. `wasdon language schema --output mylang` refreshes both JSON Schemas from the installed CLI. `wasdon language info mylang` loads the manifest and reports schema errors with the field path. The pack interface version is 2. The WASM import module remains `wasdon.v1`.
 
-For a runnable demonstration before choosing a compiler, `wasdon language new textdemo --template text` scaffolds a UTF-8 text project backed by Zig. Run `wasdon language validate textdemo` to see the tool lookup, bindings generation and starter build succeed together.
+For a runnable demonstration before choosing a compiler, `wasdon language new textdemo --template text` scaffolds a UTF-8 text project backed by Zig. Follow its printed next steps, `wasdon language setup textdemo` and `wasdon language validate textdemo`.
 
 ## Files and rendering order
 
@@ -178,7 +178,7 @@ Sections look up names through the context stack, so inside a member's `result`,
 
 ## Binding and probe context
 
-`wasdon language context . --output ../context.json` writes the full projection. The two roots to distinguish are raw `externs` and typed `owners[].members`. Optional fields below may be absent. Guard them with sections.
+`wasdon language context . --owner UnityEngineGameObject --node SetActive --pretty` shows the raw `externs` and typed `owners[].members` for one call. Repeat `--owner` to include several exact Udon type names. `--node` matches a case-insensitive substring of the full extern name. `--limit N` keeps the first N matching externs across those owners in catalog order. The CLI filters the already-resolved names, members, owner/handle rows and probe chunks. An owner-only lookup also finds handle types without members. Filtered output has an empty `events` list. Use `wasdon language context . --output ../context.json` for the full projection, including events. Optional fields below may be absent. Guard them with sections.
 
 | Scope | Fields |
 |---|---|

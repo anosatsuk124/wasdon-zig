@@ -7,8 +7,9 @@ wasdon language conformance . --coverage all --json
 
 The expectations are built into the CLI. A pack passes when every case
 passes. The JSON report names each case and includes an error for failures.
-`wasdon language validate .` runs release-age, bindings, template, the enabled
-switch test, and abi/julia when their directories exist.
+`wasdon language validate .` first checks toolchain readiness. Resolve a
+missing pin or target with `wasdon language setup .`. The cases are release-age,
+bindings, template, the enabled switch test, and abi/julia when their directories exist.
 
 | case | what it builds | passes when |
 |---|---|---|
