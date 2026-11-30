@@ -1,160 +1,127 @@
 ---
 name: wasdon-add-new-wasm-language
-description: Add a programming language to Wasdon (WebAssembly → VRChat Udon) as a language pack — toolchain setup, a generated -sys binding layer for all 33k Udon externs, typed handle wrappers, an idiomatic Udon library (events, synced fields, strings, networking) and a starter — using only this skill and the wasdon CLI, verified by `wasdon language conformance`. Use when someone wants to write VRChat worlds in a new language (Swift, Go, C++, Nim, Faust, AssemblyScript, …) or to rebuild an existing pack.
+description: Create or migrate a Wasdon interface-2 language pack for compiling a new language to WebAssembly and VRChat Udon. Use for pack authoring, including pinned tools, catalog bindings, a world library, and conformance.
 license: MIT
-compatibility: Needs the wasdon CLI 0.3.0 or newer (scripts/wasdon finds or installs it), Python 3.11+ (bundled with release CLIs) and the language's own compiler for wasm32.
+compatibility: Requires the wasdon CLI 0.3.0 or newer, or a development build with language schema and language context. The pack can install its own wasm32 compiler.
 metadata:
   repository: https://github.com/anosatsuk124/wasdon-zig
 ---
 
 # Add a WebAssembly language to Wasdon
 
-Wasdon translates a WebAssembly module into Udon Assembly for VRChat. A
-**language pack** teaches the `wasdon` CLI one language: how to install its
-compiler, how to generate bindings from the Udon node catalog, and how to
-build a project. Everything you need is in this skill and in the CLI; you do
-not need the Wasdon source repository.
+The deliverable is a directory containing `wasdon-language.toml`, Mustache templates and code in the pack's language. The CLI supplies the catalog, renderer, installer, emulator and test expectations. Write any generator or build helper the templates cannot express in the pack's own language. All reference paths below are relative to this skill.
 
-The work is mechanical. Follow the steps in order, run the command at the
-end of each step, and do not move on while it fails.
+## 1. Scaffold the pack
 
-## Step 0 — Find the CLI and read the contract
+Use `scripts/wasdon --where` to find the CLI or `scripts/wasdon --install` to install it. On Windows, use `scripts/wasdon.ps1 -Where` or `-Install`. Run the printed executable wherever the examples say `wasdon`. Choose an unused lowercase id in place of `mylang`. Start in an empty author workspace.
 
 ```sh
-scripts/wasdon --where          # path of the CLI; exits 3 if missing
-scripts/wasdon --install        # only if missing: GitHub release, SHA-256 verified
-wasdon version                  # must print 0.3.0 or newer
-wasdon doctor --json            # paths, bundled packs, Python
+wasdon language --help
+wasdon nodes --help
+wasdon language new mylang --output mylang
+cd mylang
+wasdon language schema --output .
+wasdon language info .                 # interfaceVersion = 2
 ```
 
-(`scripts/wasdon` lives next to this file. Below, `wasdon` means that CLI.)
+Set `displayName` and `version`. Keep the two local JSON Schemas as the header files for the manifest and the template data. The native scaffold marks substitutions with `TODO(lang)` and supplies metadata for three projects. It needs real source files and a compiler before it can pass validation. The [manifest reference](references/manifest.md) covers all tables, paths and defaults. The [worked C example](assets/reference/c-pack/) contains a finished manifest, all six templates and the public header.
 
-Read these references before writing code; they are short and exact:
+## 2. Pin the tools
 
-| File | What it fixes |
-|---|---|
-| [references/protocol.md](references/protocol.md) | pack layout, manifest, the four actions, JSON requests and replies |
-| [references/abi.md](references/abi.md) | how a module calls Udon (`wasdon.v1`), handles, strings, cells, fields, events, metadata, supported WASM |
-| [references/catalog.md](references/catalog.md) | the node catalog: `wasdon nodes catalog`, its JSON, the raw `udon_nodes.txt` rows |
-| [references/binding-layers.md](references/binding-layers.md) | what to generate (raw, typed) and write (library), naming rules, the probe |
-| [references/conformance.md](references/conformance.md) | the programs you must write and the exact output the CLI expects |
-| [references/languages.md](references/languages.md) | per-language import/export syntax, freestanding targets, toolchain sources |
-| [references/pitfalls.md](references/pitfalls.md) | failures others already hit, with fixes |
-
-## Step 1 — Scaffold
+Replace the scaffold's `compiler` entry. Declare each compiler, SDK manager or separately distributed linker/optimizer in resolution order. Record its exact version, upstream publication date (`released`), version check, and verified download per supported host or pinned install steps. Choose a release at least seven days old. Only a release fixing a vulnerability may waive the wait with `security` set to the advisory URL. Use the [language recipes](references/languages.md) for target flags and version checks.
 
 ```sh
-wasdon language new <id> --output ./<id>     # id: lowercase, e.g. swift, go, cpp
-cd <id>
+wasdon language conformance . --case release-age
+wasdon language setup .
+wasdon language doctor . --json       # ready = true, paths to the selected tools
 ```
 
-You get a working protocol implementation (`pack.py`, `wasdon_pack/` — do
-not edit) and files marked `TODO(lang)`:
+## 3. Prove the ABI by hand
 
-```
-wasdon-language.json   set displayName; keep commands and test
-lang/toolchain.py      doctor() / setup()
-lang/bindings.py       generate() / describe() / probe()
-lang/build.py          build()
-library/               your hand-written Udon library (Layer 3)
-template/              the starter project (wasdon.meta.json given)
-conformance/abi/       ABI test program   (wasdon.meta.json given)
-conformance/julia/     benchmark program  (wasdon.meta.json given)
-README.md              write the pack's user documentation here
-```
+Write `conformance/abi/` first. Port [abi.zig](assets/reference/abi.zig) to the new language using direct imports. It shows every symbol, WASM type and field import for the [14 expected log lines](references/conformance.md#abi-program-conformanceabi). Keep the scaffold's `conformance/abi/wasdon.meta.json`. Export `_start`, `_interact`, `Ping` and `Pong` as parameterless void functions. Import externs from `wasdon.v1`, UTF-8 string creation from `udon.static` and field accessors from `wasdon.field`. [ABI reference](references/abi.md)
 
-## Step 2 — Toolchain (`lang/toolchain.py`)
-
-Implement `doctor()` (detect, no side effects) and `setup()` (install a
-pinned version into `wasdon_pack.data_dir()`, verify SHA-256, no sudo).
-Prefer the freestanding/minimal-runtime flavour of the language
-(languages.md). Use `wasdon_pack.which(name, version=...)`, never a
-version-manager shim (pitfalls.md).
+Replace the placeholder `[build].steps` with the shortest compiler command that builds this one project from `{{project}}` into `{{out}}/program.wasm`. Select freestanding wasm32 and keep the event exports. For now the compiler only needs the hand-written source. The runner stages the project with the scaffold's placeholder bindings and runs the events through the emulator.
 
 ```sh
-wasdon language doctor .    # {"ready": true, ...}
-wasdon language setup .     # idempotent
+wasdon language conformance . --case abi --json
 ```
 
-## Step 3 — Prove the ABI by hand
+A pass proves the calling convention, metadata and linker flags before generating thousands of declarations. On a compiler or translator error, run the same compiler invocation directly in `conformance/abi/` and inspect the output with `wasdon inspect program.wasm --meta wasdon.meta.json`.
 
-Before generating anything, write the smallest module in your language that
-imports `UnityEngineDebug.__Log__SystemObject__SystemVoid` from `wasdon.v1`
-and `SystemString.__Copy__SystemString__SystemString` from `udon.static`
-(abi.md §3), exports `_start`, and logs `Hello from Wasdon`. Implement
-`lang/build.py` for it and put it in `template/` temporarily. It declares no
-fields, so move `template/wasdon.meta.json` aside until Step 6 (the
-translator rejects declared fields whose imports are missing). The
-scaffold's `generate()` writes nothing until Step 4, so the template case
-can run now:
+## 4. Describe the names and types
+
+Set `[names]` to the language's member/type styles, keyword escapes and overloading policy. Use `function` for module-wide wrappers. Fill all twelve scalar entries in `[types]` and the four raw native spellings in `[wasm]`. In `[convert]`, spell the raw call and conversions for numbers, booleans, handles and cells. Match these to the handle representation you will generate.
 
 ```sh
-wasdon language conformance . --case template
+wasdon nodes names UnityEngineGameObject.__GetComponent__ --style snake --overloads unique --markdown
+wasdon language context . --output ../context.json
 ```
 
-Fix the build until the CLI's translator accepts the module (abi.md §7 lists
-what it rejects; `wasdon inspect <wasm>` names the first problem).
-
-## Step 4 — Generate the raw and typed layers (`lang/bindings.py`)
-
-Implement `generate()`, `describe()` and `probe()` exactly as
-binding-layers.md specifies: one raw import per extern (all 33,291), one
-nominal handle type per Udon handle type, one typed member per extern.
-Then:
+The naming table gives the common catalog names. The context shows the actual names after escaping and the rendered expressions for *your* pack. The JSON is large. Inspect one entry each in `externs`, `handles` and `owners[].members`. Compare a cell with a generic argument before writing templates. If available, use `jq` to read those two members.
 
 ```sh
-wasdon language bindings . --output /tmp/<id>-bindings     # inspect the files
-wasdon language conformance . --case bindings --case coverage --coverage 2048
+jq '.owners[].members[] | select(.udon_name == "SystemMath.__DivRem__SystemInt32_SystemInt32_SystemInt32Ref__SystemInt32" or .udon_name == "UnityEngineComponent.__GetComponent__T") | {name, params, call, value}' ../context.json
 ```
 
-`coverage` builds probe programs that call the sampled externs through your
-raw layer and checks that every one reaches the assembly. Run `--coverage
-all` once at the end.
+See the [context field list](references/manifest.md#binding-and-probe-context) and [catalog guide](references/catalog.md).
 
-## Step 5 — Write the Udon library (`library/`, Layer 3)
+## 5. Render raw and typed bindings
 
-The idiomatic API users actually write against (binding-layers.md §3):
-logging, strings, events, fields (getters/setters and synced variables),
-networking, memory ↔ `byte[]` copies, cells for `ref`/`out`, type handles.
-Use the language's macro or code-generation facility for the declarative
-parts (behaviour/field/event definitions that also produce `__udon_meta`)
-when it has one. A project's `wasdon.meta.json` is passed to the translator
-with `--meta` and **replaces** embedded metadata, so once your library
-embeds `__udon_meta`, delete `wasdon.meta.json` from `template/` and the
-conformance projects (keep the same fields, types, defaults and sync).
-
-## Step 6 — Starter and conformance programs
-
-Write, in your language, against your library (conformance.md has the exact
-behaviour, a reference implementation in Zig, and the expected logs):
-
-- `template/` — the starter world behaviour: synced switch toggling a target.
-- `conformance/abi/` — exercises every ABI feature and prints 14 exact lines.
-- `conformance/julia/` — the integer Julia-set kernel with the gallery interface.
+Rename `templates/bindings/raw.mustache` and `typed.mustache` to real output filenames plus `.mustache`. Emit one raw import per `externs` row, a nominal handle per `handles` row, and a wrapper per `owners[].members` row. Share a signature partial with `[bindings].describe` so node search shows the declaration users can call. See [binding layers](references/binding-layers.md) and the [C templates](assets/reference/c-pack/templates/bindings/).
 
 ```sh
-wasdon language conformance . --coverage all     # every case must pass
+wasdon language bindings . --output ../mylang-bindings
+wasdon language conformance . --case bindings
 ```
 
-## Step 7 — Document, register, use
+Inspect the generated files. Check a void method, a scalar result and an overloaded instance method against the context. Include the generated package in the compiler command when the project first uses it.
 
-1. Write `README.md` in the pack: install, project layout, library API with
-   examples, how fields/events/sync are declared, limitations.
-2. Bump `version` in `wasdon-language.json` when behaviour changes.
-3. From a consumer directory: `wasdon language add <path-or-zip-url>`, then
-   `wasdon init MyWorld --lang <id>` and `wasdon build MyWorld --json`.
-   In Unity, Tools → Wasdon → Setup lists the pack.
+## 6. Write the public library and programs
 
-## Acceptance
+Create `library/`. Its contents are copied directly into each project's `bindings/`. Build the public string, log, field, event, ownership, memory-copy and cell helpers on the typed wrappers. Use the native language's macros, metadata-sidecar templates or a helper in that language to eliminate repeated declarations. [Layer 3 checklist](references/binding-layers.md#layer-3--library)
 
-Done means `wasdon language conformance . --coverage all --json` prints
-`"passed": true` with the six cases `bindings`, `template`, `switch`, `abi`,
-`julia`, `coverage`, and the pack's README documents the library. Report the
-`julia` case's `stats.SelfTest.instructions` and `check` numbers: they are
-the language's benchmark against the others.
+Move the ABI program onto this API and rerun its original test. Port the [starter](assets/reference/starter.zig) and [Julia kernel](assets/reference/julia.zig) into `template/` and `conformance/julia/` with the same fields, events and outputs. The [conformance reference](references/conformance.md) specifies their behavior. A project using embedded metadata should remove its scaffold sidecar once it supplies the equivalent declarations.
 
-## Related skills
+```sh
+wasdon language conformance . --case abi --case template --case switch --case julia
+```
 
-`wasdon-worlds` (same repository) covers using an installed pack to build a
-world. The `skills` CLI has no dependency field; install both with
-`npx skills add anosatsuk124/wasdon-zig --skill wasdon-worlds --skill wasdon-add-new-wasm-language`.
+## 7. Render the coverage probe
+
+Replace `templates/probe/main.mustache` with an entry-source template. Use `[probe].remove` to clear conflicting starter files in the staged project. Loop over `probe_chunks` to export one function per chunk, calling each raw `symbol` with `zero_args`. Export an empty `_start`. The CLI translates these calls and checks the assembly. [Worked probe](assets/reference/c-pack/templates/probe/main.c.mustache)
+
+```sh
+wasdon language conformance . --case coverage --coverage 128
+```
+
+## 8. Finish the build and verify a consumer
+
+Complete `[build]` for a normal project with multiple source files, release/debug flags, metadata and dependency tracking. Keep intermediate outputs under `{{out}}` or `{{project}}/.wasdon`. Put any native helper under `tools/` and invoke it as a step. Leave `metadata` unset for projects that may use embedded metadata or a sidecar. From the pack directory, create a sibling consumer workspace.
+
+```sh
+mkdir ../consumer
+cd ../consumer
+wasdon language add ../mylang
+wasdon init MyWorld --lang mylang
+wasdon nodes search GetComponent --lang mylang --limit 2
+wasdon build MyWorld --profile debug --json
+wasdon build MyWorld --profile release --json
+cd ../mylang
+```
+
+Check that the JSON names the WASM, checked assembly and dependencies, including imported sources outside the project. Read [pitfalls](references/pitfalls.md) for compiler, template and staging failures.
+
+## 9. Run acceptance
+
+```sh
+wasdon language validate .
+wasdon language conformance . --coverage all --json
+```
+
+Require `passed: true`, all seven case results, and `coverage.externs == coverage.of` in the coverage case. Keep `test.switch` enabled for languages that support the second event. Record the Julia case's `stats.SelfTest.instructions`, `stats.SelfTest.externs` and `check` numbers.
+
+## 10. Document the pack
+
+Write `README.md` with supported hosts, pinned tools and release sources, installation, project layout, a working library example, fields/events/sync, profiles, limitations and the full conformance command. Test its quick start in a fresh consumer directory with `wasdon language add <pack-path>`, `wasdon init MyWorld --lang mylang` and `wasdon build MyWorld`. Bump the manifest's pack version when publishing changed behavior. Local registrations track edits. A distributed ZIP contains the pack at its root or in one enclosing directory and is pinned by digest in the consumer's `wasdon.lock.json`.
+
+The companion `wasdon-worlds` skill covers building a VRChat world using the finished pack.
