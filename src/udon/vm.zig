@@ -464,14 +464,14 @@ pub const Vm = struct {
     }
 
     // ------------------------------------------------------------------
-    //  Typed heap access (the emulated GetHeapVariable<T> / SetHeapVariable<T>)
+    //  Typed heap access (`docs/udon_vm.md` §3)
     // ------------------------------------------------------------------
 
     pub fn get(self: *Vm, comptime T: type, idx: u32) Error!T {
         const v = self.heap[idx];
         if (T == Value) return v;
-        // A null reference read as a value type yields the type's default,
-        // as `UdonHeap.GetHeapVariable<T>` does.
+        // A null reference read as a value type yields the type's default
+        // (`docs/udon_vm.md` §3).
         const is_null = v == .null_;
         switch (T) {
             bool => if (v == .boolean) return v.boolean else if (is_null) return false,

@@ -131,8 +131,8 @@ pub fn isType(type_name: []const u8) bool {
 
 /// True iff a variable of this type may be initialized with `this`. The
 /// assembler accepts `this` for any reference type, but when the behaviour
-/// loads, `UdonBehaviour.ResolveUdonHeapReference` only knows these; any
-/// other type fails initialization (`docs/udon_specs.md` §4.6).
+/// loads, only these types resolve to the owning instance; any other type
+/// fails initialization (`docs/udon_specs.md` §4.6).
 pub fn isThisTarget(type_name: []const u8) bool {
     const targets = [_][]const u8{ "UnityEngineGameObject", "UnityEngineTransform", behaviour_type, "UnityEngineObject" };
     for (targets) |t| if (std.mem.eql(u8, type_name, t)) return true;

@@ -1,8 +1,8 @@
 //! Values held in the emulated Udon heap.
 //!
-//! The real heap stores one `StrongBox<T>` per slot and type-checks every
-//! typed read (`GetHeapVariable<T>`); the emulator keeps the same strictness
-//! by tagging each value with its .NET type and refusing mismatched reads.
+//! Each heap slot holds a typed value and enforces strict typed reads
+//! (`docs/udon_vm.md` §3); the emulator keeps the same strictness by tagging
+//! each value with its .NET type and refusing mismatched reads.
 
 const std = @import("std");
 

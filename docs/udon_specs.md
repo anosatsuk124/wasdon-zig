@@ -165,11 +165,9 @@ The meaning of `this` is determined by the declared type of the variable as foll
 | Any other type | **Fails when the behaviour loads** |
 
 The assembler accepts `this` on a variable of any reference type; the
-restriction is applied at run time by
-`UdonBehaviour.ResolveUdonHeapReference`, which knows `GameObject`,
+restriction is applied when the behaviour loads, where only `GameObject`,
 `Transform`, `UdonBehaviour` / `IUdonBehaviour` and `UnityEngine.Object`
-and logs "Unsupported GameObject/Component reference type" for anything
-else. In particular:
+resolve to the owning instance and other reference types fail to load. In particular:
 
 - `VRCUdonUdonBehaviour` is not in the node list — extern signatures name
   the behaviour `VRCUdonCommonInterfacesIUdonEventReceiver` — but the

@@ -45,10 +45,11 @@ contains `uint` heap indices.
 
 ### Time limit
 
-`UdonVM.MAX_VM_TIME_MS = 10000`. The check runs on `JUMP`, `JUMP_IF_FALSE`,
-`JUMP_INDIRECT` and `EXTERN` only, against a clock with ~100 ms resolution,
-per `Interpret()` call — that is, per event. Exceeding the limit halts the behaviour. Long computations must therefore be split across events (see the
-`pi` and `mandelbrot` examples).
+Execution is capped at 10,000 ms (10 seconds) per event. The check runs on
+`JUMP`, `JUMP_IF_FALSE`, `JUMP_INDIRECT` and `EXTERN` only, against a clock
+with ~100 ms resolution. Exceeding the limit halts the behaviour. Long
+computations must therefore be split across events (see the `pi` and
+`mandelbrot` examples).
 
 ## 3. Heap
 
@@ -197,7 +198,7 @@ they produce.
 | §6 | Parameters present and of the right kind; `JUMP` / `JUMP_IF_FALSE` targets are instruction boundaries or `0xFFFFFFFC`; values that flow through `COPY` into a `JUMP_INDIRECT` operand are instruction addresses; the program cannot run off its end. |
 | §6.2 | Stack discipline: `COPY` finds exactly two operands, `JUMP_IF_FALSE` exactly one `SystemBoolean`, `EXTERN` exactly its operands; nothing is left on the stack at a jump or a jump target. |
 | §7 | Every `EXTERN` names a node in the list; operand count matches the signature (plus one for an instance receiver); primitive argument and result types match the declared types of the operands. |
-| `docs/udon_vm.md` §3 | `COPY` and extern results never retype a primitive slot; heap size within `MAXIMUM_CAPACITY`. |
+| `docs/udon_vm.md` §3 | `COPY` and extern results never retype a primitive slot; heap size within the 1,048,576-slot ceiling. |
 
 It also reports the heap size the program needs.
 
