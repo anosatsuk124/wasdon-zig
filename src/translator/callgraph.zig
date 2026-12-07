@@ -45,7 +45,7 @@ pub const Info = struct {
     }
 };
 
-fn sameType(a: FuncType, b: FuncType) bool {
+pub fn sameFuncType(a: FuncType, b: FuncType) bool {
     return std.mem.eql(wasm.types.ValType, a.params, b.params) and std.mem.eql(wasm.types.ValType, a.results, b.results);
 }
 
@@ -71,10 +71,11 @@ const Builder = struct {
 
     fn collect(self: *Builder, body: []const Instruction) !void {
         for (body) |ins| switch (ins) {
+            .unreachable_, .return_, .br, .br_table => break,
             .call => |f| try self.edges.append(self.gpa, .{ .callee = f, .direct = true }),
             // An indirect call can reach any table entry of the same type.
             .call_indirect => |t| for (self.table_funcs) |f| {
-                if (sameType(self.typeOf(f), self.mod.types_[t])) try self.edges.append(self.gpa, .{ .callee = f, .direct = false });
+                if (sameFuncType(self.typeOf(f), self.mod.types_[t])) try self.edges.append(self.gpa, .{ .callee = f, .direct = false });
             },
             .block, .loop => |b| try self.collect(b.body),
             .if_ => |b| {
@@ -85,10 +86,6 @@ const Builder = struct {
         };
     }
 };
-
-pub fn sameFuncType(a: FuncType, b: FuncType) bool {
-    return sameType(a, b);
-}
 
 /// `table_funcs` lists the function indices placed in the function table by
 /// element segments.
@@ -158,18 +155,13 @@ pub fn analyze(gpa: std.mem.Allocator, mod: wasm.Module, num_imported: u32, tabl
                 continue;
             }
             if (low[v] == index[v]) {
-                var members: u32 = 0;
+                const cyclic = stack.items[stack.items.len - 1] != v;
                 while (true) {
                     const w = stack.pop().?;
                     on_stack[w] = false;
                     info.scc[w] = components;
-                    members += 1;
+                    if (cyclic) info.recursive[w] = true;
                     if (w == v) break;
-                }
-                if (members > 1) {
-                    for (info.scc, 0..) |c, f| if (c == components) {
-                        info.recursive[f] = true;
-                    };
                 }
                 components += 1;
             }
@@ -248,4 +240,37 @@ test "call_indirect reaches table functions of the same type only" {
     defer info.deinit(testing.allocator);
     try testing.expect(info.recursive[0]);
     try testing.expect(!info.recursive[1]);
+}
+
+test "unassigned nodes are not marked recursive when an earlier SCC is cyclic" {
+    // f0 <-> f1 form SCC 0 (size 2), while f2..f5 have not been visited yet
+    // when SCC 0 is popped. Uninitialized scc[] slots must not falsely mark
+    // f2..f5 recursive.
+    var codes: [6]wasm.module.Code = undefined;
+    var funcs: [6]u32 = undefined;
+    const mod = moduleWithBodies(&.{
+        &.{.{ .call = 1 }},
+        &.{.{ .call = 0 }},
+        &.{.{ .call = 3 }},
+        &.{.{ .call = 4 }},
+        &.{.{ .call = 5 }},
+        &.{},
+    }, &codes, &funcs, &void_type);
+    var info = try analyze(testing.allocator, mod, 0, &.{});
+    defer info.deinit(testing.allocator);
+    try testing.expect(info.recursive[0] and info.recursive[1]);
+    for (2..6) |f| try testing.expect(!info.recursive[f]);
+}
+
+test "calls after an unconditional transfer do not create edges" {
+    var codes: [2]wasm.module.Code = undefined;
+    var funcs: [2]u32 = undefined;
+    const mod = moduleWithBodies(&.{
+        &.{ .return_, .{ .call = 0 }, .{ .call = 1 } },
+        &.{},
+    }, &codes, &funcs, &void_type);
+    var info = try analyze(testing.allocator, mod, 0, &.{});
+    defer info.deinit(testing.allocator);
+    try testing.expect(!info.recursive[0]);
+    try testing.expectEqual(@as(usize, 0), info.callees(0).len);
 }

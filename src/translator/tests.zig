@@ -606,6 +606,31 @@ fn runBody(a: std.mem.Allocator, body: []const I, locals: []const wasm.module.Lo
     return p;
 }
 
+test "memory immediates use 33-bit addresses and unused or truncated reads still trap" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const m = wasm.instruction.MemArg{ .@"align" = 0, .offset = 1 };
+    const z = wasm.instruction.MemArg{ .@"align" = 0, .offset = 0 };
+    const big = wasm.instruction.MemArg{ .@"align" = 0, .offset = 0x8000_0000 };
+    const bodies = [_][]const I{
+        &.{ .{ .i32_const = -1 }, .{ .i64_load = m }, .i32_wrap_i64, .{ .global_set = 1 } },
+        &.{ .{ .i32_const = 0 }, .{ .i32_load8_u = big }, .drop },
+        &.{ .{ .global_get = 0 }, .{ .i64_load = m }, .i32_wrap_i64, .{ .global_set = 1 } },
+        &.{ .{ .global_get = 0 }, .{ .i32_const = 1 }, .{ .i32_store8 = m } },
+        &.{ .{ .global_get = 0 }, .{ .i32_load8_u = m }, .drop },
+        &.{ .{ .i32_const = 65532 }, .{ .i64_load = z }, .drop },
+        &.{ .{ .i32_const = 3 }, .{ .i32_const = 65532 }, .{ .i64_load = z }, .{ .i64_store32 = z } },
+        &.{ .{ .i32_const = 65532 }, .{ .i64_load = z }, .{ .i64_const = 5 }, .{ .i32_const = 0 }, .select, .drop },
+        &.{.{ .block = .{ .bt = .empty, .body = &.{ .{ .i32_const = 65532 }, .{ .i64_load = z }, .{ .br = 0 } } } }},
+    };
+    for (bodies) |body| {
+        var p = try load(try simpleModule(arena.allocator(), &.{ .i32, .i32 }, &.{}, body), null);
+        defer p.deinit();
+        _ = p.vm.setVar("__G__g0", .{ .int32 = -1 });
+        try testing.expectError(error.UdonFault, p.vm.runEvent("run"));
+    }
+}
+
 test "loads and stores of every width round-trip at unaligned addresses" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1620,6 +1645,82 @@ test "recursion keeps operands and locals live across the call" {
     }
     // Every level that has its own slots saves that much work.
     try testing.expect(externs[1] < externs[0] and externs[2] < externs[1]);
+}
+
+test "a signature mismatch traps even when the table function is reachable directly" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    // Two indirect signatures occur. The first call passes the wrong
+    // signature for slot 1, which holds the separately reachable function 1.
+    const mod = try callModule(arena.allocator(), &.{
+        .{ .ty = void_type, .body = &.{
+            .{ .i32_const = 5 },     .{ .call = 1 },          .drop,
+            .{ .global_get = 3 },    .{ .call_indirect = 0 }, .{ .i32_const = 99 },
+            .{ .global_set = 0 },    .{ .i32_const = 4 },     .{ .global_get = 3 },
+            .{ .call_indirect = 1 }, .drop,
+        } },
+        .{ .ty = i_i, .body = &.{.{ .local_get = 0 }} },
+        .{ .ty = void_type, .body = &.{} },
+    }, &.{ 1, 2 }, null);
+    var p = try load(mod, null);
+    defer p.deinit();
+    _ = p.vm.setVar("__G__g3", .{ .int32 = 1 });
+    _ = try p.vm.runEvent("run");
+    try testing.expectEqual(Value{ .int32 = 0 }, p.global("__G__g0"));
+    try testing.expect(std.mem.indexOf(u8, try p.vm.logText(), "WebAssembly trap") != null);
+}
+
+test "single-signature indirect call traps on mismatched table entry" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const mod = try callModule(arena.allocator(), &.{
+        .{ .ty = void_type, .body = &.{
+            .{ .i32_const = 5 },  .{ .call = 1 },          .drop,
+            .{ .global_get = 3 }, .{ .call_indirect = 0 }, .{ .i32_const = 99 },
+            .{ .global_set = 0 },
+        } },
+        .{ .ty = i_i, .body = &.{.{ .local_get = 0 }} },
+        .{ .ty = void_type, .body = &.{} },
+    }, &.{ 1, 2 }, null);
+    var p = try load(mod, null);
+    defer p.deinit();
+    _ = p.vm.setVar("__G__g3", .{ .int32 = 1 });
+    _ = try p.vm.runEvent("run");
+    try testing.expectEqual(Value{ .int32 = 0 }, p.global("__G__g0"));
+    try testing.expect(std.mem.indexOf(u8, try p.vm.logText(), "WebAssembly trap") != null);
+}
+
+test "an import field can export the existing memory symbol" {
+    const mod: wasm.Module = .{
+        .types_ = &.{ .{ .params = &.{}, .results = &.{.i32} }, void_type },
+        .funcs = &.{1},
+        .imports = &.{.{ .module = "fields", .name = "bytes", .desc = .{ .func = 0 } }},
+        .exports = &.{.{ .name = "run", .desc = .{ .func = 1 } }},
+        .codes = &.{.{ .locals = &.{}, .body = &.{ .{ .call = 0 }, .drop } }},
+        .memories = &.{.{ .min = 1, .max = 1 }},
+    };
+    const meta = wasm.UdonMeta{ .version = 1, .fields = &.{.{
+        .key = "bytes",
+        .udon_name = "__G__memory",
+        .type_name = "SystemByteArray",
+        .is_export = true,
+        .source = .{ .kind = .import, .module = "fields", .name = "bytes" },
+    }} };
+    var p = try load(mod, meta);
+    defer p.deinit();
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, p.text, ".export __G__memory\n"));
+
+    // Aliasing with a different CLR type is rejected.
+    const bad_meta = wasm.UdonMeta{ .version = 1, .fields = &.{.{
+        .key = "bytes",
+        .udon_name = "__G__memory",
+        .type_name = "SystemInt32",
+        .is_export = true,
+        .source = .{ .kind = .import, .module = "fields", .name = "bytes" },
+    }} };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try testing.expectError(error.Invalid, translate_.translate(testing.allocator, mod, bad_meta, &out.writer, .{}));
 }
 
 test "recursion: a local read before the call but used after it survives" {

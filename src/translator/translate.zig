@@ -184,6 +184,7 @@ pub const Func = struct {
     bool_locals: []bool = &.{},
     byte_locals: []bool = &.{},
     trampoline: Label = 0,
+    dispatch_id: ?u32 = null,
 };
 
 pub const Global = struct { sym: Sym, ty: ValType };
@@ -244,6 +245,8 @@ pub const Translator = struct {
     ind_args: std.AutoHashMapUnmanaged(struct { u32, ValType }, Sym) = .empty,
     ind_ra: ?Sym = null,
     table_sym: ?Sym = null,
+    dispatch_ids: []?u32 = &.{},
+    dispatch_expected: ?Sym = null,
     halt_rac: ?Sym = null,
     rac_count: u32 = 0,
     /// Recursion frames: column *k* holds the *k*-th saved slot of every
@@ -366,6 +369,7 @@ pub const Translator = struct {
         self.cg = callgraph.analyze(self.arena(), self.mod, self.num_imported_funcs, self.table_funcs) catch return error.OutOfMemory;
         try self.collectEvents();
         try self.markReachable();
+        try self.planDispatch();
         try self.declareMemory();
         try self.declareGlobals();
         try self.declareFields();
@@ -459,11 +463,15 @@ pub const Translator = struct {
             for (e.init, 0..) |f, k| {
                 if (f >= self.funcs.len) return self.fail(error.Invalid, "element segment names function {d}, which does not exist", .{f});
                 slots.items[off + k] = f;
-                if (!self.funcs[f].in_table) {
-                    self.funcs[f].in_table = true;
-                    try list.append(a, f);
-                }
             }
+        }
+        // Active segments initialize in order. An overwritten element can
+        // no longer be an indirect target.
+        for (slots.items) |slot| {
+            const f = slot orelse continue;
+            if (self.funcs[f].in_table) continue;
+            self.funcs[f].in_table = true;
+            try list.append(a, f);
         }
         self.table = slots.items;
         self.table_funcs = list.items;
@@ -533,6 +541,45 @@ pub const Translator = struct {
                 if (!self.funcs[e.callee].reachable) try work.append(a, e.callee);
             }
         }
+    }
+
+    /// Canonicalize the signatures of reachable indirect sites once. If
+    /// every site expects the same type, incompatible slots can point at
+    /// the trap directly. Otherwise each trampoline checks the caller's
+    /// type before reading its arguments. Storage stays linear in table
+    /// size even for very sparse tables with many distinct signatures.
+    fn planDispatch(self: *Translator) Error!void {
+        const a = self.arena();
+        self.dispatch_ids = try a.alloc(?u32, self.mod.types_.len);
+        @memset(self.dispatch_ids, null);
+        const used = try a.alloc(bool, self.mod.types_.len);
+        @memset(used, false);
+        for (self.mod.codes, self.funcs[self.num_imported_funcs..]) |code, f| if (f.reachable) {
+            wasm.instruction.forEach(code.body, used, struct {
+                fn visit(types: []bool, ins: wasm.Instruction) void {
+                    if (ins == .call_indirect and ins.call_indirect < types.len) types[ins.call_indirect] = true;
+                }
+            }.visit);
+        };
+        var canonical: std.ArrayList(u32) = .empty;
+        for (used, 0..) |seen, i| if (seen) {
+            const id = for (canonical.items) |k| {
+                if (callgraph.sameFuncType(self.mod.types_[k], self.mod.types_[i])) break k;
+            } else new: {
+                try canonical.append(a, @intCast(i));
+                break :new @as(u32, @intCast(i));
+            };
+            self.dispatch_ids[i] = id;
+        };
+        for (self.table_funcs) |index| {
+            const f = &self.funcs[index];
+            for (canonical.items) |k| if (callgraph.sameFuncType(f.ty, self.mod.types_[k])) {
+                f.dispatch_id = k;
+                break;
+            };
+        }
+        if (canonical.items.len > 1)
+            self.dispatch_expected = try self.a.declare(.{ .name = "__ind_type", .type_name = "SystemInt32", .init = .{ .int32 = 0 } });
     }
 
     fn planFunctions(self: *Translator) Error!void {
@@ -793,7 +840,18 @@ pub const Translator = struct {
                     try self.applyFieldAttributes(&v, f);
                     // A field may name the linear memory itself, which lets
                     // WASM code hand the byte[] to externs.
-                    const sym = self.a.find(v.name) orelse try self.declareUnique(v);
+                    const sym = if (self.a.find(v.name)) |existing| alias: {
+                        const target = &self.a.vars.items[existing];
+                        if (!std.mem.eql(u8, target.type_name, v.type_name))
+                            return self.fail(error.Invalid, "field '{s}' aliases {s} with a different type", .{ f.key, target.name });
+                        target.is_export = target.is_export or v.is_export;
+                        if (v.sync) |mode| {
+                            if (target.sync != null and target.sync.? != mode)
+                                return self.fail(error.Invalid, "field '{s}' aliases {s} with a conflicting sync mode", .{ f.key, target.name });
+                            target.sync = mode;
+                        }
+                        break :alias existing;
+                    } else try self.declareUnique(v);
                     if (getter) |g| try self.field_access.put(a, g, .{ .sym = sym, .type_name = v.type_name, .is_setter = false });
                     if (setter) |s| try self.field_access.put(a, s, .{ .sym = sym, .type_name = v.type_name, .is_setter = true });
                 },
@@ -1096,12 +1154,17 @@ pub const Translator = struct {
     /// the function's own parameters and fall into its body.
     fn emitTrampolines(self: *Translator) Error!void {
         if (self.table_sym == null) return;
+        const ok = if (self.dispatch_expected != null) try self.a.declare(.{ .name = "__ind_type_ok", .type_name = "SystemBoolean" }) else null;
         for (self.table_funcs) |fi| {
             const f = &self.funcs[fi];
             if (f.import != null) return self.fail(error.Unsupported, "imported function '{s}' is in the function table", .{f.name});
-            if (!f.reachable) continue;
+            if (!f.reachable or f.dispatch_id == null) continue;
             f.trampoline = try self.a.newLabel();
             self.a.bind(f.trampoline);
+            if (self.dispatch_expected) |expected| {
+                try self.a.call("SystemInt32.__op_Equality__SystemInt32_SystemInt32__SystemBoolean", &.{ expected, try self.constI32(@intCast(f.dispatch_id.?)), ok.? });
+                try self.a.jumpIfFalse(ok.?, try self.trapLabel());
+            }
             for (f.ty.params, 0..) |ty, k| try self.a.copy(try self.indArg(@intCast(k), ty), f.locals[k]);
             try self.a.copy(try self.indRa(), f.ra);
             try self.a.jump(f.entry);
@@ -1232,7 +1295,7 @@ pub const Translator = struct {
             const labels = try self.arena().alloc(Label, self.table.len);
             for (labels, self.table) |*l, slot| {
                 const f = if (slot) |fi| &self.funcs[fi] else null;
-                l.* = if (f != null and f.?.reachable and f.?.import == null) f.?.trampoline else try self.trapLabel();
+                l.* = if (f != null and f.?.reachable and f.?.import == null and f.?.dispatch_id != null) f.?.trampoline else try self.trapLabel();
             }
             const src = try a.declare(.{ .name = "__table_b64", .type_name = "SystemString", .init = .{ .address_table = labels } });
             const raw = try a.declare(.{ .name = "__table_bytes", .type_name = "SystemByteArray" });
@@ -1326,7 +1389,7 @@ pub const Translator = struct {
         const a = &self.a;
         if (self.trap_label) |l| {
             a.bind(l);
-            const msg = try a.declare(.{ .name = "__trap_msg", .type_name = "SystemString", .init = .{ .string = "wasdon: WebAssembly trap (unreachable executed or null function reference)" } });
+            const msg = try a.declare(.{ .name = "__trap_msg", .type_name = "SystemString", .init = .{ .string = "wasdon: WebAssembly trap (unreachable executed or invalid function reference)" } });
             try a.call("UnityEngineDebug.__LogError__SystemObject__SystemVoid", &.{msg});
             try a.jump(halt);
         }

@@ -185,6 +185,12 @@ any Udon type, in both directions, at any time.
 If `name` matches an imported WASM *global* instead of a function, the
 field describes that global.
 
+If `udonName` names an already-declared translator variable (for example,
+`__G__memory` to expose linear memory as a `SystemByteArray` handle), the
+translator checks that the CLR type matches the existing variable and unions
+the field's `export` (and compatible `sync`) attributes onto that declaration
+rather than ignoring them.
+
 #### `symbol` — a variable in linear memory
 
 ```json

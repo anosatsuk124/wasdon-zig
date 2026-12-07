@@ -149,9 +149,16 @@ that was just computed retargets the computation to the register.
 - Each table function has a **trampoline** that copies `__ia*` into its own
   parameter slots and `__ind_RA` into its `__{fn}_RA__`, then jumps to its
   entry. Table functions always use `indirect` mode.
-- Empty table slots hold the address of the trap routine. An out-of-range
-  index raises a .NET exception in the lookup. Signature mismatch is **not**
-  checked at run time.
+- Empty table slots and slots whose function does not match any reachable
+  `call_indirect` signature hold the address of the trap routine. An
+  out-of-range index raises a .NET exception in the lookup.
+- Reachable `call_indirect` signatures are canonicalized structurally. When
+  all reachable indirect call sites expect the same signature, mismatched
+  table entries point straight at the trap routine with zero runtime
+  overhead. When multiple signatures are used, the caller copies its
+  expected canonical signature id into `__ind_type` (`SystemInt32`) and each
+  trampoline checks it against the target's id before copying arguments,
+  jumping to the trap routine on mismatch.
 
 The table, trampolines and shared slots are only emitted if some reachable
 function performs an indirect call.

@@ -87,6 +87,7 @@ const Entry = struct {
     /// kind) and the offset still to be added to it.
     load: ?*const Load = null,
     base: Kind = .konst,
+    base_nonneg: bool = false,
     offset: u32 = 0,
 
     const Kind = enum {
@@ -115,8 +116,8 @@ const Entry = struct {
     fn address(e: Entry) Entry {
         return switch (e.base) {
             .konst => .{ .ty = .i32, .kind = .konst, .bits = e.bits },
-            .local => .{ .ty = .i32, .kind = .local, .sym = e.sym, .local = e.local },
-            else => .{ .ty = .i32, .kind = e.base, .sym = e.sym, .owned = e.owned, .pool = e.pool },
+            .local => .{ .ty = .i32, .kind = .local, .sym = e.sym, .local = e.local, .nonneg = e.base_nonneg },
+            else => .{ .ty = .i32, .kind = e.base, .sym = e.sym, .owned = e.owned, .pool = e.pool, .nonneg = e.base_nonneg },
         };
     }
 
@@ -919,9 +920,15 @@ const Lowerer = struct {
         return &self.ctrl.items[self.ctrl.items.len - 1 - depth];
     }
 
+    fn flushDiscardedLoads(self: *Lowerer, keep: usize) Error!void {
+        const limit = self.stack.items.len - @min(keep, self.stack.items.len);
+        for (self.stack.items[0..limit]) |*e| if (e.kind == .mem) try self.loadNow(e);
+    }
+
     fn lowerBr(self: *Lowerer, depth: u32) Error!void {
         const c = try self.frameAt(depth);
         if (c.kind == .func) return self.emitReturn();
+        try self.flushDiscardedLoads(if (c.kind == .loop) 0 else c.types.len);
         if (c.kind != .loop) try self.moveResults(c) else c.targeted = true;
         try self.a.jump(c.label);
     }
@@ -975,6 +982,7 @@ const Lowerer = struct {
         // branches carry are made ready before the paths part (see
         // `lowerBrIf`).
         const carried = if (default.kind == .func) self.f.ty.results.len else arity;
+        try self.flushDiscardedLoads(carried);
         for (self.stack.items[self.stack.items.len - carried ..]) |*e| _ = try self.operand(e);
 
         // Values a taken branch carries go to every distinct target's join
@@ -1083,6 +1091,7 @@ const Lowerer = struct {
     /// Return, consuming the results.
     fn emitReturn(self: *Lowerer) Error!void {
         const types = self.f.ty.results;
+        try self.flushDiscardedLoads(types.len);
         if (types.len > 1) return self.copyReturn();
         if (types.len == 1) try self.store(try self.pop(), try self.t.retSym(0, types[0]));
         try self.jumpBack();
@@ -1130,7 +1139,11 @@ const Lowerer = struct {
                 self.forgetDerived();
             },
 
-            .drop => try self.release(try self.pop()),
+            .drop => {
+                var e = try self.pop();
+                if (e.kind == .mem) try self.loadNow(&e);
+                try self.release(e);
+            },
             .select => try self.lowerSelect(),
 
             .local_get => |i| if (self.isBoolLocal(i)) {
@@ -1792,7 +1805,10 @@ const Lowerer = struct {
         var v2 = try self.pop();
         var v1 = try self.pop();
         if (c.kind == .konst) {
-            try self.release(if (c.bits != 0) v2 else v1);
+            // Both operands of a select evaluate, including trapping loads.
+            const discarded = if (c.bits != 0) &v2 else &v1;
+            if (discarded.kind == .mem) try self.loadNow(discarded);
+            try self.release(discarded.*);
             return self.push(if (c.bits != 0) v1 else v2);
         }
         const ty = v1.ty;
@@ -1846,13 +1862,23 @@ const Lowerer = struct {
 
     /// Replace the address entry by one for `address + offset`.
     fn effectiveAddress(self: *Lowerer, e: *Entry, offset: u32) Error!Sym {
-        if (offset != 0 and e.kind == .local) return self.derive(.add, e.local, e.sym, offset);
-        if (offset != 0) {
-            try self.push(e.*);
-            try self.pushConst(.i32, offset);
-            try self.binary(.i32, .add);
-            e.* = try self.pop();
+        if (offset == 0) return self.operand(e);
+        // Wasm adds this immediate in 33 bits. A negative CLR index is
+        // always out of bounds, since a single ByteArray has Int32 length.
+        if (offset > std.math.maxInt(i32)) return self.t.constI32(-1);
+        if (e.kind == .konst) return self.t.constI32(if (e.bits + offset <= std.math.maxInt(i32)) @intCast(e.bits + offset) else -1);
+        if (!e.nonneg and !(e.kind == .local and self.localNonneg(e.local))) {
+            const pool = try self.poolFor("SystemUInt32");
+            const checked = try self.newTemp(pool);
+            try self.a.call("SystemConvert.__ToUInt32__SystemInt32__SystemUInt32", &.{ try self.operand(e), checked });
+            try self.freeTemp(pool, checked);
+            if (e.kind == .local and e.local < self.local_nonneg.len) self.local_nonneg[e.local] = true;
         }
+        if (e.kind == .local) return self.derive(.add, e.local, e.sym, offset);
+        try self.push(e.*);
+        try self.pushConst(.i32, offset);
+        try self.binary(.i32, .add);
+        e.* = try self.pop();
         return self.operand(e);
     }
 
@@ -1863,10 +1889,11 @@ const Lowerer = struct {
         _ = try self.memory();
         var addr = try self.pop();
         if (addr.kind == .mem) try self.loadNow(&addr);
-        var e: Entry = .{ .ty = op.ty, .kind = .mem, .load = op, .offset = m.offset, .nonneg = op.nonneg, .base = addr.kind };
+        var e: Entry = .{ .ty = op.ty, .kind = .mem, .load = op, .offset = m.offset, .nonneg = op.nonneg, .base = addr.kind, .base_nonneg = addr.nonneg };
         switch (addr.kind) {
             .konst => {
-                e.bits = (addr.bits +% m.offset) & 0xFFFF_FFFF;
+                const sum = addr.bits + m.offset;
+                e.bits = if (sum <= std.math.maxInt(i32)) sum else 0xFFFF_FFFF;
                 e.offset = 0;
             },
             .local => {
@@ -1954,7 +1981,9 @@ const Lowerer = struct {
         try self.flushLoads();
         if (addr.kind == .mem) try self.loadNow(&addr);
         const n = try self.t.constI32(size);
-        if (v.kind == .mem and v.load.?.size >= size and !self.t.options.disable.memory_copies) {
+        // Truncating a wider read must still check every source byte.
+        if (v.kind == .mem and v.load.?.size > size) try self.loadNow(&v);
+        if (v.kind == .mem and v.load.?.size == size and !self.t.options.disable.memory_copies) {
             // Loaded only to be stored: copy the bytes within memory. The
             // load's address is released after the copy, not by
             // `loadAddress`: adding the store's offset to an address the
@@ -2154,6 +2183,8 @@ const Lowerer = struct {
         try self.a.call("SystemUInt32Array.__Get__SystemInt32__SystemUInt32", &.{ try self.t.tableSym(), try self.operand(&index), target });
         try self.release(index);
         const back = try self.a.newLabel();
+        if (self.t.dispatch_expected) |expected|
+            try self.a.copy(try self.t.constI32(@intCast(self.t.dispatch_ids[type_index].?)), expected);
         try self.a.copy(try self.t.newRac(back), try self.t.indRa());
         try self.a.jumpIndirect(target);
         self.a.bind(back);
