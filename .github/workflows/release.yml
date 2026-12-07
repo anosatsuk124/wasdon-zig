@@ -51,7 +51,7 @@ jobs:
         run: |
           zig build -Doptimize=ReleaseFast
           zig build test -Doptimize=ReleaseFast
-      - uses: actions/setup-dotnet@v5
+      - uses: actions/setup-dotnet@v6
         if: matrix.platform == 'linux-x64'
         with:
           dotnet-version: '8.0.x'
