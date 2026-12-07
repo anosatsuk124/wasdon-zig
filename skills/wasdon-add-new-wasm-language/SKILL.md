@@ -1,7 +1,7 @@
 ---
 name: wasdon-add-new-wasm-language
 description: Create or migrate a Wasdon interface-2 language pack for compiling a new language to WebAssembly and VRChat Udon. Use for pack authoring, including pinned tools, catalog bindings, a world library, and conformance.
-license: MIT
+license: Apache-2.0
 compatibility: Requires an interface-2 wasdon CLI with language schema and filtered language context (--owner, --node, --pretty). The pack can install its own wasm32 compiler.
 metadata:
   repository: https://github.com/anosatsuk124/wasdon-zig
