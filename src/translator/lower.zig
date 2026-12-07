@@ -283,7 +283,11 @@ const Lowerer = struct {
             const zero = if (self.f.bool_locals[i]) try self.t.constBool(false) else if (self.f.byte_locals[i]) try self.t.constByte(0) else try self.t.constSym(self.f.local_types[i], 0);
             try self.a.copy(zero, self.f.locals[i]);
         }
-        self.live = try @import("liveness.zig").analyze(self.t.arena(), self.f.locals.len, code.body);
+        // Only recursive functions can ever save a frame across a call.
+        const recursion_enabled = self.t.meta == null or self.t.meta.?.options.recursion != .disabled;
+        if (recursion_enabled and self.t.cg.recursive[self.f_idx] and !self.t.options.disable.liveness) {
+            self.live = try @import("liveness.zig").analyze(self.t.arena(), self.f.locals.len, code.body);
+        }
 
         // Declared locals start at zero; parameters can be anything.
         self.local_nonneg = try self.t.arena().alloc(bool, self.f.locals.len);
@@ -861,7 +865,12 @@ const Lowerer = struct {
         // A branch to a loop carries its parameters, of which MVP has none.
         _ = try self.blockTypes(b.bt);
         try self.ctrl.append(self.t.gpa, .{ .kind = .loop, .label = head, .types = &.{}, .height = height });
-        const hoist = b.bt == .empty and !self.t.options.disable.loop_invariants;
+        const hoist = b.bt == .empty and !self.t.options.disable.loop_invariants and
+            !wasm.instruction.any(b.body, {}, struct {
+                fn hasCall(_: void, ins: Instruction) bool {
+                    return ins == .call or ins == .call_indirect;
+                }
+            }.hasCall);
         if (hoist) {
             var region = LoopInvariants{ .writes = try std.DynamicBitSetUnmanaged.initEmpty(self.t.arena(), self.f.locals.len) };
             wasm.instruction.forEach(b.body, &region, LoopInvariants.inspect);
@@ -2168,10 +2177,7 @@ const Lowerer = struct {
         const below = self.stack.items.len - n;
         try self.flushShared(null, below);
 
-        var reenters = false;
-        for (self.t.table_funcs) |f| {
-            if (@import("callgraph.zig").sameFuncType(self.t.funcs[f].ty, ty) and self.t.mayReenter(self.f_idx, f)) reenters = true;
-        }
+        const reenters = self.t.mayReenterIndirect(self.f_idx, type_index);
         const slots: []const Sym = if (reenters) try self.frameSlots(below) else &.{};
         try self.saveFrame(slots);
         const dsts = try self.t.arena().alloc(Sym, n);

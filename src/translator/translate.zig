@@ -410,6 +410,11 @@ pub const Translator = struct {
         self.funcs = try a.alloc(Func, total);
 
         const debug_names = try wasm.module.functionNames(a, self.mod, @intCast(total));
+        var export_names: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+        for (self.mod.exports) |e| if (e.desc == .func) {
+            const gop = try export_names.getOrPut(a, e.desc.func);
+            if (!gop.found_existing) gop.value_ptr.* = e.name;
+        };
         var used: std.StringHashMapUnmanaged(void) = .empty;
         var i: u32 = 0;
         for (self.mod.imports) |*imp| switch (imp.desc) {
@@ -423,11 +428,7 @@ pub const Translator = struct {
         for (self.mod.funcs, 0..) |t, def| {
             const idx: u32 = n_imp + @as(u32, @intCast(def));
             if (t >= self.mod.types_.len) return self.fail(error.Invalid, "function {d} has type index {d} out of range", .{ idx, t });
-            var base: []const u8 = "";
-            for (self.mod.exports) |e| if (e.desc == .func and e.desc.func == idx) {
-                base = e.name;
-                break;
-            };
+            var base: []const u8 = export_names.get(idx) orelse "";
             if (base.len == 0 and idx < debug_names.len) base = debug_names[idx];
             var clean = try sanitize(a, base);
             if (clean.len == 0 or used.contains(clean)) clean = try self.name("{s}{s}f{d}", .{ clean, if (clean.len == 0) "" else "_", idx });
@@ -531,14 +532,23 @@ pub const Translator = struct {
     fn markReachable(self: *Translator) Error!void {
         var work: std.ArrayList(u32) = .empty;
         const a = self.arena();
+        const sig_visited = try a.alloc(bool, self.cg.sig_scc.len);
+        @memset(sig_visited, false);
         for (self.events.items) |ev| try work.append(a, ev.func);
         if (self.mod.start) |s| try work.append(a, s);
         while (work.pop()) |f| {
             if (self.funcs[f].reachable) continue;
             self.funcs[f].reachable = true;
-            for (self.cg.callees(f)) |e| {
-                if (e.direct) self.funcs[e.callee].direct_callers += 1;
-                if (!self.funcs[e.callee].reachable) try work.append(a, e.callee);
+            for (self.cg.directCallees(f)) |callee| {
+                self.funcs[callee].direct_callers += 1;
+                if (!self.funcs[callee].reachable) try work.append(a, callee);
+            }
+            for (self.cg.indirectSigs(f)) |sig| {
+                if (sig_visited[sig]) continue;
+                sig_visited[sig] = true;
+                for (self.cg.sigFuncs(sig)) |callee| {
+                    if (!self.funcs[callee].reachable) try work.append(a, callee);
+                }
             }
         }
     }
@@ -638,6 +648,13 @@ pub const Translator = struct {
     pub fn mayReenter(self: *const Translator, caller: u32, callee: u32) bool {
         if (self.meta) |m| if (m.options.recursion == .disabled) return false;
         return self.cg.mayReenter(caller, callee);
+    }
+
+    /// Whether an indirect call of `type_index` from `caller` must save
+    /// `caller`'s frame.
+    pub fn mayReenterIndirect(self: *const Translator, caller: u32, type_index: u32) bool {
+        if (self.meta) |m| if (m.options.recursion == .disabled) return false;
+        return self.cg.mayReenterIndirect(caller, type_index);
     }
 
     // ------------------------------------------------------------------

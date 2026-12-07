@@ -5,7 +5,14 @@
 //! is active at most once; the translator therefore needs to know which
 //! functions can be re-entered (the members of a call-graph cycle) so it can
 //! save their frames around the calls that may re-enter them
-//! (`docs/spec_call_return_conversion.md` §8).
+//! (`docs/spec_call_return_conversion.md` §6).
+//!
+//! Indirect calls are represented through one virtual hub node per canonical
+//! function signature: each caller with `call_indirect t` has one edge to the
+//! hub of `t`'s canonical signature, and that hub has one edge to each table
+//! function of the same signature. That preserves reachability and SCCs
+//! exactly while keeping edge count O(call sites + table entries) instead of
+//! O(call sites * table entries).
 
 const std = @import("std");
 const wasm = @import("wasm");
@@ -13,35 +20,69 @@ const wasm = @import("wasm");
 const Instruction = wasm.Instruction;
 const FuncType = wasm.types.FuncType;
 
+pub const no_scc: u32 = std.math.maxInt(u32);
+
 pub const Info = struct {
     /// Component id per function index (imports included; each import is
-    /// its own component).
+    /// its own component). Every id is strictly less than `scc.len`.
     scc: []u32,
     /// The function is on a call-graph cycle (including a self call).
     recursive: []bool,
-    /// Callees of function `f` are `edges[first[f]..first[f + 1]]`, one
-    /// entry per call site (an indirect call site contributes one entry per
-    /// function it can reach).
-    first: []u32,
-    edges: []Edge,
-
-    pub const Edge = struct { callee: u32, direct: bool };
+    /// Direct callees of function `f` are
+    /// `direct_edges[direct_first[f]..direct_first[f + 1]]`, one entry per
+    /// direct call site so caller counts stay exact.
+    direct_first: []u32,
+    direct_edges: []u32,
+    /// Distinct canonical signature ids called indirectly by function `f`
+    /// (restricted to signatures with at least one table entry).
+    indirect_first: []u32,
+    indirect_sigs: []u32,
+    /// Distinct table functions belonging to canonical signature `s`.
+    sig_first: []u32,
+    sig_funcs: []u32,
+    /// Maps each Wasm type index to its canonical signature id.
+    canonical_type: []u32,
+    /// SCC id of canonical signature `s`'s hub node, or `no_scc` when the
+    /// hub is not on a cycle with any function.
+    sig_scc: []u32,
 
     pub fn deinit(self: *Info, gpa: std.mem.Allocator) void {
         gpa.free(self.scc);
         gpa.free(self.recursive);
-        gpa.free(self.first);
-        gpa.free(self.edges);
+        gpa.free(self.direct_first);
+        gpa.free(self.direct_edges);
+        gpa.free(self.indirect_first);
+        gpa.free(self.indirect_sigs);
+        gpa.free(self.sig_first);
+        gpa.free(self.sig_funcs);
+        gpa.free(self.canonical_type);
+        gpa.free(self.sig_scc);
     }
 
-    pub fn callees(self: *const Info, f: u32) []const Edge {
-        return self.edges[self.first[f]..self.first[f + 1]];
+    pub fn directCallees(self: *const Info, f: u32) []const u32 {
+        return self.direct_edges[self.direct_first[f]..self.direct_first[f + 1]];
     }
 
-    /// A call from `caller` to `callee` can re-enter `caller` before it
-    /// returns.
+    pub fn indirectSigs(self: *const Info, f: u32) []const u32 {
+        return self.indirect_sigs[self.indirect_first[f]..self.indirect_first[f + 1]];
+    }
+
+    pub fn sigFuncs(self: *const Info, sig: u32) []const u32 {
+        return self.sig_funcs[self.sig_first[sig]..self.sig_first[sig + 1]];
+    }
+
+    /// A direct call from `caller` to `callee` can re-enter `caller` before
+    /// it returns.
     pub fn mayReenter(self: *const Info, caller: u32, callee: u32) bool {
         return self.recursive[caller] and self.scc[caller] == self.scc[callee];
+    }
+
+    /// An indirect call of `type_index` from `caller` can re-enter `caller`
+    /// before it returns. O(1) via the canonical signature hub's SCC.
+    pub fn mayReenterIndirect(self: *const Info, caller: u32, type_index: u32) bool {
+        if (!self.recursive[caller] or type_index >= self.canonical_type.len) return false;
+        const sig = self.canonical_type[type_index];
+        return self.sig_scc[sig] == self.scc[caller];
     }
 };
 
@@ -49,33 +90,38 @@ pub fn sameFuncType(a: FuncType, b: FuncType) bool {
     return std.mem.eql(wasm.types.ValType, a.params, b.params) and std.mem.eql(wasm.types.ValType, a.results, b.results);
 }
 
+const FuncTypeContext = struct {
+    pub fn hash(_: @This(), ty: FuncType) u64 {
+        var h = std.hash.Wyhash.init(0);
+        h.update(std.mem.sliceAsBytes(ty.params));
+        h.update(&.{0xFF});
+        h.update(std.mem.sliceAsBytes(ty.results));
+        return h.final();
+    }
+    pub fn eql(_: @This(), a: FuncType, b: FuncType) bool {
+        return sameFuncType(a, b);
+    }
+};
+
 const Builder = struct {
     gpa: std.mem.Allocator,
-    mod: wasm.Module,
-    num_imported: u32,
-    table_funcs: []const u32,
-    edges: std.ArrayList(Info.Edge) = .empty,
-
-    fn typeOf(self: *const Builder, f: u32) FuncType {
-        if (f >= self.num_imported) return self.mod.types_[self.mod.funcs[f - self.num_imported]];
-        var i: u32 = 0;
-        for (self.mod.imports) |imp| switch (imp.desc) {
-            .func => |t| {
-                if (i == f) return self.mod.types_[t];
-                i += 1;
-            },
-            else => {},
-        };
-        unreachable;
-    }
+    canonical_type: []const u32,
+    sig_has_funcs: []const bool,
+    seen_sig_gen: []u32,
+    gen: u32 = 0,
+    direct_edges: std.ArrayList(u32) = .empty,
+    indirect_sigs: std.ArrayList(u32) = .empty,
 
     fn collect(self: *Builder, body: []const Instruction) !void {
         for (body) |ins| switch (ins) {
             .unreachable_, .return_, .br, .br_table => break,
-            .call => |f| try self.edges.append(self.gpa, .{ .callee = f, .direct = true }),
-            // An indirect call can reach any table entry of the same type.
-            .call_indirect => |t| for (self.table_funcs) |f| {
-                if (sameFuncType(self.typeOf(f), self.mod.types_[t])) try self.edges.append(self.gpa, .{ .callee = f, .direct = false });
+            .call => |f| try self.direct_edges.append(self.gpa, f),
+            .call_indirect => |t| if (t < self.canonical_type.len) {
+                const sig = self.canonical_type[t];
+                if (self.sig_has_funcs[sig] and self.seen_sig_gen[sig] != self.gen) {
+                    self.seen_sig_gen[sig] = self.gen;
+                    try self.indirect_sigs.append(self.gpa, sig);
+                }
             },
             .block, .loop => |b| try self.collect(b.body),
             .if_ => |b| {
@@ -88,52 +134,172 @@ const Builder = struct {
 };
 
 /// `table_funcs` lists the function indices placed in the function table by
-/// element segments.
+/// element segments. Duplicates in `table_funcs` are ignored.
 pub fn analyze(gpa: std.mem.Allocator, mod: wasm.Module, num_imported: u32, table_funcs: []const u32) !Info {
     const n: u32 = num_imported + @as(u32, @intCast(mod.codes.len));
-    var b: Builder = .{ .gpa = gpa, .mod = mod, .num_imported = num_imported, .table_funcs = table_funcs };
-    errdefer b.edges.deinit(gpa);
-    const first = try gpa.alloc(u32, n + 1);
-    errdefer gpa.free(first);
-    @memset(first[0 .. num_imported + 1], 0);
-    for (mod.codes, 0..) |code, i| {
-        try b.collect(code.body);
-        first[num_imported + i + 1] = @intCast(b.edges.items.len);
+
+    // Canonicalize structurally identical function types in O(types).
+    const canonical_type = try gpa.alloc(u32, mod.types_.len);
+    errdefer gpa.free(canonical_type);
+    var n_sigs: u32 = 0;
+    {
+        var map: std.HashMapUnmanaged(FuncType, u32, FuncTypeContext, 80) = .empty;
+        defer map.deinit(gpa);
+        try map.ensureTotalCapacity(gpa, @intCast(mod.types_.len));
+        for (mod.types_, 0..) |ty, i| {
+            const gop = try map.getOrPut(gpa, ty);
+            if (!gop.found_existing) {
+                gop.value_ptr.* = n_sigs;
+                n_sigs += 1;
+            }
+            canonical_type[i] = gop.value_ptr.*;
+        }
     }
+
+    // Resolve each function's canonical signature once in O(funcs + imports).
+    const func_sig = try gpa.alloc(u32, n);
+    defer gpa.free(func_sig);
+    {
+        var i: u32 = 0;
+        for (mod.imports) |imp| switch (imp.desc) {
+            .func => |t| {
+                func_sig[i] = if (t < canonical_type.len) canonical_type[t] else 0;
+                i += 1;
+            },
+            else => {},
+        };
+        for (mod.funcs, 0..) |t, def| {
+            func_sig[num_imported + @as(u32, @intCast(def))] = if (t < canonical_type.len) canonical_type[t] else 0;
+        }
+    }
+
+    // Group distinct table functions by canonical signature.
+    const sig_first = try gpa.alloc(u32, n_sigs + 1);
+    errdefer gpa.free(sig_first);
+    @memset(sig_first, 0);
+    const seen_table = try gpa.alloc(bool, n);
+    defer gpa.free(seen_table);
+    @memset(seen_table, false);
+    var unique_table_count: u32 = 0;
+    for (table_funcs) |f| {
+        if (f >= n or seen_table[f]) continue;
+        seen_table[f] = true;
+        if (n_sigs != 0) {
+            sig_first[func_sig[f] + 1] += 1;
+            unique_table_count += 1;
+        }
+    }
+    for (1..sig_first.len) |i| sig_first[i] += sig_first[i - 1];
+    const sig_funcs = try gpa.alloc(u32, unique_table_count);
+    errdefer gpa.free(sig_funcs);
+    const sig_has_funcs = try gpa.alloc(bool, n_sigs);
+    defer gpa.free(sig_has_funcs);
+    {
+        const cursor = try gpa.dupe(u32, sig_first[0..n_sigs]);
+        defer gpa.free(cursor);
+        @memset(seen_table, false);
+        for (table_funcs) |f| {
+            if (f >= n or seen_table[f]) continue;
+            seen_table[f] = true;
+            if (n_sigs != 0) {
+                const s = func_sig[f];
+                sig_funcs[cursor[s]] = f;
+                cursor[s] += 1;
+            }
+        }
+        for (0..n_sigs) |s| sig_has_funcs[s] = sig_first[s] < sig_first[s + 1];
+    }
+
+    // Collect direct edges and deduplicated per-function indirect signature edges.
+    const seen_sig_gen = try gpa.alloc(u32, n_sigs);
+    defer gpa.free(seen_sig_gen);
+    @memset(seen_sig_gen, 0);
+    var b: Builder = .{
+        .gpa = gpa,
+        .canonical_type = canonical_type,
+        .sig_has_funcs = sig_has_funcs,
+        .seen_sig_gen = seen_sig_gen,
+    };
+    errdefer b.direct_edges.deinit(gpa);
+    errdefer b.indirect_sigs.deinit(gpa);
+
+    const direct_first = try gpa.alloc(u32, n + 1);
+    errdefer gpa.free(direct_first);
+    @memset(direct_first[0 .. num_imported + 1], 0);
+    const indirect_first = try gpa.alloc(u32, n + 1);
+    errdefer gpa.free(indirect_first);
+    @memset(indirect_first[0 .. num_imported + 1], 0);
+    for (mod.codes, 0..) |code, i| {
+        b.gen += 1;
+        try b.collect(code.body);
+        direct_first[num_imported + i + 1] = @intCast(b.direct_edges.items.len);
+        indirect_first[num_imported + i + 1] = @intCast(b.indirect_sigs.items.len);
+    }
+
+    const direct_edges = try b.direct_edges.toOwnedSlice(gpa);
+    errdefer gpa.free(direct_edges);
+    const indirect_sigs = try b.indirect_sigs.toOwnedSlice(gpa);
+    errdefer gpa.free(indirect_sigs);
+
     const scc = try gpa.alloc(u32, n);
     errdefer gpa.free(scc);
     const recursive = try gpa.alloc(bool, n);
     errdefer gpa.free(recursive);
     @memset(recursive, false);
-    var info: Info = .{ .scc = scc, .recursive = recursive, .first = first, .edges = try b.edges.toOwnedSlice(gpa) };
-    const edges = info.edges;
+    const sig_scc = try gpa.alloc(u32, n_sigs);
+    errdefer gpa.free(sig_scc);
+    @memset(sig_scc, no_scc);
+
+    var info: Info = .{
+        .scc = scc,
+        .recursive = recursive,
+        .direct_first = direct_first,
+        .direct_edges = direct_edges,
+        .indirect_first = indirect_first,
+        .indirect_sigs = indirect_sigs,
+        .sig_first = sig_first,
+        .sig_funcs = sig_funcs,
+        .canonical_type = canonical_type,
+        .sig_scc = sig_scc,
+    };
+
     for (0..n) |f| {
-        for (info.callees(@intCast(f))) |e| if (e.callee == f) {
+        for (info.directCallees(@intCast(f))) |callee| if (callee == f) {
             info.recursive[f] = true;
+            break;
         };
     }
 
-    // Tarjan's algorithm with an explicit work stack.
+    // Tarjan's algorithm over n function nodes + n_sigs hub nodes with an
+    // explicit work stack.
+    const total: u32 = n + n_sigs;
     const unvisited = std.math.maxInt(u32);
-    const index = try gpa.alloc(u32, n);
+    const index = try gpa.alloc(u32, total);
     defer gpa.free(index);
-    const low = try gpa.alloc(u32, n);
+    const low = try gpa.alloc(u32, total);
     defer gpa.free(low);
-    const on_stack = try gpa.alloc(bool, n);
+    const on_stack = try gpa.alloc(bool, total);
     defer gpa.free(on_stack);
     @memset(index, unvisited);
     @memset(on_stack, false);
     var stack: std.ArrayList(u32) = .empty;
     defer stack.deinit(gpa);
-    const Frame = struct { v: u32, next: u32 };
+    // For function node v < n:
+    //   phase 0 iterates direct_edges[pos .. direct_first[v+1]]
+    //   phase 1 iterates indirect_sigs[pos .. indirect_first[v+1]]
+    // For hub node v = n + s:
+    //   phase 0 iterates sig_funcs[pos .. sig_first[s+1]]
+    const Frame = struct { v: u32, pos: u32, phase: u8 = 0 };
     var work: std.ArrayList(Frame) = .empty;
     defer work.deinit(gpa);
     var counter: u32 = 0;
-    var components: u32 = 0;
+    var func_components: u32 = 0;
 
-    for (0..n) |root| {
+    for (0..total) |root| {
         if (index[root] != unvisited) continue;
-        try work.append(gpa, .{ .v = @intCast(root), .next = first[root] });
+        const rv: u32 = @intCast(root);
+        const start_pos = if (rv < n) direct_first[rv] else sig_first[rv - n];
+        try work.append(gpa, .{ .v = rv, .pos = start_pos, .phase = 0 });
         while (work.items.len != 0) {
             const top = &work.items[work.items.len - 1];
             const v = top.v;
@@ -144,11 +310,34 @@ pub fn analyze(gpa: std.mem.Allocator, mod: wasm.Module, num_imported: u32, tabl
                 try stack.append(gpa, v);
                 on_stack[v] = true;
             }
-            if (top.next < first[v + 1]) {
-                const w = edges[top.next].callee;
-                top.next += 1;
+            var next_neighbor: ?u32 = null;
+            if (v < n) {
+                if (top.phase == 0) {
+                    if (top.pos < direct_first[v + 1]) {
+                        next_neighbor = direct_edges[top.pos];
+                        top.pos += 1;
+                    } else {
+                        top.phase = 1;
+                        top.pos = indirect_first[v];
+                    }
+                }
+                if (top.phase == 1 and next_neighbor == null) {
+                    if (top.pos < indirect_first[v + 1]) {
+                        next_neighbor = n + indirect_sigs[top.pos];
+                        top.pos += 1;
+                    }
+                }
+            } else {
+                const s = v - n;
+                if (top.pos < sig_first[s + 1]) {
+                    next_neighbor = sig_funcs[top.pos];
+                    top.pos += 1;
+                }
+            }
+            if (next_neighbor) |w| {
                 if (index[w] == unvisited) {
-                    try work.append(gpa, .{ .v = w, .next = first[w] });
+                    const w_start = if (w < n) direct_first[w] else sig_first[w - n];
+                    try work.append(gpa, .{ .v = w, .pos = w_start, .phase = 0 });
                 } else if (on_stack[w]) {
                     low[v] = @min(low[v], index[w]);
                 }
@@ -156,14 +345,23 @@ pub fn analyze(gpa: std.mem.Allocator, mod: wasm.Module, num_imported: u32, tabl
             }
             if (low[v] == index[v]) {
                 const cyclic = stack.items[stack.items.len - 1] != v;
+                // A singleton hub SCC contains no function and does not take
+                // a function component id. Every cyclic SCC includes at least
+                // one function because hubs only point to functions.
+                const has_func = cyclic or v < n;
+                const comp_id = if (has_func) func_components else no_scc;
                 while (true) {
                     const w = stack.pop().?;
                     on_stack[w] = false;
-                    info.scc[w] = components;
-                    if (cyclic) info.recursive[w] = true;
+                    if (w < n) {
+                        info.scc[w] = comp_id;
+                        if (cyclic) info.recursive[w] = true;
+                    } else {
+                        info.sig_scc[w - n] = comp_id;
+                    }
                     if (w == v) break;
                 }
-                components += 1;
+                if (has_func) func_components += 1;
             }
             _ = work.pop();
             if (work.items.len != 0) {
@@ -197,8 +395,7 @@ test "self recursion" {
     defer info.deinit(testing.allocator);
     try testing.expect(info.recursive[0]);
     try testing.expect(info.mayReenter(0, 0));
-    try testing.expectEqual(@as(usize, 1), info.callees(0).len);
-    try testing.expect(info.callees(0)[0].direct);
+    try testing.expectEqual(@as(usize, 1), info.directCallees(0).len);
 }
 
 test "mutual recursion shares a component; a leaf does not" {
@@ -239,6 +436,8 @@ test "call_indirect reaches table functions of the same type only" {
     var info = try analyze(testing.allocator, mod, 0, &.{ 0, 1 });
     defer info.deinit(testing.allocator);
     try testing.expect(info.recursive[0]);
+    try testing.expect(info.mayReenterIndirect(0, 0));
+    try testing.expect(!info.mayReenterIndirect(0, 1));
     try testing.expect(!info.recursive[1]);
 }
 
@@ -272,5 +471,31 @@ test "calls after an unconditional transfer do not create edges" {
     var info = try analyze(testing.allocator, mod, 0, &.{});
     defer info.deinit(testing.allocator);
     try testing.expect(!info.recursive[0]);
-    try testing.expectEqual(@as(usize, 0), info.callees(0).len);
+    try testing.expectEqual(@as(usize, 0), info.directCallees(0).len);
+}
+
+test "many functions calling indirectly into a large table stay linear in edges" {
+    const n_funcs = 2000;
+    const a = testing.allocator;
+    const body = [_]Instruction{ .{ .call_indirect = 0 }, .{ .call_indirect = 0 }, .{ .call_indirect = 0 } };
+    const codes = try a.alloc(wasm.module.Code, n_funcs);
+    defer a.free(codes);
+    const funcs = try a.alloc(u32, n_funcs);
+    defer a.free(funcs);
+    const table = try a.alloc(u32, n_funcs);
+    defer a.free(table);
+    for (0..n_funcs) |i| {
+        codes[i] = .{ .locals = &.{}, .body = &body };
+        funcs[i] = 0;
+        table[i] = @intCast(i);
+    }
+    const mod: wasm.Module = .{ .types_ = &void_type, .funcs = funcs, .codes = codes };
+    var info = try analyze(a, mod, 0, table);
+    defer info.deinit(a);
+    // Compressed graph stores one indirect edge per caller + one per table entry,
+    // not 3 * 2000 * 2000 = 12,000,000 edges.
+    try testing.expectEqual(@as(usize, n_funcs), info.indirect_sigs.len);
+    try testing.expectEqual(@as(usize, n_funcs), info.sig_funcs.len);
+    try testing.expect(info.recursive[0] and info.mayReenterIndirect(0, 0));
+    for (info.scc) |c| try testing.expect(c < n_funcs);
 }

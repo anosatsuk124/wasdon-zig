@@ -35,9 +35,43 @@ const Pass = struct {
     record_loops: bool,
     /// Live set at each enclosing label, innermost last.
     labels: std.ArrayList(Bits) = .empty,
+    /// Reusable scratch bitsets to avoid unbounded arena growth in large CFGs.
+    pool: std.ArrayList(Bits) = .empty,
+    /// Monotone lower bound of each loop header's live-in set across outer
+    /// loop iterations so nested loops converge in O(n_locals) total updates.
+    loop_entries: std.AutoHashMapUnmanaged(*const Instruction, Bits) = .empty,
 
-    fn clone(self: *Pass, set: Bits) !Bits {
-        return set.clone(self.arena);
+    fn copyBits(dst: *Bits, src: Bits) void {
+        dst.unsetAll();
+        dst.setUnion(src);
+    }
+
+    fn acquire(self: *Pass) !Bits {
+        if (self.pool.pop()) |b| {
+            var out = b;
+            out.unsetAll();
+            return out;
+        }
+        return Bits.initEmpty(self.arena, self.n);
+    }
+
+    fn acquireCopy(self: *Pass, src: Bits) !Bits {
+        var b = try self.acquire();
+        b.setUnion(src);
+        return b;
+    }
+
+    fn release(self: *Pass, b: Bits) void {
+        self.pool.append(self.arena, b) catch {};
+    }
+
+    fn putSnapshot(self: *Pass, map: *std.AutoHashMapUnmanaged(*const Instruction, Bits), ins: *const Instruction, live: Bits) !void {
+        const gop = try map.getOrPut(self.arena, ins);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = try live.clone(self.arena);
+        } else {
+            copyBits(gop.value_ptr, live);
+        }
     }
 
     fn labelAt(self: *Pass, depth: u32) Bits {
@@ -47,8 +81,8 @@ const Pass = struct {
         return if (depth < items.len) items[items.len - 1 - depth] else items[0];
     }
 
-    /// Live set before `body`, given the live set after it. `live` is
-    /// consumed.
+    /// Live set before `body`, given the live set after it. `live_out` is
+    /// consumed; the caller owns the returned `Bits`.
     fn scan(self: *Pass, body: []const Instruction, live_out: Bits) error{OutOfMemory}!Bits {
         var live = live_out;
         var i = body.len;
@@ -58,45 +92,57 @@ const Pass = struct {
             switch (ins.*) {
                 .local_get => |l| if (l < self.n) live.set(l),
                 .local_set, .local_tee => |l| if (l < self.n) live.unset(l),
-                .call, .call_indirect => if (!self.record_loops) try self.out.after_call.put(self.arena, ins, try self.clone(live)),
-                .br => |d| live = try self.clone(self.labelAt(d)),
+                .call, .call_indirect => if (!self.record_loops) try self.putSnapshot(&self.out.after_call, ins, live),
+                .br => |d| copyBits(&live, self.labelAt(d)),
                 .br_if => |d| live.setUnion(self.labelAt(d)),
                 .br_table => |bt| {
-                    live = try self.clone(self.labelAt(bt.default));
+                    copyBits(&live, self.labelAt(bt.default));
                     for (bt.labels) |d| live.setUnion(self.labelAt(d));
                 },
-                .return_, .unreachable_ => live = try Bits.initEmpty(self.arena, self.n),
+                .return_, .unreachable_ => live.unsetAll(),
                 .block => |b| {
-                    try self.labels.append(self.arena, try self.clone(live));
+                    const saved = try self.acquireCopy(live);
+                    try self.labels.append(self.arena, saved);
                     live = try self.scan(b.body, live);
                     _ = self.labels.pop();
+                    self.release(saved);
                 },
                 .if_ => |b| {
-                    try self.labels.append(self.arena, try self.clone(live));
-                    var then_in = try self.scan(b.then_body, try self.clone(live));
+                    const saved = try self.acquireCopy(live);
+                    try self.labels.append(self.arena, saved);
+                    var then_in = try self.scan(b.then_body, try self.acquireCopy(live));
                     const else_in = if (b.else_body) |e| try self.scan(e, live) else live;
                     then_in.setUnion(else_in);
+                    self.release(else_in);
                     live = then_in;
                     _ = self.labels.pop();
+                    self.release(saved);
                 },
                 .loop => |b| {
-                    if (self.record_loops) try self.out.after_loop.put(self.arena, ins, try self.clone(live));
+                    if (self.record_loops) try self.putSnapshot(&self.out.after_loop, ins, live);
                     // A branch to the loop's label re-enters the body, so
                     // the label's live set is the body's own entry set:
-                    // iterate until it stops growing.
-                    var at_label = try Bits.initEmpty(self.arena, self.n);
+                    // iterate until it stops growing. Start from the last
+                    // monotone lower bound for this loop so nested loops do
+                    // not restart from empty on outer fixed-point steps.
+                    const gop = try self.loop_entries.getOrPut(self.arena, ins);
+                    if (!gop.found_existing) gop.value_ptr.* = try Bits.initEmpty(self.arena, self.n);
+                    var at_label = gop.value_ptr.*;
+                    var entry = try self.acquire();
                     while (true) {
                         try self.labels.append(self.arena, at_label);
-                        const entry = try self.scan(b.body, try self.clone(live));
+                        const next_entry = try self.scan(b.body, try self.acquireCopy(live));
                         _ = self.labels.pop();
-                        var grown = try self.clone(at_label);
-                        grown.setUnion(entry);
-                        if (grown.eql(at_label)) {
-                            live = entry;
-                            break;
-                        }
-                        at_label = grown;
+                        self.release(entry);
+                        entry = next_entry;
+                        const prev = try self.acquireCopy(at_label);
+                        at_label.setUnion(entry);
+                        const changed = !at_label.eql(prev);
+                        self.release(prev);
+                        if (!changed) break;
                     }
+                    self.release(live);
+                    live = entry;
                 },
                 else => {},
             }
@@ -114,8 +160,9 @@ pub fn analyzeAt(arena: std.mem.Allocator, n_locals: usize, body: []const Instru
     var out: Liveness = .{};
     var pass: Pass = .{ .arena = arena, .n = n_locals, .out = &out, .record_loops = loops };
     // The function's own frame: a branch to it returns.
-    try pass.labels.append(arena, try Bits.initEmpty(arena, n_locals));
-    _ = try pass.scan(body, try Bits.initEmpty(arena, n_locals));
+    try pass.labels.append(arena, try pass.acquire());
+    const entry = try pass.scan(body, try pass.acquire());
+    pass.release(entry);
     return out;
 }
 
@@ -269,4 +316,29 @@ test "boolLocals: stored from comparisons and read by tests only" {
     };
     const flags = try boolLocals(arena.allocator(), 1, &types, &body);
     try testing.expectEqualSlices(bool, &.{ false, true, false, false, false }, flags);
+}
+
+test "nested loops converge quickly and preserve outer liveness across calls" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const inner_body = [_]Instruction{
+        .{ .local_get = 2 }, .drop,
+        .{ .call = 0 },      .{ .local_get = 1 },
+        .{ .local_set = 2 }, .{ .i32_const = 1 },
+        .{ .br_if = 0 },
+    };
+    const outer_body = [_]Instruction{
+        .{ .loop = .{ .bt = .empty, .body = &inner_body } },
+        .{ .local_get = 0 },
+        .{ .local_set = 1 },
+        .{ .i32_const = 1 },
+        .{ .br_if = 0 },
+    };
+    const body = [_]Instruction{.{ .loop = .{ .bt = .empty, .body = &outer_body } }};
+    const live = try analyze(arena.allocator(), 4, &body);
+    const call = &inner_body[2];
+    try testing.expect(live.liveAfter(call, 0));
+    try testing.expect(live.liveAfter(call, 1));
+    try testing.expect(!live.liveAfter(call, 2));
+    try testing.expect(!live.liveAfter(call, 3));
 }

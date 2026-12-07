@@ -248,8 +248,18 @@ next instruction, and drops instructions no jump or fall-through can reach.
 
 A function on a call-graph cycle can be active more than once, and its
 single frame (§2) would be overwritten. The call graph is built from direct
-calls plus, for each `call_indirect`, every table function of that type;
-its strongly connected components identify such functions.
+calls plus one virtual hub node per canonical function signature: each
+function performing `call_indirect` links once to that signature's hub, and
+the hub links to every table function of the same signature. This preserves
+reachability and strongly connected components identically while keeping
+graph size linear in call sites plus table entries (avoiding quadratic
+blowup on large indirect-dispatch tables such as Asyncify-instrumented
+kernels), and makes indirect re-entrancy checks O(1).
+
+Liveness analysis (`src/translator/liveness.zig`) runs only for functions on
+a call-graph cycle when recursion saving is enabled, reuses scratch bitsets,
+and caches monotone loop-header lower bounds so deeply nested state-machine
+loops converge cleanly.
 
 With `options.recursion = "stack"` (the default), a call from function *f*
 to a function in *f*'s own component **saves *f*'s frame around the call**:

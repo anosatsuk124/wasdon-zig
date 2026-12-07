@@ -341,8 +341,11 @@ pub const Asm = struct {
         const exports_at = try self.gpa.alloc(u8, code.len + 1);
         defer self.gpa.free(exports_at);
         @memset(exports_at, 0);
+        var exported_labels: std.ArrayList(LabelInfo) = .empty;
+        defer exported_labels.deinit(self.gpa);
         for (self.labels.items) |l| if (l.export_name.len != 0) {
             exports_at[l.pos] +|= 1;
+            try exported_labels.append(self.gpa, l);
         };
 
         const addrs = try self.gpa.alloc(u32, code.len + 1);
@@ -370,8 +373,8 @@ pub const Asm = struct {
         for (code, 0..) |ins, i| {
             if (exports_at[i] != 0) {
                 var seen: u32 = 0;
-                for (self.labels.items) |l| {
-                    if (l.export_name.len == 0 or l.pos != i) continue;
+                for (exported_labels.items) |l| {
+                    if (l.pos != i) continue;
                     seen += 1;
                     try w.print("    .export {s}\n    {s}:\n", .{ l.export_name, l.export_name });
                     if (seen < exports_at[i]) try w.writeAll("        NOP\n");

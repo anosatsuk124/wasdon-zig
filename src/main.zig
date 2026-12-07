@@ -232,7 +232,8 @@ fn runTranslate(cli: *Cli, args: []const []const u8) !u8 {
 }
 
 fn loadProgram(cli: *Cli, path: []const u8) !?udon.program.Program {
-    const text = readFile(cli, path) catch |e| {
+    // Generated assembly is frequently much larger than its Wasm input.
+    const text = std.Io.Dir.cwd().readFileAlloc(cli.init.io, path, cli.arena, .unlimited) catch |e| {
         _ = cli.fail("cannot read {s}: {t}", .{ path, e });
         return null;
     };

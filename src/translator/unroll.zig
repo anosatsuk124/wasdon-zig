@@ -43,8 +43,13 @@ pub fn unroll(arena: std.mem.Allocator, mod: Module, options: Options) error{Out
     const n_funcs: u32 = n_imported + @as(u32, @intCast(mod.funcs.len));
 
     var table_funcs: std.ArrayList(u32) = .empty;
+    const seen_table = try arena.alloc(bool, n_funcs);
+    @memset(seen_table, false);
     for (mod.elements) |e| for (e.init) |f| {
-        if (f < n_funcs) try table_funcs.append(arena, f);
+        if (f < n_funcs and !seen_table[f]) {
+            seen_table[f] = true;
+            try table_funcs.append(arena, f);
+        }
     };
     const cg = try callgraph.analyze(arena, mod, n_imported, table_funcs.items);
     const members = try arena.alloc(u32, n_funcs);

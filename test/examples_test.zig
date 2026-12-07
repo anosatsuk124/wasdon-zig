@@ -184,7 +184,10 @@ fn expectGuestGridKernels(bytes: []const u8) !void {
         seen[f] = true;
         // The translator implements bulk copies and fills with host array calls.
         try testing.expect(!wasdon.wasm.instruction.any(mod.codes[f - imports].body, {}, isBulkMemory));
-        for (graph.callees(f)) |edge| try pending.append(a, edge.callee);
+        for (graph.directCallees(f)) |callee| try pending.append(a, callee);
+        for (graph.indirectSigs(f)) |sig| {
+            for (graph.sigFuncs(sig)) |callee| try pending.append(a, callee);
+        }
     }
 }
 
