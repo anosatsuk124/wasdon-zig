@@ -59,6 +59,10 @@ pub const Options = struct {
     /// Fail on imports that are not in the Udon node list instead of
     /// warning. `null` defers to `__udon_meta.options.strict`.
     strict: ?bool = null,
+    /// Link unresolved non-extern imports as halting stubs instead of
+    /// failing translation, so callers can preview size and heap stats
+    /// before binding every host import.
+    stub_unknown_imports: bool = false,
     /// Run the control-flow cleanup pass over the emitted code.
     optimize: bool = true,
     /// Individual optimizations to leave out. The result is slower and
@@ -328,11 +332,13 @@ pub const Translator = struct {
         if (self.meta) |m| try fields.appendSlice(self.arena(), m.fields);
         const before = fields.items.len;
         const bindings: []const wasm.udon_meta.ImportBinding = if (self.meta) |m| m.imports else &.{};
-        self.mod = wasi.link(self.arena(), self.mod, bindings, self.strict(), &fields, &offender) catch |e| switch (e) {
+        var stubbed: u32 = 0;
+        self.mod = wasi.link(self.arena(), self.mod, bindings, self.strict(), self.options.stub_unknown_imports, &fields, &offender, &stubbed) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.WasiUnknownImport => return self.fail(error.Unsupported, "'{s}' is not a function of " ++ wasi.module_name, .{offender}),
             error.WasiSignatureMismatch => return self.fail(error.Invalid, "import '{s}' does not have the type of the host function it is bound to", .{offender}),
         };
+        if (stubbed != 0) try self.warn("stubbed {d} unknown import(s) as halting shims (--stub-unknown-imports)", .{stubbed});
         if (fields.items.len == before) return;
         var meta: wasm.UdonMeta = self.meta orelse .{ .version = 1 };
         meta.fields = fields.items;

@@ -144,10 +144,14 @@ the "dynamic" numbers in `docs/benchmarks.md`.
 CLI:
 
 ```sh
-wasdon-zig run program.uasm --events "_start,_interact*3,_update*60" --profile
+wasdon-zig run program.uasm --events "_start,_interact*3,_update*60" \
+    --set count=10 --set-bytes payload=data.bin --profile
 ```
 
 `_update` advances the emulated clock by one frame before each run.
+`--set <name>=<value>` (repeatable) parses scalar/string values according to
+each variable's declared Udon type, and `--set-bytes <name>=<path>` loads a
+raw file into a `SystemByteArray` variable before any event runs.
 
 ### Finding a miscompilation
 

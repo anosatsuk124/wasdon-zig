@@ -55,12 +55,18 @@ fn load(mod: wasm.Module, meta: ?wasm.UdonMeta) !Program {
 }
 
 fn loadWith(mod: wasm.Module, meta: ?wasm.UdonMeta, disable: translate_.Disable) !Program {
+    return loadOptions(mod, meta, .{ .disable = disable });
+}
+
+fn loadOptions(mod: wasm.Module, meta: ?wasm.UdonMeta, opts: translate_.Options) !Program {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     errdefer arena.deinit();
     const a = arena.allocator();
     var diag: translate_.Diagnostics = .init(a);
     var out: std.Io.Writer.Allocating = .init(a);
-    _ = translate_.translate(testing.allocator, mod, meta, &out.writer, .{ .diagnostics = &diag, .disable = disable }) catch |e| {
+    var options = opts;
+    options.diagnostics = &diag;
+    _ = translate_.translate(testing.allocator, mod, meta, &out.writer, options) catch |e| {
         std.debug.print("translation failed: {t}: {s}\n", .{ e, diag.message });
         return e;
     };
@@ -1721,6 +1727,38 @@ test "an import field can export the existing memory symbol" {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try testing.expectError(error.Invalid, translate_.translate(testing.allocator, mod, bad_meta, &out.writer, .{}));
+}
+
+test "stub_unknown_imports translates unbound host imports as halting stubs" {
+    const mod: wasm.Module = .{
+        .types_ = &.{ .{ .params = &.{.i32}, .results = &.{.i64} }, void_type },
+        .funcs = &.{1},
+        .imports = &.{.{ .module = "host", .name = "unbound_fn", .desc = .{ .func = 0 } }},
+        .globals = &.{.{ .ty = .{ .valtype = .i32, .mut = .mutable }, .init = &.{.{ .i32_const = 0 }} }},
+        .exports = &.{.{ .name = "run", .desc = .{ .func = 1 } }},
+        .codes = &.{.{ .locals = &.{}, .body = &.{
+            .{ .global_get = 0 },
+            ifElse(null, &.{ .{ .i32_const = 1 }, .{ .call = 0 }, .drop }, null),
+            .{ .i32_const = 42 },
+            .{ .global_set = 0 },
+        } }},
+    };
+    // Without stub_unknown_imports, translation aborts with error.Unsupported.
+    {
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try testing.expectError(error.Unsupported, translate_.translate(testing.allocator, mod, null, &out.writer, .{}));
+    }
+    // With stub_unknown_imports, translation succeeds, passes the checker, runs
+    // non-stubbed paths normally, and halts cleanly with an error log if called.
+    var p = try loadOptions(mod, null, .{ .stub_unknown_imports = true });
+    defer p.deinit();
+    _ = try p.vm.runEvent("run");
+    try testing.expectEqual(Value{ .int32 = 42 }, p.global("__G__g0"));
+    _ = p.vm.setVar("__G__g0", .{ .int32 = 1 });
+    _ = try p.vm.runEvent("run");
+    try testing.expectEqual(Value{ .int32 = 1 }, p.global("__G__g0"));
+    try testing.expect(std.mem.indexOf(u8, try p.vm.logText(), "host.unbound_fn") != null);
 }
 
 test "recursion: a local read before the call but used after it survives" {

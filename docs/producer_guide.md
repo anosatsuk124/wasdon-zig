@@ -335,10 +335,11 @@ wasdon_zig translate module.wasm --meta module.udon_meta.json -o module.uasm
 zig build                      # the translator: zig-out/bin/wasdon_zig
 zig build examples             # example modules: zig-out/wasm/*.wasm
 
-wasdon_zig inspect app.wasm    # size, imports, and anything unsupported
+wasdon_zig inspect app.wasm --imports --json    # full import list / machine-readable report
 wasdon_zig translate app.wasm -o app.uasm --stats
+wasdon_zig translate app.wasm --stub-unknown-imports --stats -o /dev/null  # preview size before binding host imports
 wasdon_zig check app.uasm      # Udon Assembly rules + node list + heap size
-wasdon_zig run app.uasm --events "_start,_update*60,_interact" --profile
+wasdon_zig run app.uasm --events "_start,_update*60,_interact" --set mode=1 --set-bytes data=payload.bin --profile
 ```
 
 `run` executes the program in the bundled Udon VM emulator

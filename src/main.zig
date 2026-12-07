@@ -21,26 +21,33 @@ const usage =
     \\      Use --lang <id> with search or show to include the pack's declarations.
     \\  wasdon version
     \\  wasdon-zig translate <input.wasm> [-o <output.uasm>] [--meta <file.json>] [--strict] [--stats]
+    \\                       [--stub-unknown-imports]
     \\      Translate a WebAssembly module to Udon Assembly (stdout without -o).
     \\      A module built for WASI (wasm32-wasi, wasm32-wasip1) needs nothing
     \\      more. --meta reads __udon_meta from a JSON file instead of from the
     \\      module; --strict rejects imports that are not Udon externs; --stats
-    \\      prints the size of the result, including the heap size it needs.
+    \\      prints the size of the result, including the heap size it needs;
+    \\      --stub-unknown-imports links unresolved non-extern imports as halting
+    \\      stubs so size and heap requirements can be previewed before binding them.
     \\      --without <a,b,…> leaves optimizations out, to see whether one of
     \\      them is behind a wrong result; an unknown name lists them.
-    \\  wasdon-zig inspect <input.wasm> [--meta <file.json>]
+    \\  wasdon-zig inspect <input.wasm> [--meta <file.json>] [--imports] [--json]
     \\      Report the module's size, its imports, and everything in it the
     \\      translator does not support — all of it, where `translate` stops
-    \\      at the first.
+    \\      at the first. --imports lists every import in module order; --json
+    \\      writes the complete report and import list as JSON.
     \\  wasdon-zig check <program.uasm>
     \\      Validate Udon Assembly against the spec and the Udon node list, and
     \\      report the heap size it needs.
     \\  wasdon-zig run <program.uasm> [--events <list>] [--profile [N]] [--quiet] [--max-steps N]
-    \\                 [--stop-at-store N]
+    \\                 [--set <name>=<value>] [--set-bytes <name>=<path>] [--stop-at-store N]
     \\      Execute Udon Assembly in the bundled Udon VM emulator and print the
     \\      log output plus executed-instruction statistics. <list> is a comma
     \\      separated event sequence, each optionally repeated with *N, e.g.
     \\      "_start,_interact*3,_update*60" (default: "_start").
+    \\      --set and --set-bytes (repeatable) populate Udon fields before events
+    \\      run; --set parses the value for the variable's declared type and
+    \\      --set-bytes loads a file into a SystemByteArray field.
     \\      --stop-at-store N halts at the N-th write to linear memory and
     \\      prints a digest of all writes so far: run two translations of one
     \\      module with the same N to find the first write where they differ.
@@ -83,15 +90,19 @@ pub fn main(init: std.process.Init) !u8 {
     }
     for ([_][]const u8{ "language", "init", "build", "nodes", "skills", "doctor" }) |sdk_cmd|
         if (std.mem.eql(u8, cmd, sdk_cmd)) return runSdk(&cli, args[1..]);
-    if (std.mem.eql(u8, cmd, "inspect")) return runInspect(&cli, rest);
-    for ([_][]const u8{ "translate", "run", "check", "linux-boot", "switch-test", "node-list", "node-catalog" }) |name| {
+    for ([_][]const u8{ "inspect", "translate", "run", "check", "linux-boot", "switch-test", "node-list", "node-catalog" }) |name| {
         if (!std.mem.eql(u8, cmd, name)) continue;
-        udon.nodes.loadForProcess(init) catch |err| return cli.fail(
-            "could not load the node catalog ({s}, {t}). Open your Worlds project in Unity, run `wasdon nodes setup` here with the .NET SDK, or set WASDON_NODE_CATALOG to an exported file.",
-            .{ init.environ_map.get("WASDON_NODE_CATALOG") orelse "project catalog", err },
-        );
+        udon.nodes.loadForProcess(init) catch |err| {
+            // Offline inspection still works for modules without SDK externs.
+            if (err == error.FileNotFound and std.mem.eql(u8, cmd, "inspect") and init.environ_map.get("WASDON_NODE_CATALOG") == null) break;
+            return cli.fail(
+                "could not load the node catalog ({s}, {t}). Open your Worlds project in Unity, run `wasdon nodes setup` here with the .NET SDK, or set WASDON_NODE_CATALOG to an exported file.",
+                .{ init.environ_map.get("WASDON_NODE_CATALOG") orelse "project catalog", err },
+            );
+        };
         break;
     }
+    if (std.mem.eql(u8, cmd, "inspect")) return runInspect(&cli, rest);
     if (std.mem.eql(u8, cmd, "node-catalog")) return udon.nodes.writeCatalog(&cli.out.interface, rest);
     if (std.mem.eql(u8, cmd, "node-list")) {
         // A closed pipe (`| head`) is the reader's choice, not a failure.
@@ -136,13 +147,22 @@ const optimization_names = names: {
 };
 
 fn runInspect(cli: *Cli, args: []const []const u8) !u8 {
+    var list_imports = false;
+    var as_json = false;
     var input: ?[]const u8 = null;
     var meta_path: ?[]const u8 = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--meta") and i + 1 < args.len) {
+        if (std.mem.eql(u8, args[i], "--meta")) {
             i += 1;
+            if (i == args.len) return cli.fail("--meta requires a path", .{});
             meta_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "--imports")) {
+            list_imports = true;
+        } else if (std.mem.eql(u8, args[i], "--json")) {
+            as_json = true;
+        } else if (args[i].len > 0 and args[i][0] == '-') {
+            return cli.fail("unknown option '{s}'", .{args[i]});
         } else if (input == null) {
             input = args[i];
         } else return cli.fail("inspect takes one WASM file", .{});
@@ -158,7 +178,15 @@ fn runInspect(cli: *Cli, args: []const []const u8) !u8 {
     } else wasdon_zig.wasm.parseUdonMetaFromModule(cli.arena, mod) catch null;
     const census = try wasdon_zig.translator.inspect.census(cli.arena, mod, meta);
     const w = &cli.out.interface;
-    try wasdon_zig.translator.inspect.report(&census, w);
+    if (as_json) {
+        try wasdon_zig.translator.inspect.reportJson(&census, w);
+    } else {
+        try wasdon_zig.translator.inspect.report(&census, w);
+        if (list_imports) {
+            try w.writeAll("\nImports in module order\n");
+            try wasdon_zig.translator.inspect.reportImports(mod, w);
+        }
+    }
     try w.flush();
     return @intFromBool(!census.translatable());
 }
@@ -201,12 +229,16 @@ fn runTranslate(cli: *Cli, args: []const []const u8) !u8 {
             }
         } else if (std.mem.eql(u8, a, "--strict")) {
             options.strict = true;
+        } else if (std.mem.eql(u8, a, "--stub-unknown-imports")) {
+            options.stub_unknown_imports = true;
         } else if (std.mem.eql(u8, a, "--stats")) {
             show_stats = true;
         } else if (a.len > 0 and a[0] == '-') {
             return cli.fail("unknown option '{s}'", .{a});
         } else input = a;
     }
+    if (options.strict == true and options.stub_unknown_imports)
+        return cli.fail("--stub-unknown-imports cannot be combined with --strict", .{});
     const in_path = input orelse return cli.fail("translate requires an input path", .{});
     const wasm_bytes = readFile(cli, in_path) catch |e| return cli.fail("cannot read {s}: {t}", .{ in_path, e });
 
@@ -270,11 +302,13 @@ fn runCheck(cli: *Cli, args: []const []const u8) !u8 {
 }
 
 fn runProgram(cli: *Cli, args: []const []const u8) !u8 {
+    const Assignment = struct { name: []const u8, value: []const u8, is_bytes_file: bool };
     var input: ?[]const u8 = null;
     var events: []const u8 = "_start";
     var profile_top: ?usize = null;
     var quiet = false;
     var options: udon.vm.Options = .{};
+    var assignments: std.ArrayList(Assignment) = .empty;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -282,6 +316,18 @@ fn runProgram(cli: *Cli, args: []const []const u8) !u8 {
             i += 1;
             if (i == args.len) return cli.fail("--events requires a list", .{});
             events = args[i];
+        } else if (std.mem.eql(u8, a, "--set") or std.mem.eql(u8, a, "--set-bytes")) {
+            const is_bytes = std.mem.eql(u8, a, "--set-bytes");
+            i += 1;
+            if (i == args.len) return cli.fail("{s} requires <name>=<value>", .{a});
+            const eq = std.mem.indexOfScalar(u8, args[i], '=') orelse
+                return cli.fail("{s} expects <name>=<value>, got '{s}'", .{ a, args[i] });
+            if (eq == 0) return cli.fail("{s} variable name cannot be empty", .{a});
+            try assignments.append(cli.arena, .{
+                .name = args[i][0..eq],
+                .value = args[i][eq + 1 ..],
+                .is_bytes_file = is_bytes,
+            });
         } else if (std.mem.eql(u8, a, "--max-steps")) {
             i += 1;
             if (i == args.len) return cli.fail("--max-steps requires a number", .{});
@@ -307,6 +353,25 @@ fn runProgram(cli: *Cli, args: []const []const u8) !u8 {
     for (prog.issues) |issue| return cli.fail("{s}:{d}: {s}", .{ path, issue.line, issue.message });
 
     const vm = try udon.vm.Vm.init(cli.arena, &prog, options);
+    for (assignments.items) |asg| {
+        if (asg.is_bytes_file) {
+            const data = std.Io.Dir.cwd().readFileAlloc(cli.init.io, asg.value, cli.arena, .unlimited) catch |e|
+                return cli.fail("cannot read bytes file '{s}' for --set-bytes {s}: {t}", .{ asg.value, asg.name, e });
+            vm.setVarBytes(asg.name, data) catch |e| switch (e) {
+                error.UnknownVariable => return cli.fail("--set-bytes: unknown variable '{s}'", .{asg.name}),
+                error.UnsupportedType => return cli.fail("--set-bytes: variable '{s}' is not a SystemByteArray", .{asg.name}),
+                error.InvalidValue => return cli.fail("--set-bytes: file '{s}' is too large for a SystemByteArray", .{asg.value}),
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+        } else {
+            vm.setVarFromString(asg.name, asg.value) catch |e| switch (e) {
+                error.UnknownVariable => return cli.fail("--set: unknown variable '{s}'", .{asg.name}),
+                error.UnsupportedType => return cli.fail("--set: variable '{s}' has an unsupported type for --set", .{asg.name}),
+                error.InvalidValue => return cli.fail("--set: invalid value '{s}' for variable '{s}'", .{ asg.value, asg.name }),
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+        }
+    }
     const w = &cli.out.interface;
     var steps: std.ArrayList(udon.vm.EventStat) = .empty;
     const outcome = vm.runScenario(events, &steps);
