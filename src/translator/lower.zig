@@ -74,6 +74,10 @@ const Entry = struct {
     flip: ?[]const u8 = null,
     /// The value is known to be ≥ 0 as a signed number.
     nonneg: bool = false,
+    /// The signed i64 value is a sign-extension of its low 32 bits.
+    fits_i32: bool = false,
+    /// Constant operand of a just-emitted modular addition.
+    addend: ?u64 = null,
     /// Index of the `PUSH` that names `sym` as an extern's result slot.
     def: u32 = no_def,
     /// `Asm.here()` right after that extern.
@@ -249,6 +253,8 @@ const Lowerer = struct {
     /// Per local: its current value is known to be ≥ 0. Tracked along
     /// straight-line code only; a label forgets everything.
     local_nonneg: []bool = &.{},
+    local_fits_i32: []bool = &.{},
+    local_constants: []?u64 = &.{},
     derived: [Translator.derived_slots]Derived = @splat(.{}),
     /// The slot handed out last; its value may still be waiting to be
     /// used, so it is not the next one replaced.
@@ -292,6 +298,9 @@ const Lowerer = struct {
         // Declared locals start at zero; parameters can be anything.
         self.local_nonneg = try self.t.arena().alloc(bool, self.f.locals.len);
         for (self.local_nonneg, 0..) |*known, i| known.* = i >= n_params;
+        self.local_fits_i32 = try self.t.arena().dupe(bool, self.local_nonneg);
+        self.local_constants = try self.t.arena().alloc(?u64, self.f.locals.len);
+        for (self.local_constants, 0..) |*value, i| value.* = if (i >= n_params and !self.f.bool_locals[i] and !self.f.byte_locals[i]) 0 else null;
 
         try self.ctrl.append(self.t.gpa, .{ .kind = .func, .label = 0, .types = self.f.ty.results, .height = 0 });
         if (try self.lowerBody(code.body)) try self.emitReturn();
@@ -418,7 +427,7 @@ const Lowerer = struct {
             .i64 => @as(i64, @bitCast(bits)) >= 0,
             else => false,
         };
-        try self.push(.{ .ty = ty, .kind = .konst, .bits = bits, .nonneg = nonneg });
+        try self.push(.{ .ty = ty, .kind = .konst, .bits = bits, .nonneg = nonneg, .fits_i32 = ty == .i64 and std.math.cast(i32, @as(i64, @bitCast(bits))) != null });
     }
 
     fn pushI32(self: *Lowerer, x: i32) Error!void {
@@ -429,7 +438,7 @@ const Lowerer = struct {
     /// (and unconsumed) for as long as the alias is used.
     fn alias(self: *Lowerer, e: *Entry) Error!Entry {
         if (e.kind == .konst) return e.*;
-        return .{ .ty = e.ty, .kind = .alias, .sym = try self.operand(e), .nonneg = e.nonneg };
+        return .{ .ty = e.ty, .kind = .alias, .sym = try self.operand(e), .nonneg = e.nonneg, .fits_i32 = e.fits_i32 };
     }
 
     /// Slot the entry's value can be read from, as its WASM type.
@@ -498,6 +507,13 @@ const Lowerer = struct {
             const d = try self.newTemp(pool);
             try self.a.call("SystemBitConverter.__ToBoolean__SystemByteArray_SystemInt32__SystemBoolean", &.{ mem.sym, sa, d });
             e.* = .{ .ty = .i32, .kind = .cond, .sym = d, .owned = true, .pool = pool };
+            return self.condBool(e, want);
+        }
+        if (!self.t.options.disable.boolean_ops and (e.kind == .byte_local or (e.kind == .mem and e.load.? == &loads.i32_load16_u))) {
+            const raw = if (e.kind == .byte_local) e.sym else try self.readRaw(e.load.?, (try self.memory()).sym, try self.loadAddress(e));
+            const conv = if (e.kind == .byte_local) "SystemConvert.__ToBoolean__SystemByte__SystemBoolean" else "SystemConvert.__ToBoolean__SystemUInt16__SystemBoolean";
+            e.* = try self.compute(.i32, try self.poolFor("SystemBoolean"), conv, &.{raw});
+            e.kind = .cond;
             return self.condBool(e, want);
         }
         const x = try self.operand(e);
@@ -596,7 +612,7 @@ const Lowerer = struct {
         const pool = try self.valPool(e.ty);
         const d = try self.newTemp(pool);
         try self.a.copy(e.sym, d);
-        e.* = .{ .ty = e.ty, .kind = .temp, .sym = d, .owned = true, .pool = pool, .nonneg = e.nonneg };
+        e.* = .{ .ty = e.ty, .kind = .temp, .sym = d, .owned = true, .pool = pool, .nonneg = e.nonneg, .fits_i32 = e.fits_i32 };
     }
 
     /// Detach every pending reference to local `i` before it is overwritten.
@@ -652,6 +668,8 @@ const Lowerer = struct {
         self.a.bind(label);
         self.forgetDerived();
         @memset(self.local_nonneg, false);
+        @memset(self.local_fits_i32, false);
+        @memset(self.local_constants, null);
     }
 
     fn isBoolLocal(self: *const Lowerer, i: u32) bool {
@@ -1161,7 +1179,7 @@ const Lowerer = struct {
                 try self.push(.{ .ty = .i32, .kind = .cond, .sym = try self.localSym(i), .nonneg = true });
             } else if (i < self.f.byte_locals.len and self.f.byte_locals[i]) {
                 try self.push(.{ .ty = .i32, .kind = .byte_local, .sym = try self.localSym(i), .local = i, .nonneg = true });
-            } else try self.push(.{ .ty = try self.localType(i), .kind = .local, .sym = try self.localSym(i), .local = i, .nonneg = self.localNonneg(i) }),
+            } else try self.push(.{ .ty = try self.localType(i), .kind = .local, .sym = try self.localSym(i), .local = i, .nonneg = self.localNonneg(i), .fits_i32 = i < self.local_fits_i32.len and self.local_fits_i32[i] }),
             .local_set, .local_tee => |i| {
                 if (self.isBoolLocal(i)) return self.setBoolLocal(i);
                 if (i < self.f.byte_locals.len and self.f.byte_locals[i]) {
@@ -1187,8 +1205,12 @@ const Lowerer = struct {
                 // through this local — `p = p.next` — whose address was
                 // derived from the old value just now.
                 self.forgetDerivedFrom(i);
-                if (i < self.local_nonneg.len) self.local_nonneg[i] = nonneg;
-                if (ins == .local_tee) try self.push(.{ .ty = try self.localType(i), .kind = .local, .sym = try self.localSym(i), .local = i, .nonneg = nonneg });
+                if (i < self.local_nonneg.len) {
+                    self.local_nonneg[i] = nonneg;
+                    self.local_fits_i32[i] = v.fits_i32;
+                    self.local_constants[i] = if (v.kind == .konst) v.bits else null;
+                }
+                if (ins == .local_tee) try self.push(.{ .ty = try self.localType(i), .kind = .local, .sym = try self.localSym(i), .local = i, .nonneg = nonneg, .fits_i32 = v.fits_i32 });
             },
             .global_get => |i| {
                 const g = try self.global(i);
@@ -1418,6 +1440,21 @@ const Lowerer = struct {
     fn binary(self: *Lowerer, ty: ValType, op: Bin) Error!void {
         var b = try self.pop();
         var a = try self.pop();
+        if (!self.t.options.disable.boolean_ops and ty == .i32 and a.kind == .cond and b.kind == .cond) {
+            const sig: ?[]const u8 = switch (op) {
+                .and_ => "SystemBoolean.__op_LogicalAnd__SystemBoolean_SystemBoolean__SystemBoolean",
+                .or_ => "SystemBoolean.__op_LogicalOr__SystemBoolean_SystemBoolean__SystemBoolean",
+                .xor => "SystemBoolean.__op_LogicalXor__SystemBoolean_SystemBoolean__SystemBoolean",
+                else => null,
+            };
+            if (sig) |name| {
+                const lhs = try self.condBool(&a, true);
+                const rhs = try self.condBool(&b, true);
+                try self.release(a);
+                try self.release(b);
+                return self.resultCond(name, null, &.{ lhs, rhs });
+            }
+        }
         const shift = op == .shl or op == .shr_s;
         if (isInt(ty)) {
             if (a.kind == .konst and b.kind == .konst) {
@@ -1426,12 +1463,21 @@ const Lowerer = struct {
             // A constant goes second, where the patterns below look for it.
             const commutes = op == .add or op == .mul or op == .and_ or op == .or_ or op == .xor;
             if (commutes and a.kind == .konst) std.mem.swap(Entry, &a, &b);
+            // Both additions are modular Wasm arithmetic. A memory immediate
+            // has different overflow rules and is never reassociated here.
+            if (!self.t.options.disable.scalar_addressing and op == .add and b.kind == .konst and a.addend != null and a.kind == .temp and a.def != no_def and a.def_end == self.a.here()) {
+                const sum = unsignedBits(ty, signed(ty, a.addend.?) +% signed(ty, b.bits));
+                self.a.code.items[a.def - 1].arg = try self.t.constSym(ty, sum);
+                a.addend = sum;
+                return self.push(a);
+            }
             // (x & m) & c is x & (m & c): narrow the constant of the `&`
             // just emitted instead of emitting another.
             if (op == .and_ and b.kind == .konst and a.mask != null and a.kind == .temp and a.def_end == self.a.here() and !self.t.options.disable.masks) {
                 const merged = a.mask.? & b.bits;
                 self.a.code.items[a.def - 1].arg = try self.t.constSym(ty, merged);
                 a.mask = merged;
+                a.fits_i32 = (a.fits_i32 and b.fits_i32) or merged <= std.math.maxInt(i32);
                 a.nonneg = a.nonneg or b.nonneg;
                 return self.push(a);
             }
@@ -1462,8 +1508,14 @@ const Lowerer = struct {
             .shr_s => a.nonneg,
             else => false,
         };
+        const fits_i32 = ty == .i64 and switch (op) {
+            .and_ => (a.fits_i32 and b.fits_i32) or (b.kind == .konst and b.bits <= std.math.maxInt(i32)),
+            .or_, .xor => a.fits_i32 and b.fits_i32,
+            .shr_s => a.fits_i32 or (b.kind == .konst and b.bits >= 32),
+            else => false,
+        };
         if (try self.invariantBinary(ty, op, a, b)) |sym| {
-            return self.push(.{ .kind = .alias, .ty = ty, .sym = sym, .nonneg = nonneg });
+            return self.push(.{ .kind = .alias, .ty = ty, .sym = sym, .nonneg = nonneg, .fits_i32 = fits_i32 });
         }
         const sa = try self.operand(&a);
         const sb = try self.operand(&b);
@@ -1472,6 +1524,8 @@ const Lowerer = struct {
         try self.result(ty, binSig(ty, op), &.{ sa, sb });
         const top = &self.stack.items[self.stack.items.len - 1];
         top.nonneg = nonneg;
+        top.fits_i32 = fits_i32;
+        if (op == .add and b.kind == .konst) top.addend = b.bits;
         if (op == .and_ and b.kind == .konst) top.mask = b.bits;
     }
 
@@ -1555,7 +1609,7 @@ const Lowerer = struct {
     fn eqz(self: *Lowerer, ty: ValType) Error!void {
         var a = try self.pop();
         if (a.kind == .konst) return self.pushI32(@intFromBool(a.bits == 0));
-        if (a.isByte()) _ = try self.condBool(&a, true);
+        if (a.isByte() or (!self.t.options.disable.boolean_ops and a.kind == .mem and a.load.? == &loads.i32_load16_u)) _ = try self.condBool(&a, true);
         if (a.kind == .cond) {
             a.negated = !a.negated;
             return self.push(a);
@@ -1595,6 +1649,13 @@ const Lowerer = struct {
     fn compare(self: *Lowerer, ty: ValType, op: Cmp, unsigned: bool) Error!void {
         var b = try self.pop();
         var a = try self.pop();
+        if (!self.t.options.disable.boolean_ops and ty == .i32 and (op == .eq or op == .ne)) {
+            if (a.kind == .konst and b.kind == .cond) std.mem.swap(Entry, &a, &b);
+            if (a.kind == .cond and b.kind == .konst and b.bits <= 1) {
+                a.negated = a.negated != ((op == .eq) == (b.bits == 0));
+                return self.push(a);
+            }
+        }
         if (isInt(ty) and a.kind == .konst and b.kind == .konst)
             return self.pushI32(@intFromBool(foldCmp(ty, op, a.bits, b.bits, unsigned)));
         if (ty == .i32 and bothBytes(a, b)) {
@@ -1793,17 +1854,40 @@ const Lowerer = struct {
             try self.pushConst(.i64, 0xFFFF_FFFF);
             try self.binary(.i64, .and_);
         }
-        self.stack.items[self.stack.items.len - 1].nonneg = !is_signed or nonneg;
+        const top = &self.stack.items[self.stack.items.len - 1];
+        top.nonneg = !is_signed or nonneg;
+        top.fits_i32 = is_signed or nonneg;
     }
 
     /// `i32.wrap_i64`. `Convert.ToInt32(Int64)` is range-checked, so the low
     /// half is sign-extended in place first.
     fn wrap(self: *Lowerer) Error!void {
-        const a = try self.pop();
+        var a = try self.pop();
         if (a.kind == .konst) return self.pushConst(.i32, a.bits & 0xFFFF_FFFF);
+        if (!self.t.options.disable.narrowing and a.kind == .mem and a.load.? == &loads.i64_load) {
+            // An i32 read alone would incorrectly succeed in the last four
+            // bytes. Keep the wide read as the bounds check for dynamic
+            // addresses. Both reads use the same address and byte array.
+            const mem = (try self.memory()).sym;
+            const inside = a.base == .konst and a.bits + 8 <= @as(u64, self.t.initial_pages) * 65536;
+            const addr = try self.loadAddress(&a);
+            if (!inside) {
+                const pool = try self.valPool(.i64);
+                const scratch = try self.newTemp(pool);
+                try self.a.call(loads.i64_load.read, &.{ mem, addr, scratch });
+                try self.freeTemp(pool, scratch);
+            }
+            return self.result(.i32, loads.i32_get, &.{ mem, addr });
+        }
+        const fits = a.fits_i32;
         try self.push(a);
+        if (fits and !self.t.options.disable.narrowing) return self.simple(.i32, 1, "SystemConvert.__ToInt32__SystemInt64__SystemInt32");
         try self.pushI32(32);
         try self.binary(.i64, .shl);
+        // In this target ABI hash(hi:lo) = hi XOR lo, so hash(x << 32)
+        // returns the original low word for every possible Int64.
+        const hash = "SystemInt64.__GetHashCode__SystemInt32";
+        if (self.t.options.int64_xor_hash and udon.nodes.exists(hash)) return self.simple(.i32, 1, hash);
         try self.pushI32(32);
         try self.binary(.i64, .shr_s);
         try self.simple(.i32, 1, "SystemConvert.__ToInt32__SystemInt64__SystemInt32");
@@ -1819,6 +1903,11 @@ const Lowerer = struct {
             if (discarded.kind == .mem) try self.loadNow(discarded);
             try self.release(discarded.*);
             return self.push(if (c.bits != 0) v1 else v2);
+        }
+        if (!self.t.options.disable.boolean_ops and v1.ty == .i32 and v1.kind == .konst and v2.kind == .konst and v1.bits <= 1 and v2.bits == 1 - v1.bits) {
+            _ = try self.condAny(&c, true);
+            if (v1.bits == 0) c.negated = !c.negated;
+            return self.push(c);
         }
         const ty = v1.ty;
         const end = try self.a.newLabel();
@@ -1836,6 +1925,9 @@ const Lowerer = struct {
             self.a.bind(end);
             try self.release(other);
             kept.def = no_def;
+            kept.addend = null;
+            kept.mask = null;
+            kept.fits_i32 = v1.fits_i32 and v2.fits_i32;
             kept.nonneg = v1.nonneg and v2.nonneg;
             return self.push(kept);
         }
@@ -1853,7 +1945,7 @@ const Lowerer = struct {
         self.a.bind(end);
         try self.release(v1);
         try self.release(v2);
-        try self.push(.{ .ty = ty, .kind = .temp, .sym = d, .owned = true, .pool = pool, .nonneg = v1.nonneg and v2.nonneg });
+        try self.push(.{ .ty = ty, .kind = .temp, .sym = d, .owned = true, .pool = pool, .nonneg = v1.nonneg and v2.nonneg, .fits_i32 = v1.fits_i32 and v2.fits_i32 });
     }
 
     // ------------------------------------------------------------------
@@ -1884,6 +1976,7 @@ const Lowerer = struct {
             if (e.kind == .local and e.local < self.local_nonneg.len) self.local_nonneg[e.local] = true;
         }
         if (e.kind == .local) return self.derive(.add, e.local, e.sym, offset);
+        e.addend = null;
         try self.push(e.*);
         try self.pushConst(.i32, offset);
         try self.binary(.i32, .add);
@@ -1898,7 +1991,7 @@ const Lowerer = struct {
         _ = try self.memory();
         var addr = try self.pop();
         if (addr.kind == .mem) try self.loadNow(&addr);
-        var e: Entry = .{ .ty = op.ty, .kind = .mem, .load = op, .offset = m.offset, .nonneg = op.nonneg, .base = addr.kind, .base_nonneg = addr.nonneg };
+        var e: Entry = .{ .ty = op.ty, .kind = .mem, .load = op, .offset = m.offset, .nonneg = op.nonneg, .fits_i32 = op.ty == .i64 and (op.size < 4 or op == &loads.i64_load32_s), .base = addr.kind, .base_nonneg = addr.nonneg };
         switch (addr.kind) {
             .konst => {
                 const sum = addr.bits + m.offset;
@@ -1948,6 +2041,7 @@ const Lowerer = struct {
             e.* = try self.compute(op.ty, try self.valPool(op.ty), widen, &.{raw});
         } else e.* = try self.compute(op.ty, try self.valPool(op.ty), op.read, &.{ mem.sym, sa });
         e.nonneg = op.nonneg;
+        e.fits_i32 = op.ty == .i64 and (op.size < 4 or op == &loads.i64_load32_s);
     }
 
     /// The narrow value of a load, in a scratch slot of its .NET type that
@@ -2008,7 +2102,9 @@ const Lowerer = struct {
         }
         const sa = try self.effectiveAddress(&addr, m.offset);
         const c0 = try self.t.constI32(0);
-        if (v.kind == .byte_local and size == 1) {
+        if (v.kind == .konst and size == 1 and !self.t.options.disable.scalar_addressing) {
+            try self.a.call("SystemByteArray.__Set__SystemInt32_SystemByte__SystemVoid", &.{ mem.sym, sa, try self.t.constByte(@truncate(v.bits)) });
+        } else if (v.kind == .byte_local and size == 1) {
             try self.a.call("SystemByteArray.__Set__SystemInt32_SystemByte__SystemVoid", &.{ mem.sym, sa, v.sym });
         } else if (v.kind == .konst) {
             const off = try self.t.poolOffset(size, if (size == 8) v.bits else v.bits & ((@as(u64, 1) << @intCast(@as(u32, size) * 8)) - 1));
@@ -2079,11 +2175,18 @@ const Lowerer = struct {
     //  Calls
     // ------------------------------------------------------------------
 
+    const Frame = struct {
+        slots: []const Sym = &.{},
+        constants: []const Reset = &.{},
+        const Reset = struct { src: Sym, dst: Sym };
+    };
+
     /// What a call that may re-enter this function has to preserve: the
     /// locals still read afterwards, the operands waiting below the call's
     /// arguments, and the return address. Block result slots and scratch
     /// slots are never live across a call.
-    fn frameSlots(self: *Lowerer, below: usize) Error![]Sym {
+    fn frameSlots(self: *Lowerer, below: usize) Error!Frame {
+        var constants: std.ArrayList(Frame.Reset) = .empty;
         var list: std.ArrayList(Sym) = .empty;
         const a = self.t.arena();
         const call = self.current.?;
@@ -2095,11 +2198,18 @@ const Lowerer = struct {
             const pending = for (self.stack.items[0..below]) |e| {
                 if ((e.kind == .local or e.kind == .byte_local) and e.local == i) break true;
             } else false;
-            if (pending or self.t.options.disable.liveness or self.live.liveAfter(call, i)) try list.append(a, sym);
+            if (!pending and !self.t.options.disable.liveness and !self.live.liveAfter(call, i)) continue;
+            if (!self.t.options.disable.frame_constants) {
+                if (self.local_constants[i]) |bits| {
+                    try constants.append(a, .{ .src = try self.t.constSym(self.f.local_types[i], bits), .dst = sym });
+                    continue;
+                }
+            }
+            try list.append(a, sym);
         }
         for (self.stack.items[0..below]) |e| if (e.owned) try list.append(a, e.sym);
         if (self.f.ret == .indirect) try list.append(a, self.f.ra);
-        return list.items;
+        return .{ .slots = list.items, .constants = constants.items };
     }
 
     /// Slot *k* goes to column *k* at the current depth: one extern per
@@ -2113,7 +2223,9 @@ const Lowerer = struct {
         try self.a.call(binSig(.i32, .add), &.{ depth, try self.t.constI32(1), depth });
     }
 
-    fn restoreFrame(self: *Lowerer, slots: []const Sym) Error!void {
+    fn restoreFrame(self: *Lowerer, frame: Frame) Error!void {
+        for (frame.constants) |reset| try self.a.copy(reset.src, reset.dst);
+        const slots = frame.slots;
         if (slots.len == 0) return;
         const depth = try self.t.frameDepth();
         try self.a.call(binSig(.i32, .sub), &.{ depth, try self.t.constI32(1), depth });
@@ -2160,11 +2272,11 @@ const Lowerer = struct {
             // any argument that still reads one must be detached first.
             for (self.stack.items[below..]) |*e| if (e.kind == .local and e.local < n) try self.materialize(e);
         }
-        const slots: []const Sym = if (reenters) try self.frameSlots(below) else &.{};
-        try self.saveFrame(slots);
+        const frame: Frame = if (reenters) try self.frameSlots(below) else .{};
+        try self.saveFrame(frame.slots);
         try self.passArguments(callee.locals[0..n], !reenters);
         try self.t.emitCall(callee);
-        try self.restoreFrame(slots);
+        try self.restoreFrame(frame);
         try self.pushResultsOf(callee.ty);
     }
 
@@ -2178,8 +2290,8 @@ const Lowerer = struct {
         try self.flushShared(null, below);
 
         const reenters = self.t.mayReenterIndirect(self.f_idx, type_index);
-        const slots: []const Sym = if (reenters) try self.frameSlots(below) else &.{};
-        try self.saveFrame(slots);
+        const frame: Frame = if (reenters) try self.frameSlots(below) else .{};
+        try self.saveFrame(frame.slots);
         const dsts = try self.t.arena().alloc(Sym, n);
         for (dsts, ty.params, 0..) |*d, p, k| d.* = try self.t.indArg(@intCast(k), p);
         try self.passArguments(dsts, !reenters);
@@ -2195,7 +2307,7 @@ const Lowerer = struct {
         try self.a.jumpIndirect(target);
         self.a.bind(back);
         try self.freeTemp(try self.poolFor("SystemUInt32"), target);
-        try self.restoreFrame(slots);
+        try self.restoreFrame(frame);
         try self.pushResultsOf(ty);
     }
 

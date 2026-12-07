@@ -31,6 +31,8 @@ const usage =
     \\      stubs so size and heap requirements can be previewed before binding them.
     \\      --without <a,b,…> leaves optimizations out, to see whether one of
     \\      them is behind a wrong result; an unknown name lists them.
+    \\      --target-int64-xor-hash uses a target where Int64.GetHashCode is the
+    \\      XOR of the two 32-bit words (verified Unity 2022.3 Mono profiles).
     \\  wasdon-zig inspect <input.wasm> [--meta <file.json>] [--imports] [--json]
     \\      Report the module's size, its imports, and everything in it the
     \\      translator does not support — all of it, where `translate` stops
@@ -213,6 +215,8 @@ fn runTranslate(cli: *Cli, args: []const []const u8) !u8 {
             i += 1;
             if (i == args.len) return cli.fail("--meta requires a path", .{});
             meta_path = args[i];
+        } else if (std.mem.eql(u8, a, "--target-int64-xor-hash")) {
+            options.int64_xor_hash = true;
         } else if (std.mem.eql(u8, a, "--without")) {
             i += 1;
             if (i == args.len) return cli.fail("--without requires a list of optimizations", .{});

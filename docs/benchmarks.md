@@ -843,6 +843,37 @@ Both runs used the same CLI binary and Worlds SDK 3.10.6 catalog. The raw
 header matched byte for byte. C Julia `SelfTest` executed 2,734,665 Udon
 instructions with both packs.
 
+## Correctness fixes and post-0.3.1 passes
+
+Measured with `WASDON_NODE_CATALOG=test/catalog.txt zig build stats` comparing
+`v0.3.1` (`5d4db12`) against the portable defaults after adding 33-bit memory
+effective-address checks, runtime `call_indirect` signature checks, typed
+recursion frame columns (`frames.zig`), `i32.wrap_i64` narrowing and low-word
+shadows (`narrow.zig`, `projections.zig`), native Boolean consumers, modular
+add reassociation, and scalar constant byte stores:
+
+| Example | instr before | after | heap before | after | executed instr before | after | executed externs before | after |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `wasm-bench` | 12125 | 12126 | 982 | 998 | 41356 | 41949 | 7450 | 7669 |
+| `udon-orbit` | 188 | 188 | 68 | 68 | 8123 | 8123 | 1926 | 1926 |
+| `pi` | 621 | 624 | 102 | 106 | 316040 | 316043 | 65314 | 65317 |
+| `mandelbrot` | 974 | 983 | 206 | 208 | 4149134 | 4173722 | 858461 | 866657 |
+| `image-codec` | 3092 | 3121 | 289 | 295 | 1756987 | 1776984 | 374589 | 381514 |
+| `ragdoll` | 2723 | 2753 | 302 | 306 | 10240339 | 10590085 | 2354751 | 2471337 |
+| `blockfall` | 3141 | 3165 | 370 | 376 | 586971 | 592125 | 119916 | 122347 |
+| `sort-bench-zig` | 2051 | 2040 | 128 | 127 | 3487 | 3473 | 656 | 652 |
+| `grid-bench` | 4703 | 4702 | 255 | 260 | 543841 | 543844 | 125554 | 125555 |
+| `julia-reference` | 1296 | 1287 | 172 | 175 | 2662620 | 2662611 | 620769 | 620767 |
+| `wasi-hello` | 35935 | 37386 | 2272 | 2331 | 49956 | 50257 | 9523 | 9618 |
+| `bench-zig` | 12084 | 12084 | 1297 | 1297 | 1204697 | 1204697 | 153673 | 153673 |
+
+Small 32-bit examples with nonzero memory immediates pay the checked
+`Convert.ToUInt32` base guard needed for 33-bit WebAssembly address semantics;
+typed frame columns replace boxed `SystemObjectArray` spills with typed value
+arrays at the same instruction count (avoiding CLR boxing and GC allocation on
+Unity's `UdonVM`), and `i64`-heavy workloads benefit further from narrowing,
+low-word shadows, and the opt-in `--target-int64-xor-hash` flag.
+
 ## How the numbers are produced
 
 ```sh

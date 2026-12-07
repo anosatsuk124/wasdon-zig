@@ -121,12 +121,19 @@ Because the element is little-endian in memory, copying its first `n` bytes
 is exactly `store8` / `store16` / `store32`. Every store is two externs and
 allocates nothing.
 
-**Constant stores are one extern.** The bytes of a constant are placed in
-the constant pool (`docs/spec_numeric_conversion.md` §5), and the store is
+**Constant stores are one extern.** Single-byte constant stores use
+`SystemByteArray.Set(mem, a, __c_u8_v)` directly (`--without
+scalar_addressing`). Wider constant stores copy their bytes from the
+constant pool (`docs/spec_numeric_conversion.md` §5):
 
 ```
 Buffer.BlockCopy(__kpool, <offset>, mem, a, n)
 ```
+
+Adjacent modular `i32`/`i64` constant additions `(x + c1) + c2` are
+reassociated (`--without scalar_addressing`, kept strictly separate from
+33-bit memory immediates), and repeated `local + constant` expressions in a
+basic block share a synthetic local (`--without address_cse`).
 
 ## 5. Effective address
 

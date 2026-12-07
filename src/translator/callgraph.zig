@@ -373,6 +373,61 @@ pub fn analyze(gpa: std.mem.Allocator, mod: wasm.Module, num_imported: u32, tabl
     return info;
 }
 
+/// Rewrite a known index in a private immutable table before constructing
+/// the call graph. Type equality is structural (two different type indices
+/// can describe the same function). Leave the general dispatch in place
+/// for tables a host can supply or mutate.
+pub fn directTableCalls(a: std.mem.Allocator, mod: wasm.Module, slots: []const ?u32, imported: u32) ![]const wasm.module.Code {
+    if (slots.len == 0) return mod.codes;
+    for (mod.imports) |imp| if (imp.desc == .table) return mod.codes;
+    for (mod.exports) |exp| if (exp.desc == .table) return mod.codes;
+    const Pass = struct {
+        fn body(alloc: std.mem.Allocator, m: wasm.Module, table: []const ?u32, n: u32, instructions: []const Instruction) std.mem.Allocator.Error![]const Instruction {
+            var copy: ?[]Instruction = null;
+            for (instructions, 0..) |ins, i| {
+                var op = ins;
+                switch (op) {
+                    .block, .loop => |*b| {
+                        const sub = try body(alloc, m, table, n, b.body);
+                        if (sub.ptr == b.body.ptr) continue;
+                        b.body = sub;
+                    },
+                    .if_ => |*b| {
+                        const yes = try body(alloc, m, table, n, b.then_body);
+                        const no = if (b.else_body) |old| try body(alloc, m, table, n, old) else null;
+                        if (yes.ptr == b.then_body.ptr and (no == null or no.?.ptr == b.else_body.?.ptr)) continue;
+                        b.then_body = yes;
+                        b.else_body = no;
+                    },
+                    .call_indirect => |sig| {
+                        if (i == 0 or instructions[i - 1] != .i32_const or sig >= m.types_.len) continue;
+                        const index: u32 = @bitCast(instructions[i - 1].i32_const);
+                        if (index >= table.len) continue;
+                        const f = table[index] orelse continue;
+                        if (f < n or !sameFuncType(m.types_[sig], m.types_[m.funcs[f - n]])) continue;
+                        if (copy == null) copy = try alloc.dupe(Instruction, instructions);
+                        copy.?[i - 1] = .nop;
+                        op = .{ .call = f };
+                    },
+                    else => continue,
+                }
+                if (copy == null) copy = try alloc.dupe(Instruction, instructions);
+                copy.?[i] = op;
+            }
+            return copy orelse instructions;
+        }
+    };
+    var codes: ?[]wasm.module.Code = null;
+    for (mod.codes, 0..) |code, i| {
+        const body = try Pass.body(a, mod, slots, imported, code.body);
+        if (body.ptr != code.body.ptr) {
+            if (codes == null) codes = try a.dupe(wasm.module.Code, mod.codes);
+            codes.?[i].body = body;
+        }
+    }
+    return codes orelse mod.codes;
+}
+
 // ------------------------------- tests -------------------------------
 
 const testing = std.testing;

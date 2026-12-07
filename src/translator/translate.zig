@@ -65,6 +65,9 @@ pub const Options = struct {
     stub_unknown_imports: bool = false,
     /// Run the control-flow cleanup pass over the emitted code.
     optimize: bool = true,
+    /// Target contract: Int64.GetHashCode is the XOR of its two 32-bit words.
+    /// The portable default assumes only the public CLR numeric API.
+    int64_xor_hash: bool = false,
     /// Individual optimizations to leave out. The result is slower and
     /// equally correct, which is the point: translating a failing program
     /// with one of these set tells whether that optimization is to blame.
@@ -73,6 +76,24 @@ pub const Options = struct {
 };
 
 pub const Disable = struct {
+    /// Spill even values that can be reconstructed from a literal.
+    frame_constants: bool = false,
+    /// Keep every re-entrant spill column as an object array.
+    typed_frames: bool = false,
+    /// Keep constant-index calls through private function tables indirect.
+    direct_table_calls: bool = false,
+    /// Retain full-width producers and sign-extension around wrapped values.
+    narrowing: bool = false,
+    /// Keep frequently projected locals exclusively in their original representation.
+    local_projections: bool = false,
+    /// Recompute repeated low-word projections of a local.
+    projection_cse: bool = false,
+    /// Materialize compound Boolean expressions as integers.
+    boolean_ops: bool = false,
+    /// Recompute repeated local-plus-constant address expressions.
+    address_cse: bool = false,
+    /// Keep chains of modular additions and scalar constant byte stores.
+    scalar_addressing: bool = false,
     /// Retain redundant unit-stride loop induction variables.
     induction: bool = false,
     /// Keep invariant integer arithmetic inside loops.
@@ -372,6 +393,19 @@ pub const Translator = struct {
     fn run(self: *Translator) Error!void {
         try self.collectFunctions();
         try self.collectTable();
+        if (!self.options.disable.direct_table_calls)
+            self.mod.codes = try callgraph.directTableCalls(self.arena(), self.mod, self.table, self.num_imported_funcs);
+        if (!self.options.disable.narrowing or !self.options.disable.projection_cse or !self.options.disable.address_cse or !self.options.disable.local_projections) {
+            const codes = try self.arena().dupe(wasm.module.Code, self.mod.codes);
+            for (codes, self.mod.funcs) |*code, i| {
+                const params = self.mod.types_[i].params;
+                if (!self.options.disable.narrowing or !self.options.disable.projection_cse or !self.options.disable.address_cse)
+                    code.* = try @import("narrow.zig").optimize(self.arena(), code.*, params.len, !self.options.disable.narrowing, !self.options.disable.projection_cse, !self.options.disable.address_cse);
+                if (!self.options.disable.local_projections)
+                    code.* = try @import("projections.zig").optimize(self.arena(), code.*, params);
+            }
+            self.mod.codes = codes;
+        }
         self.cg = callgraph.analyze(self.arena(), self.mod, self.num_imported_funcs, self.table_funcs) catch return error.OutOfMemory;
         try self.collectEvents();
         try self.markReachable();
@@ -1307,11 +1341,6 @@ pub const Translator = struct {
         };
         for (self.store_arrays, array_ctors) |slot, ctor| if (slot) |s| try a.call(ctor, &.{ c1, s });
         if (self.utf8) |s| try a.call("SystemTextEncoding.__get_UTF8__SystemTextEncoding", &.{s});
-        if (self.frame_columns.items.len != 0) {
-            const depth: u32 = if (self.meta) |m| m.options.call_stack_size orelse 1024 else 1024;
-            const n = try self.constI32(@intCast(depth));
-            for (self.frame_columns.items) |column| try a.call("SystemObjectArray.__ctor__SystemInt32__SystemObjectArray", &.{ n, column });
-        }
         if (self.bool_true) |s| try a.call("SystemInt32.__op_Equality__SystemInt32_SystemInt32__SystemBoolean", &.{ c0, c0, s });
 
         if (self.table_sym) |tbl| {
@@ -1344,6 +1373,10 @@ pub const Translator = struct {
         }
 
         for (global_inits) |copy| try a.copy(copy.src, copy.dst);
+        if (self.frame_columns.items.len != 0) {
+            const depth: u32 = if (self.meta) |m| m.options.call_stack_size orelse 1024 else 1024;
+            try @import("frames.zig").initialize(self, try self.constI32(@intCast(depth)));
+        }
 
         if (self.mod.start) |s| {
             const f = &self.funcs[s];

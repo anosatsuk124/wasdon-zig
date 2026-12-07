@@ -149,6 +149,10 @@ that was just computed retargets the computation to the register.
 - Each table function has a **trampoline** that copies `__ia*` into its own
   parameter slots and `__ind_RA` into its `__{fn}_RA__`, then jumps to its
   entry. Table functions always use `indirect` mode.
+- Constant-index calls through a private, non-imported, non-exported table
+  whose final active element matches the call signature structurally are
+  rewritten to direct calls before call-graph construction
+  (`callgraph.directTableCalls`, disabled with `--without direct_table_calls`).
 - Empty table slots and slots whose function does not match any reachable
   `call_indirect` signature hold the address of the trap routine. An
   out-of-range index raises a .NET exception in the lookup.
@@ -181,7 +185,11 @@ Code after an unconditional branch is not lowered.
 
 **Comparisons stay Boolean.** A comparison produces a `SystemBoolean`
 *condition* entry. `if`, `br_if` and `select` consume it directly; `i32.eqz`
-of a condition only flips a flag. Where a consumer needs the opposite sense
+of a condition only flips a flag; bitwise `and`/`or`/`xor` of two conditions
+use `SystemBoolean.op_Logical*`; comparisons of a condition against 0 or 1
+and complementary `0`/`1` `select`s stay Boolean (`--without boolean_ops`);
+and `byte_local` or `i32.load16_u` truth tests convert directly via
+`SystemConvert.ToBoolean`. Where a consumer needs the opposite sense
 and the comparison is still the last instruction, the comparison's extern is
 swapped for its inverse (`<` ↔ `≥`, …; for floats only `==` ↔ `!=`, because
 the others differ on NaN) instead of negating at run time. A condition is
@@ -272,12 +280,22 @@ __frame_depth -= 1
 for the k-th slot s:           s = __frame{k}[__frame_depth]
 ```
 
-The recursion stack is stored by column: `__frame{k}` is a
-`SystemObjectArray` holding the *k*-th saved slot of every active frame,
-and one counter indexes them all. Saving *n* slots is therefore *n* + 1
-externs and restoring them *n* + 1 — one `Set` or `Get` per slot plus the
-counter — where a single stack with a moving top needs two per slot each
-way.
+The recursion stack is stored by column: `__frame{k}` holds the *k*-th saved
+slot of every active frame, indexed by one counter (`__frame_depth`). After
+lowering all functions and trampolines, `src/translator/frames.zig` analyzes
+`COPY` edges and `EXTERN` outputs so columns storing proven scalar value
+types (`Int32`, `Int64`, `Single`, `Double`, `UInt32`, and where present in
+the catalog `Boolean` and `Byte`) use typed arrays (`SystemInt32Array`, …)
+instead of `SystemObjectArray`, eliminating managed boxing and GC allocation
+(`--without typed_frames` keeps `SystemObjectArray`). Slots that may carry
+opaque SDK handles, mixed types, or `ref`/`out` writes stay in
+`SystemObjectArray`. When different callers save different types at the same
+ordinal `k`, additional typed arrays `__frame{k}_{Type}` are declared. Live
+locals whose reaching value is a known literal are restored with `COPY` on
+return rather than spilled to frame columns (`--without frame_constants`).
+Saving *n* slots is therefore *n* + 1 externs and restoring them *n* + 1 —
+one `Set` or `Get` per slot plus the counter — where a single stack with a
+moving top needs two per slot each way.
 
 **Only live slots are saved.** The slots are
 
