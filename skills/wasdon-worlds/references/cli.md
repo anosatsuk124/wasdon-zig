@@ -52,10 +52,10 @@ ancestor that has one).
 
 | command | does |
 |---|---|
-| `wasdon inspect MODULE.wasm [--meta FILE]` | size, imports, everything the translator does not support |
-| `wasdon translate MODULE.wasm [-o OUT.uasm] [--meta FILE] [--strict] [--stats]` | WebAssembly → Udon Assembly |
+| `wasdon inspect MODULE.wasm [--meta FILE] [--imports] [--json]` | size, imports, everything the translator does not support (untruncated; `--imports` lists all imports in module order, `--json` emits JSON) |
+| `wasdon translate MODULE.wasm [-o OUT.uasm] [--meta FILE] [--strict] [--stats] [--stub-unknown-imports] [--target-int64-xor-hash]` | WebAssembly → Udon Assembly (`--stub-unknown-imports` stubs unbound non-extern imports to preview size/heap stats; `--target-int64-xor-hash` enables 2-extern `i32.wrap_i64` on verified Unity 2022.3 Mono runtimes) |
 | `wasdon check PROGRAM.uasm` | Udon Assembly rules, node list, heap size (must be 0 errors) |
-| `wasdon run PROGRAM.uasm [--events "_start,_interact*3,_update*60"] [--profile [N]] [--quiet] [--max-steps N]` | run events in the Udon VM emulator; logs, instruction and extern counts |
+| `wasdon run PROGRAM.uasm [--events "_start,_interact*3,_update*60"] [--set NAME=VALUE] [--set-bytes NAME=PATH] [--profile [N]] [--quiet] [--max-steps N]` | run events in the Udon VM emulator with optional field injection; logs, instruction and extern counts |
 
 Modules built for WASI preview 1 (`wasm32-wasi`, `wasm32-wasip1`) translate
 as they are: stdout lines become `Debug.Log`.

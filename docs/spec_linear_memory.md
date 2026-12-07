@@ -65,7 +65,7 @@ the consumer do better than "read, then use":
 
 | The loaded value is… | Emitted instead | Externs |
 |---|---|---:|
-| stored straight back (`load` then `store` of at most the loaded width) | `Buffer.BlockCopy(mem, src, mem, dst, n)` | 1, not 3–4 |
+| stored straight back (`load` then `store` of the same width) | `Buffer.BlockCopy(mem, src, mem, dst, n)` | 1, not 3–4 |
 | a byte tested for zero (`if`, `br_if`, `select`, `eqz`, `== 0`, `!= 0`) | `BitConverter.ToBoolean(mem, a)` | 1, not 3 |
 | a byte combined with another byte or a constant 0–255 by `+ - * & \| ^ << >>` or a comparison | `SystemByteArray.Get` then the `SystemByte` operator | 2, not 3 |
 | anything else | the load from the table above | |
@@ -95,10 +95,10 @@ Its address must be stable for it to stay pending at all: a constant, a
 local, or a temporary the entry owns. A load from any other address (a
 global, say) is emitted at once.
 
-Deferral means an out-of-bounds load whose value is never used (`drop`)
-does not fault, and one that is used faults where it is used rather than
-where it was written. WASM traps at the load; here the event ends either
-way.
+Pending loads whose values are discarded (`drop`, constant-condition
+`select`, or values left below a `br`/`return`/`br_table`) and wider loads
+feeding a narrower truncating store are materialized first so out-of-bounds
+reads still trap as WebAssembly requires.
 
 ## 4. Stores
 
@@ -121,18 +121,37 @@ Because the element is little-endian in memory, copying its first `n` bytes
 is exactly `store8` / `store16` / `store32`. Every store is two externs and
 allocates nothing.
 
-**Constant stores are one extern.** The bytes of a constant are placed in
-the constant pool (`docs/spec_numeric_conversion.md` §5), and the store is
+**Constant stores are one extern.** Single-byte constant stores use
+`SystemByteArray.Set(mem, a, __c_u8_v)` directly (`--without
+scalar_addressing`). Wider constant stores copy their bytes from the
+constant pool (`docs/spec_numeric_conversion.md` §5):
 
 ```
 Buffer.BlockCopy(__kpool, <offset>, mem, a, n)
 ```
 
+Adjacent modular `i32`/`i64` constant additions `(x + c1) + c2` are
+reassociated (`--without scalar_addressing`, kept strictly separate from
+33-bit memory immediates), and repeated `local + constant` expressions in a
+basic block share a synthetic local (`--without address_cse`).
+
 ## 5. Effective address
 
-`a = base + memarg.offset`. When the base is a constant the sum is folded;
-when the offset is zero the base slot is used directly; otherwise one
-`SystemInt32.op_Addition` computes it.
+`a = base + memarg.offset` in unsigned 33-bit arithmetic, as WebAssembly
+requires. Since linear memory is a single `SystemByteArray` indexed by a
+non-negative `Int32`:
+
+- When `offset == 0`, the base slot is passed directly (a negative `Int32`,
+  i.e., `base >= 2^31`, fails the array bounds check on its own).
+- When `offset > Int32.MaxValue` or a constant `base + offset > Int32.MaxValue`,
+  the effective address is `-1`, which always traps.
+- When `0 < offset <= Int32.MaxValue` and `base` is dynamic and not already
+  known to be non-negative, the translator emits a checked
+  `SystemConvert.ToUInt32(Int32)` before the addition so a negative CLR base
+  cannot wrap back into a valid index; once checked, a local base is marked
+  non-negative for the remainder of the straight-line block. With a
+  non-negative base and positive `Int32` offset, any 32-bit signed overflow
+  produces a negative `Int32`, which always traps.
 
 **Derived values are remembered.** When the base is a local, the sum goes
 to one of eight shared slots (`__derived0` … `__derived7`) together with a

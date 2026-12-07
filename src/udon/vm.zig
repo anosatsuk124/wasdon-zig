@@ -340,10 +340,64 @@ pub const Vm = struct {
         return self.heap[i];
     }
 
+    pub const SetVarError = error{ UnknownVariable, UnsupportedType, InvalidValue, OutOfMemory };
+
     pub fn setVar(self: *Vm, name: []const u8, v: Value) bool {
         const i = self.prog.varIndex(name) orelse return false;
         self.heap[i] = v;
         return true;
+    }
+
+    /// Parse `text` according to the variable's declared Udon type and store
+    /// it in the heap (used by `wasdon run --set name=value`).
+    pub fn setVarFromString(self: *Vm, name: []const u8, text: []const u8) SetVarError!void {
+        const idx = self.prog.varIndex(name) orelse return error.UnknownVariable;
+        const t = self.prog.vars[idx].type_name;
+        const eql = std.mem.eql;
+        const v: Value = if (eql(u8, t, "SystemInt32"))
+            .{ .int32 = std.fmt.parseInt(i32, text, 0) catch return error.InvalidValue }
+        else if (eql(u8, t, "SystemUInt32"))
+            .{ .uint32 = std.fmt.parseInt(u32, text, 0) catch return error.InvalidValue }
+        else if (eql(u8, t, "SystemInt64"))
+            .{ .int64 = std.fmt.parseInt(i64, text, 0) catch return error.InvalidValue }
+        else if (eql(u8, t, "SystemUInt64"))
+            .{ .uint64 = std.fmt.parseInt(u64, text, 0) catch return error.InvalidValue }
+        else if (eql(u8, t, "SystemInt16"))
+            .{ .int16 = std.fmt.parseInt(i16, text, 0) catch return error.InvalidValue }
+        else if (eql(u8, t, "SystemUInt16"))
+            .{ .uint16 = std.fmt.parseInt(u16, text, 0) catch return error.InvalidValue }
+        else if (eql(u8, t, "SystemSByte"))
+            .{ .sbyte = std.fmt.parseInt(i8, text, 0) catch return error.InvalidValue }
+        else if (eql(u8, t, "SystemByte"))
+            .{ .byte = std.fmt.parseInt(u8, text, 0) catch return error.InvalidValue }
+        else if (eql(u8, t, "SystemSingle"))
+            .{ .single = std.fmt.parseFloat(f32, text) catch return error.InvalidValue }
+        else if (eql(u8, t, "SystemDouble"))
+            .{ .double = std.fmt.parseFloat(f64, text) catch return error.InvalidValue }
+        else if (eql(u8, t, "SystemBoolean")) blk: {
+            if (eql(u8, text, "true") or eql(u8, text, "1")) break :blk .{ .boolean = true };
+            if (eql(u8, text, "false") or eql(u8, text, "0")) break :blk .{ .boolean = false };
+            return error.InvalidValue;
+        } else if (eql(u8, t, "SystemString"))
+            .{ .string = try self.arena.allocator().dupe(u8, text) }
+        else if (eql(u8, text, "null") and Value.defaultFor(t) == .null_)
+            .null_
+        else
+            return error.UnsupportedType;
+        self.heap[idx] = v;
+    }
+
+    /// Populate a `SystemByteArray` (or `SystemObject`) variable with a fresh
+    /// copy of `data` (used by `wasdon run --set-bytes name=path`).
+    pub fn setVarBytes(self: *Vm, name: []const u8, data: []const u8) SetVarError!void {
+        const idx = self.prog.varIndex(name) orelse return error.UnknownVariable;
+        const t = self.prog.vars[idx].type_name;
+        if (!std.mem.eql(u8, t, "SystemByteArray") and !std.mem.eql(u8, t, "SystemObject"))
+            return error.UnsupportedType;
+        const len = std.math.cast(u32, data.len) orelse return error.InvalidValue;
+        const arr = self.newArray("SystemByteArray", len) catch return error.OutOfMemory;
+        @memcpy(arr.bytes, data);
+        self.heap[idx] = .{ .array = arr };
     }
 
     /// The host object a call's first operand holds, if it holds one: a
@@ -883,4 +937,52 @@ test "step limit stops runaway loops" {
     const vm = try Vm.init(testing.allocator, prog, .{ .max_steps = 1000 });
     defer vm.deinit();
     try testing.expectError(error.StepLimit, vm.runEvent("go"));
+}
+
+test "setVarFromString and setVarBytes inject typed fields before execution" {
+    const prog = try testing.allocator.create(Program);
+    defer testing.allocator.destroy(prog);
+    prog.* = try program.parse(testing.allocator,
+        \\.data_start
+        \\    .export payload
+        \\    payload: %SystemByteArray, null
+        \\    .export bias
+        \\    bias: %SystemInt64, null
+        \\    .export label
+        \\    label: %SystemString, null
+        \\    .export enabled
+        \\    enabled: %SystemBoolean, null
+        \\    len: %SystemInt32, 0
+        \\    out: %SystemInt64, null
+        \\.data_end
+        \\.code_start
+        \\    .export go
+        \\    go:
+        \\        PUSH, payload
+        \\        PUSH, len
+        \\        EXTERN, "SystemArray.__get_Length__SystemInt32"
+        \\        PUSH, len
+        \\        PUSH, out
+        \\        EXTERN, "SystemConvert.__ToInt64__SystemInt32__SystemInt64"
+        \\        PUSH, out
+        \\        PUSH, bias
+        \\        PUSH, out
+        \\        EXTERN, "SystemInt64.__op_Addition__SystemInt64_SystemInt64__SystemInt64"
+        \\        JUMP, 0xFFFFFFFC
+        \\.code_end
+    , null);
+    defer prog.deinit();
+    const vm = try Vm.init(testing.allocator, prog, .{});
+    defer vm.deinit();
+    try vm.setVarBytes("payload", "hello!");
+    try vm.setVarFromString("bias", "1000000000000");
+    try vm.setVarFromString("label", "initrd");
+    try vm.setVarFromString("enabled", "true");
+    try testing.expectError(error.UnknownVariable, vm.setVarFromString("missing", "1"));
+    try testing.expectError(error.InvalidValue, vm.setVarFromString("bias", "nope"));
+    try testing.expectError(error.UnsupportedType, vm.setVarBytes("bias", "abc"));
+    try testing.expect(try vm.runEvent("go"));
+    try testing.expectEqual(Value{ .int64 = 1000000000006 }, vm.getVar("out").?);
+    try testing.expectEqualStrings("initrd", vm.getVar("label").?.string);
+    try testing.expectEqual(Value{ .boolean = true }, vm.getVar("enabled").?);
 }

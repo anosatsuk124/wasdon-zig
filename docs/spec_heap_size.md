@@ -86,9 +86,16 @@ the size the independent parser counts for every example.
 
 
 Unity uses the same heap calculation for an imported WebAssembly module,
-an external module, and a program built by a language pack. The importer
-assembles the checked CLI output into a serialized Udon program subasset.
-Each packaged example's existing `.asset` references its sibling `.wasm`
-and copies the imported executable with its computed heap size, preserving
-legacy scene references. Linux preparation supplies the heap size of the
-locally generated, resumable program.
+an external module, and a program built by a language pack. For checked
+translator-generated `.uasm` files (which start with `.data_start` and the
+`# wasdon-zig heap-size:` header), `WasdonProgramAsset.AssembleGeneratedFile`
+streams the file in two passes instead of loading the entire text into one
+managed UTF-16 string: `.data_start` declarations are delegated to the SDK
+assembler in bounded batches (256 variables / 64 KiB) for exact type and
+literal resolution, while `.code_start` opcodes are encoded directly into a
+big-endian bytecode buffer. Hand-written assembly (including macros) keeps
+using the full SDK parser. The importer assembles the checked CLI output into
+a serialized Udon program subasset. Each packaged example's existing `.asset`
+references its sibling `.wasm` and copies the imported executable with its
+computed heap size, preserving legacy scene references. Linux preparation
+supplies the heap size of the locally generated, resumable program.

@@ -10,7 +10,7 @@
       "source": "./",
       "strict": false,
       "description": "Skills to build VRChat worlds in any WebAssembly language with the wasdon CLI (wasdon-worlds) and to add new languages as packs (wasdon-add-new-wasm-language).",
-      "license": "MIT",
+      "license": "Apache-2.0",
       "homepage": "https://github.com/anosatsuk124/wasdon-zig",
       "keywords": ["vrchat", "udon", "webassembly", "wasm", "unity"],
       "skills": ["./skills/wasdon-worlds", "./skills/wasdon-add-new-wasm-language"]

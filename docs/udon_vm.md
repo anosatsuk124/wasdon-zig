@@ -144,10 +144,14 @@ the "dynamic" numbers in `docs/benchmarks.md`.
 CLI:
 
 ```sh
-wasdon-zig run program.uasm --events "_start,_interact*3,_update*60" --profile
+wasdon-zig run program.uasm --events "_start,_interact*3,_update*60" \
+    --set count=10 --set-bytes payload=data.bin --profile
 ```
 
 `_update` advances the emulated clock by one frame before each run.
+`--set <name>=<value>` (repeatable) parses scalar/string values according to
+each variable's declared Udon type, and `--set-bytes <name>=<path>` loads a
+raw file into a `SystemByteArray` variable before any event runs.
 
 ### Finding a miscompilation
 
@@ -159,9 +163,12 @@ on. Three facilities narrow it down:
   function — including through indirect calls.
 - **Switching optimizations off.** `wasdon-zig translate in.wasm --without
   derived,pending_loads` disables the named lowering optimizations
-  (`translate.Disable`: `liveness`, `stack_return`, `bool_locals`,
-  `pending_loads`, `memory_copies`, `byte_operators`, `derived`, `masks`,
-  `jump_tables`, `unroll`). The smallest set that makes the fault disappear names the
+  (`translate.Disable`: `frame_constants`, `typed_frames`,
+  `direct_table_calls`, `narrowing`, `local_projections`, `projection_cse`,
+  `boolean_ops`, `address_cse`, `scalar_addressing`, `induction`,
+  `loop_invariants`, `loop_strip_mining`, `loop_paths`, `liveness`,
+  `stack_return`, `bool_locals`, `pending_loads`, `memory_copies`,
+  `byte_operators`, `derived`, `masks`, `jump_tables`, `unroll`). The smallest set that makes the fault disappear names the
   code to read.
 - **The store digest.** The emulator keeps a running digest of every write
   to a byte array (`Vm.stores`: count and hash). `run --stop-at-store N`

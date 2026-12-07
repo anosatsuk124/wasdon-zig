@@ -12,6 +12,24 @@ const udon = @import("udon");
 
 const Instruction = wasm.Instruction;
 
+pub const ImportStatus = enum {
+    wasi_implemented,
+    wasi_stubbed,
+    bound,
+    @"extern",
+    unknown,
+    non_func,
+};
+
+pub const ImportEntry = struct {
+    module: []const u8,
+    name: []const u8,
+    kind: []const u8,
+    status: ImportStatus,
+    params: []const wasm.types.ValType = &.{},
+    results: []const wasm.types.ValType = &.{},
+};
+
 pub const Census = struct {
     functions: usize = 0,
     imported_functions: usize = 0,
@@ -41,6 +59,8 @@ pub const Census = struct {
     wasi_implemented: usize = 0,
     wasi_stubbed: usize = 0,
     unknown_imports: std.ArrayList([]const u8) = .empty,
+    /// All module imports in module order, with classification.
+    imports: std.ArrayList(ImportEntry) = .empty,
 
     atomics: [@typeInfo(wasm.instruction.Atomic.Kind).@"enum".fields.len]u64 = @splat(0),
     memory_init: u64 = 0,
@@ -59,33 +79,70 @@ pub const Census = struct {
     }
 };
 
+pub fn isKnownExtern(imp: wasm.module.Import) bool {
+    if (std.mem.eql(u8, imp.module, "wasdon.v1")) return udon.nodes.exists(imp.name);
+    var name_buf: [512]u8 = undefined;
+    return udon.nodes.resolveExtern(imp.name, &name_buf) != null;
+}
+
+pub fn boundByMetaField(fields: []const wasm.udon_meta.Field, imp: wasm.module.Import) bool {
+    for (fields) |f| {
+        if (f.source.kind != .import) continue;
+        if (f.source.module) |module| if (!std.mem.eql(u8, module, imp.module)) continue;
+        if (f.source.name) |n| if (std.mem.eql(u8, n, imp.name)) return true;
+        if (f.source.setter) |s| if (std.mem.eql(u8, s, imp.name)) return true;
+    }
+    return false;
+}
+
 pub fn census(arena: std.mem.Allocator, mod: wasm.Module, meta: ?wasm.UdonMeta) !Census {
     var c: Census = .{ .functions = mod.codes.len, .globals = mod.globals.len, .exports = mod.exports.len };
 
     var func_types: std.ArrayList(u32) = .empty;
-    var name_buf: [512]u8 = undefined;
     for (mod.imports) |imp| switch (imp.desc) {
         .func => |type_index| {
             c.imported_functions += 1;
             try func_types.append(arena, type_index);
             const wasi = @import("wasi.zig");
             const from_wasi = std.mem.eql(u8, imp.module, wasi.module_name);
+            var status: ImportStatus = .unknown;
             if (from_wasi and wasi.support(imp.name) == .implemented) {
                 c.wasi_implemented += 1;
+                status = .wasi_implemented;
             } else if (from_wasi and wasi.support(imp.name) == .stubbed) {
                 c.wasi_stubbed += 1;
+                status = .wasi_stubbed;
             } else if (boundByMeta(meta, imp)) {
                 c.bound_imports += 1;
-            } else if (udon.nodes.resolveExtern(imp.name, &name_buf) != null) {
+                status = .bound;
+            } else if (isKnownExtern(imp)) {
                 c.extern_imports += 1;
-            } else try c.unknown_imports.append(arena, try std.fmt.allocPrint(arena, "{s}.{s}", .{ imp.module, imp.name }));
+                status = .@"extern";
+            } else {
+                try c.unknown_imports.append(arena, try std.fmt.allocPrint(arena, "{s}.{s}", .{ imp.module, imp.name }));
+            }
+            const sig: ?wasm.types.FuncType = if (type_index < mod.types_.len) mod.types_[type_index] else null;
+            try c.imports.append(arena, .{
+                .module = imp.module,
+                .name = imp.name,
+                .kind = "func",
+                .status = status,
+                .params = if (sig) |s| s.params else &.{},
+                .results = if (sig) |s| s.results else &.{},
+            });
         },
         .memory => |m| {
             c.memory = m;
             c.memory_imported = true;
+            try c.imports.append(arena, .{ .module = imp.module, .name = imp.name, .kind = "memory", .status = .non_func });
         },
-        .table => |t| c.table_size = t.limits.min,
-        .global => {},
+        .table => |t| {
+            c.table_size = t.limits.min;
+            try c.imports.append(arena, .{ .module = imp.module, .name = imp.name, .kind = "table", .status = .non_func });
+        },
+        .global => {
+            try c.imports.append(arena, .{ .module = imp.module, .name = imp.name, .kind = "global", .status = .non_func });
+        },
     };
     try func_types.appendSlice(arena, mod.funcs);
     if (mod.memories.len != 0) c.memory = mod.memories[0];
@@ -106,12 +163,7 @@ pub fn census(arena: std.mem.Allocator, mod: wasm.Module, meta: ?wasm.UdonMeta) 
 fn boundByMeta(meta: ?wasm.UdonMeta, imp: wasm.module.Import) bool {
     const m = meta orelse return false;
     for (m.imports) |b| if (@import("wasi.zig").matches(b.pattern, imp)) return true;
-    for (m.fields) |f| {
-        if (f.source.kind != .import) continue;
-        if (f.source.name) |n| if (std.mem.eql(u8, n, imp.name)) return true;
-        if (f.source.setter) |s| if (std.mem.eql(u8, s, imp.name)) return true;
-    }
-    return false;
+    return boundByMetaField(m.fields, imp);
 }
 
 fn walk(c: *Census, mod: wasm.Module, body: []const Instruction, depth: u32) void {
@@ -152,6 +204,118 @@ fn multiValue(c: *Census, mod: wasm.Module, bt: wasm.types.BlockType) void {
     }
 }
 
+pub fn reportImports(mod: wasm.Module, w: *std.Io.Writer) !void {
+    for (mod.imports) |imp| {
+        try w.print("  {s}.{s}  {s}", .{ imp.module, imp.name, @tagName(imp.desc) });
+        if (imp.desc == .func and imp.desc.func < mod.types_.len) {
+            const sig = mod.types_[imp.desc.func];
+            try w.writeAll(" (");
+            for (sig.params, 0..) |ty, i| {
+                if (i != 0) try w.writeAll(", ");
+                try w.writeAll(@tagName(ty));
+            }
+            try w.writeAll(") -> (");
+            for (sig.results, 0..) |ty, i| {
+                if (i != 0) try w.writeAll(", ");
+                try w.writeAll(@tagName(ty));
+            }
+            try w.writeByte(')');
+        }
+        try w.writeByte('\n');
+    }
+}
+
+pub fn reportJson(c: *const Census, w: *std.Io.Writer) !void {
+    var json: std.json.Stringify = .{ .writer = w };
+    try json.beginObject();
+    try json.objectField("translatable");
+    try json.write(c.translatable());
+    try json.objectField("functions");
+    try json.write(c.functions);
+    try json.objectField("importedFunctions");
+    try json.write(c.imported_functions);
+    try json.objectField("instructions");
+    try json.write(c.instructions);
+    try json.objectField("maxBlockDepth");
+    try json.write(c.max_block_depth);
+    try json.objectField("calls");
+    try json.write(c.calls);
+    try json.objectField("indirectCalls");
+    try json.write(c.indirect_calls);
+    try json.objectField("memoryAccesses");
+    try json.write(c.memory_accesses);
+    try json.objectField("memory");
+    if (c.memory) |m| {
+        try json.beginObject();
+        try json.objectField("min");
+        try json.write(m.min);
+        try json.objectField("max");
+        try json.write(m.max);
+        try json.objectField("shared");
+        try json.write(m.shared);
+        try json.objectField("imported");
+        try json.write(c.memory_imported);
+        try json.endObject();
+    } else try json.write(null);
+    try json.objectField("dataBytes");
+    try json.write(c.data_bytes);
+    try json.objectField("activeSegments");
+    try json.write(c.active_segments);
+    try json.objectField("passiveSegments");
+    try json.write(c.passive_segments);
+    try json.objectField("tableSize");
+    try json.write(c.table_size);
+    try json.objectField("globals");
+    try json.write(c.globals);
+    try json.objectField("exports");
+    try json.write(c.exports);
+    try json.objectField("eventCandidates");
+    try json.write(c.event_candidates);
+    try json.objectField("externImports");
+    try json.write(c.extern_imports);
+    try json.objectField("boundImports");
+    try json.write(c.bound_imports);
+    try json.objectField("wasiImplemented");
+    try json.write(c.wasi_implemented);
+    try json.objectField("wasiStubbed");
+    try json.write(c.wasi_stubbed);
+    try json.objectField("multiValueBlocks");
+    try json.write(c.multi_value_blocks);
+    try json.objectField("atomicInstructions");
+    try json.write(c.atomicTotal());
+    try json.objectField("unknownImports");
+    try json.beginArray();
+    for (c.unknown_imports.items) |name| try json.write(name);
+    try json.endArray();
+    try json.objectField("imports");
+    try json.beginArray();
+    for (c.imports.items) |entry| {
+        try json.beginObject();
+        try json.objectField("module");
+        try json.write(entry.module);
+        try json.objectField("name");
+        try json.write(entry.name);
+        try json.objectField("kind");
+        try json.write(entry.kind);
+        try json.objectField("status");
+        try json.write(@tagName(entry.status));
+        if (std.mem.eql(u8, entry.kind, "func")) {
+            try json.objectField("params");
+            try json.beginArray();
+            for (entry.params) |ty| try json.write(@tagName(ty));
+            try json.endArray();
+            try json.objectField("results");
+            try json.beginArray();
+            for (entry.results) |ty| try json.write(@tagName(ty));
+            try json.endArray();
+        }
+        try json.endObject();
+    }
+    try json.endArray();
+    try json.endObject();
+    try w.writeByte('\n');
+}
+
 pub fn report(c: *const Census, w: *std.Io.Writer) !void {
     try w.print("functions            {d} defined, {d} imported\n", .{ c.functions, c.imported_functions });
     try w.print("instructions         {d} (blocks nest up to {d} deep)\n", .{ c.instructions, c.max_block_depth });
@@ -187,11 +351,56 @@ pub fn report(c: *const Census, w: *std.Io.Writer) !void {
     if (c.unknown_imports.items.len != 0) {
         any = true;
         try w.print("  - {d} imports that are neither Udon externs nor bound by __udon_meta:\n", .{c.unknown_imports.items.len});
-        const shown = @min(c.unknown_imports.items.len, 12);
-        for (c.unknown_imports.items[0..shown]) |name| try w.print("      {s}\n", .{name});
-        if (shown < c.unknown_imports.items.len) try w.print("      … and {d} more\n", .{c.unknown_imports.items.len - shown});
+        for (c.unknown_imports.items) |name| try w.print("      {s}\n", .{name});
     }
     if (!any) try w.writeAll("  nothing\n");
+}
+
+test "the complete import listing includes recognized, wasdon.v1, and non-function imports" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out: std.Io.Writer.Allocating = .init(a);
+    const known = "SystemConvert.__ToInt32__SystemInt64__SystemInt32";
+    const mod: wasm.Module = .{ .types_ = &.{.{ .params = &.{.i64}, .results = &.{.i32} }}, .imports = &.{
+        .{ .module = "wasdon.v1", .name = known, .desc = .{ .func = 0 } },
+        .{ .module = "env", .name = "linmem", .desc = .{ .memory = .{ .min = 1, .max = 1 } } },
+    } };
+    const c = try census(a, mod, null);
+    try std.testing.expect(c.translatable());
+    try std.testing.expectEqual(@as(usize, 1), c.extern_imports);
+    try reportImports(mod, &out.writer);
+    try std.testing.expectEqualStrings("  wasdon.v1." ++ known ++ "  func (i64) -> (i32)\n  env.linmem  memory\n", out.written());
+
+    // JSON report parses cleanly and carries all imports without truncation.
+    var json_out: std.Io.Writer.Allocating = .init(a);
+    try reportJson(&c, &json_out.writer);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, json_out.written(), .{});
+    try std.testing.expect(parsed.object.get("translatable").?.bool);
+    try std.testing.expectEqual(@as(i64, 1), parsed.object.get("externImports").?.integer);
+    try std.testing.expectEqual(@as(usize, 2), parsed.object.get("imports").?.array.items.len);
+}
+
+test "report prints every unknown import without truncation and respects field module" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var imps: [15]wasm.module.Import = undefined;
+    for (&imps, 0..) |*imp, i| {
+        imp.* = .{ .module = "env", .name = try std.fmt.allocPrint(a, "missing_{d}", .{i}), .desc = .{ .func = 0 } };
+    }
+    const mod: wasm.Module = .{ .types_ = &.{.{ .params = &.{}, .results = &.{} }}, .imports = &imps };
+    const meta = wasm.UdonMeta{ .version = 1, .fields = &.{.{
+        .key = "other",
+        .source = .{ .kind = .import, .module = "other_mod", .name = "missing_0" },
+    }} };
+    const c = try census(a, mod, meta);
+    // Module mismatch means missing_0 is still unknown.
+    try std.testing.expectEqual(@as(usize, 15), c.unknown_imports.items.len);
+    var out: std.Io.Writer.Allocating = .init(a);
+    try report(&c, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "env.missing_14") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "more") == null);
 }
 
 test "census of a module with nothing unusual" {

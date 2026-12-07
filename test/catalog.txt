@@ -260,6 +260,7 @@ SystemInt32Array.__Get__SystemInt32__SystemInt32	in:instance:SystemInt32Array	in
 SystemInt32Array.__Set__SystemInt32_SystemInt32__SystemVoid	in:instance:SystemInt32Array	in::SystemInt32	in::SystemInt32
 SystemInt32Array.__ctor__SystemInt32__SystemInt32Array	in::SystemInt32	out::SystemInt32Array
 SystemInt32Array.__get_Length__SystemInt32	in:instance:SystemInt32Array	out::SystemInt32
+SystemInt64.__GetHashCode__SystemInt32	in:instance:SystemInt64	out::SystemInt32
 SystemInt64.__ToString__SystemString	in:instance:SystemInt64	out::SystemString
 SystemInt64.__op_Addition__SystemInt64_SystemInt64__SystemInt64	in::SystemInt64	in::SystemInt64	out::SystemInt64
 SystemInt64.__op_Division__SystemInt64_SystemInt64__SystemInt64	in::SystemInt64	in::SystemInt64	out::SystemInt64

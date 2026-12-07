@@ -1,7 +1,7 @@
 ---
 name: wasdon-worlds
 description: Build VRChat world behaviours in Zig, Rust, C, C++, Swift, Go, Faust or any language with a Wasdon language pack — WebAssembly translated to Udon. Installs and locates the wasdon CLI, creates projects, finds Udon externs, declares synced fields and events, builds, checks and runs programs in the emulator, and wires them into Unity, UdonSharp and VRChat networking. Use for any Wasdon / WASM-to-Udon / VRChat-world-in-<language> task.
-license: MIT
+license: Apache-2.0
 compatibility: macOS (arm64, x64), Linux x64 (glibc) or Windows x64. The release CLI includes its runtime and installs the pack's pinned compiler on first use. Unity 2022.3 with VRChat Worlds SDK 3.10.6+ for the Unity part.
 metadata:
   repository: https://github.com/anosatsuk124/wasdon-zig

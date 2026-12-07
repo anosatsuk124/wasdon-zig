@@ -226,3 +226,33 @@ scalar path, including a wrapping do-while count of 2^32. The last
 unrolled iteration has no backedge. Backward liveness through that
 iteration can discard unused arithmetic and copies. Array accesses and
 potentially trapping arithmetic still execute in their original order.
+
+## 7. Projecting `i64` to `i32` (`i32.wrap_i64`)
+
+`SystemConvert.ToInt32(Int64)` is range-checked, so the portable fallback
+for `i32.wrap_i64` shifts left by 32, arithmetic-shifts right by 32, and
+converts (3 externs). Several passes reduce this cost while preserving
+exact modulo-2^32 and trap semantics:
+
+- **Demand-driven narrowing (`src/translator/narrow.zig`, `--without narrowing`).**
+  Single-use `i64` arithmetic/bitwise trees (`add`, `sub`, `mul`, `and`, `or`,
+  `xor`, and constant `shl` with masked shift `< 32`), `i64.extend_i32_{s,u}`,
+  and narrow loads feeding `i32.wrap_i64` are rewritten into 32-bit operations
+  in place, bounded so a wrap is never duplicated into two wide conversions.
+- **Signed-range tracking (`fits_i32`) and wide-load bounds.** Values known to
+  equal the sign-extension of their low 32 bits (constants in `i32` range,
+  signed `i32` extensions, narrow/signed-32 loads, masks `<= Int32.MaxValue`,
+  and arithmetic right shifts by `>= 32`) lower directly to one
+  `Convert.ToInt32(Int64)`. A wrapped `i64.load` reads four bytes directly
+  when its constant address lies inside the initial allocation, and keeps the
+  8-byte read as a bounds check before reading the low 4 bytes otherwise.
+- **Reusable low-word shadows (`src/translator/narrow.zig`,
+  `src/translator/projections.zig`).** Straight-line duplicate projections of
+  a local share a synthetic `i32` local (`--without projection_cse`); across
+  basic blocks, `i64` locals whose low word is read more often than written
+  maintain an `i32` shadow at definitions (`--without local_projections`).
+- **Opt-in XOR-hash target (`--target-int64-xor-hash`).** On runtimes where
+  `Int64.GetHashCode()` is `low32(x) ^ high32(x)` (verified across Unity
+  2022.3.22f1 Mono corelib profiles), `(x << 32).GetHashCode()` yields the
+  exact low 32 bits for all 2^64 inputs in 2 externs instead of 3. Off by
+  default so the portable output relies only on public CLR numeric semantics.

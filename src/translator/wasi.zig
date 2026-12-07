@@ -435,7 +435,15 @@ pub fn matches(pattern: []const u8, imp: wasm.module.Import) bool {
     return rest.len == 0;
 }
 
-fn how(imp: wasm.module.Import, ty: FuncType, bindings: []const Binding, strict: bool, offender: *[]const u8) LinkError!How {
+fn how(
+    imp: wasm.module.Import,
+    ty: FuncType,
+    bindings: []const Binding,
+    existing_fields: []const Field,
+    strict: bool,
+    stub_unknown: bool,
+    offender: *[]const u8,
+) LinkError!How {
     offender.* = imp.name;
     if (std.mem.eql(u8, imp.module, module_name)) {
         const known = find(imp.name) orelse return if (strict) error.WasiUnknownImport else .{ .constant = errno.nosys };
@@ -445,7 +453,13 @@ fn how(imp: wasm.module.Import, ty: FuncType, bindings: []const Binding, strict:
     }
     const b = for (bindings) |b| {
         if (matches(b.pattern, imp)) break b;
-    } else return .keep;
+    } else {
+        if (!stub_unknown) return .keep;
+        if (std.mem.eql(u8, imp.module, halt_module) and std.mem.eql(u8, imp.name, halt_name)) return .keep;
+        const inspect = @import("inspect.zig");
+        if (inspect.boundByMetaField(existing_fields, imp) or inspect.isKnownExtern(imp)) return .keep;
+        return .halt;
+    };
     const variants: []const Shim = switch (b.as orelse return .{ .constant = b.returns }) {
         .halt => return .halt,
         .write => &host_write,
@@ -460,20 +474,33 @@ fn how(imp: wasm.module.Import, ty: FuncType, bindings: []const Binding, strict:
 /// functions defined in it; the Udon variables those keep their state in
 /// are appended to `fields_out`. With `strict`, a WASI import the
 /// interface does not have is an error; otherwise it becomes a function
-/// returning `nosys`. On an error `offender` names the import.
-pub fn link(arena: std.mem.Allocator, mod: Module, bindings: []const Binding, strict: bool, fields_out: *std.ArrayList(Field), offender: *[]const u8) LinkError!Module {
+/// returning `nosys`. With `stub_unknown`, unresolved non-extern imports
+/// are also linked as halting stubs (useful for previewing translated size
+/// and heap usage with `--stats`). On an error `offender` names the import.
+pub fn link(
+    arena: std.mem.Allocator,
+    mod: Module,
+    bindings: []const Binding,
+    strict: bool,
+    stub_unknown: bool,
+    fields_out: *std.ArrayList(Field),
+    offender: *[]const u8,
+    stubbed_count: ?*u32,
+) LinkError!Module {
     var old_func_imports: u32 = 0;
     for (mod.imports) |imp| old_func_imports += @intFromBool(imp.desc == .func);
 
     // What each import becomes, and which dependencies that needs.
+    const existing_fields = fields_out.items;
     const hows = try arena.alloc(How, old_func_imports);
     var needed = std.EnumSet(Dep).initEmpty();
     var shim_count: u32 = 0;
+    var auto_stubbed: u32 = 0;
     {
         var k: u32 = 0;
         for (mod.imports) |imp| {
             if (imp.desc != .func) continue;
-            hows[k] = try how(imp, mod.types_[imp.desc.func], bindings, strict, offender);
+            hows[k] = try how(imp, mod.types_[imp.desc.func], bindings, existing_fields, strict, stub_unknown, offender);
             switch (hows[k]) {
                 .keep, .constant => {},
                 .shim => |s| collect(s.body, &needed),
@@ -481,12 +508,14 @@ pub fn link(arena: std.mem.Allocator, mod: Module, bindings: []const Binding, st
                     collect(&flush_output, &needed);
                     needed.insert(.log_error);
                     needed.insert(.halt);
+                    if (stub_unknown and !matchesAny(bindings, imp)) auto_stubbed += 1;
                 },
             }
             shim_count += @intFromBool(hows[k] != .keep);
             k += 1;
         }
     }
+    if (stubbed_count) |p| p.* = auto_stubbed;
     if (shim_count == 0) return mod;
 
     // New index space:
@@ -621,6 +650,11 @@ pub fn link(arena: std.mem.Allocator, mod: Module, bindings: []const Binding, st
     };
     out.customs = customs[0..n_customs];
     return out;
+}
+
+fn matchesAny(bindings: []const Binding, imp: wasm.module.Import) bool {
+    for (bindings) |b| if (matches(b.pattern, imp)) return true;
+    return false;
 }
 
 fn find(name: []const u8) ?*const Known {

@@ -2,7 +2,9 @@ using System;
 using System.Collections.Generic;
 using Stopwatch = System.Diagnostics.Stopwatch;
 using System.IO;
+using System.Linq;
 using System.Reflection;
+using System.Text;
 using System.Text.RegularExpressions;
 using UnityEditor;
 using UnityEngine;
@@ -158,18 +160,204 @@ namespace Wasdon
                 if (File.Exists(metadata)) RunBuildCommand("translate", input, "--meta", metadata, "-o", output);
                 else RunBuildCommand("translate", input, "-o", output);
                 RunBuildCommand("check", output);
-                AssembleOutput(File.ReadAllText(output));
+                AssembleOutputFile(output);
             }
             finally { if (File.Exists(output)) File.Delete(output); }
         }
 
-        private void AssembleOutput(string generated)
+        // The translator emits checked, one-statement-per-line UASM. Hand-written
+        // assembly (including macros) continues through the full SDK parser.
+        private void AssembleOutputFile(string path)
         {
-            uint required = RequiredHeapSize(generated);
-            if (required > MaximumHeapSize) throw new InvalidDataException("Udon heap exceeds its capacity.");
-            heapSize = Math.Max(required, DefaultHeapSize);
-            program = Assemble(generated, heapSize);
+            var timer = Stopwatch.StartNew();
+            program = AssembleGeneratedFile(path);
+            heapSize = program.Heap.GetHeapCapacity();
             assemblyError = null;
+            Debug.Log($"Wasdon assembled {program.ByteCode.Length} code bytes, {heapSize} heap slots in {timer.Elapsed.TotalSeconds:F3}s before StoreProgram.");
+        }
+
+        private static bool IsGeneratedFile(string path)
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return false;
+            using (var reader = new StreamReader(path, Encoding.UTF8, true, 4096))
+            {
+                if (reader.ReadLine()?.Trim() != ".data_start") return false;
+                return Regex.IsMatch(reader.ReadLine() ?? "", @"^\s*#\s*wasdon-zig heap-size:\s*(\d+)\s*$");
+            }
+        }
+
+        public static IUdonProgram AssembleGeneratedFile(string path)
+        {
+            using (var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (var reader = new StreamReader(input, Encoding.UTF8, true, 65536))
+            {
+                string line = reader.ReadLine();
+                if (line?.Trim() != ".data_start") throw new InvalidDataException("Missing Wasdon data block.");
+                var match = Regex.Match(reader.ReadLine() ?? "", @"^\s*#\s*wasdon-zig heap-size:\s*(\d+)\s*$");
+                if (!match.Success || !uint.TryParse(match.Groups[1].Value, out var required) || required > MaximumHeapSize)
+                    throw new InvalidDataException("Invalid generated heap-size header.");
+                var heap = new UdonHeap(Math.Max(required, DefaultHeapSize));
+                uint capacity = heap.GetHeapCapacity();
+                var variables = new List<IUdonSymbol>();
+                var exports = new List<string>();
+                var dataDirectives = new StringBuilder();
+                var codeDirectives = new StringBuilder();
+                var syncedNames = new HashSet<string>(StringComparer.Ordinal);
+                int syncedCount = 0;
+                var batch = new StringBuilder();
+                int count = 0;
+
+                // Let the SDK resolve every type and parse its own literal/reference
+                // grammar. Its scanner and syntax tree only see one bounded batch.
+                void FlushData()
+                {
+                    if (count == 0) return;
+                    uint offset = (uint)variables.Count;
+                    if (offset + (uint)count > capacity)
+                        throw new InvalidDataException("Generated assembly exceeded its declared heap size.");
+                    var chunk = Assemble(".data_start\n" + batch + ".data_end\n", (uint)count);
+                    for (uint i = 0; i < count; i++)
+                    {
+                        string name = chunk.SymbolTable.GetSymbolFromAddress(i);
+                        heap.SetHeapVariable(offset + i, chunk.Heap.GetHeapVariable(i), chunk.Heap.GetHeapVariableType(i));
+                        variables.Add(new UdonSymbol(name, chunk.SymbolTable.GetSymbolType(name), offset + i));
+                    }
+                    batch.Clear();
+                    count = 0;
+                }
+
+                while ((line = reader.ReadLine()) != null)
+                {
+                    line = line.Trim();
+                    if (line == ".data_end") break;
+                    if (line.Length == 0 || line[0] == '#') continue;
+                    if (line.StartsWith(".export ", StringComparison.Ordinal)) exports.Add(line.Substring(8).Trim());
+                    else if (line[0] == '.')
+                    {
+                        dataDirectives.AppendLine(line);
+                        if (line.StartsWith(".sync ", StringComparison.Ordinal))
+                        {
+                            int comma = line.IndexOf(',');
+                            if (comma > 6) syncedNames.Add(line.Substring(6, comma - 6).Trim());
+                        }
+                    }
+                    else
+                    {
+                        if (syncedNames.Count > 0)
+                        {
+                            int colon = line.IndexOf(':');
+                            int comma = colon >= 0 ? line.IndexOf(',', colon + 1) : -1;
+                            if (colon > 0 && comma > colon && syncedNames.Contains(line.Substring(0, colon).Trim()))
+                            {
+                                dataDirectives.Append(line, 0, comma).AppendLine(", null");
+                                syncedCount++;
+                            }
+                        }
+                        batch.AppendLine(line);
+                        count++;
+                        if (count >= 256 || batch.Length >= 65536) FlushData();
+                    }
+                }
+                FlushData();
+                var symbols = new UdonSymbolTable(variables, exports);
+                var entrySymbols = new List<IUdonSymbol>();
+                var entryExports = new List<string>();
+                int bytes = 0;
+                bool inCode = false;
+                while ((line = reader.ReadLine()) != null)
+                {
+                    line = line.Trim();
+                    if (line == ".code_start") { inCode = true; continue; }
+                    if (line == ".code_end") break;
+                    if (line.Length == 0 || line[0] == '#') continue;
+                    if (line.StartsWith(".export ", StringComparison.Ordinal)) entryExports.Add(line.Substring(8).Trim());
+                    else if (line[0] == '.') codeDirectives.AppendLine(line);
+                    else if (!inCode) throw new InvalidDataException("Instruction outside code block.");
+                    else if (line[line.Length - 1] == ':')
+                        entrySymbols.Add(new UdonSymbol(line.Substring(0, line.Length - 1), null, (uint)bytes));
+                    else bytes = checked(bytes + (line.IndexOf(',') >= 0 ? 8 : 4));
+                }
+                if (!inCode || line == null) throw new InvalidDataException("Missing generated code block.");
+                var entries = new UdonSymbolTable(entrySymbols, entryExports);
+                string metaSource = ".data_start\n" + dataDirectives + ".data_end\n" +
+                    (codeDirectives.Length > 0 ? ".code_start\n" + codeDirectives + ".code_end\n" : "");
+                var metadata = Assemble(metaSource, Math.Max((uint)syncedCount, DefaultHeapSize));
+                var byteCode = new byte[bytes];
+                var strings = new Dictionary<string, uint>(StringComparer.Ordinal);
+                uint next = (uint)variables.Count;
+                int pc = 0;
+                reader.DiscardBufferedData();
+                input.Position = 0;
+                while ((line = reader.ReadLine()) != null && line.Trim() != ".code_start") { }
+                while ((line = reader.ReadLine()) != null)
+                {
+                    line = line.Trim();
+                    if (line == ".code_end") break;
+                    if (line.Length == 0 || line[0] == '#' || line[0] == '.' || line[line.Length - 1] == ':') continue;
+                    int comma = line.IndexOf(',');
+                    string name = comma < 0 ? line : line.Substring(0, comma);
+                    if (!GeneratedOpcodes.TryGetValue(name, out var op) ||
+                        VRC.Udon.UAssembly.Common.UdonInstructionSet.InstructionOperandCount(op) != (comma < 0 ? 0 : 1))
+                        throw new InvalidDataException("Invalid generated instruction: " + line);
+                    WriteWord(byteCode, ref pc, (uint)op);
+                    if (comma < 0) continue;
+                    string arg = line.Substring(comma + 1).Trim();
+                    if (arg.Length == 0) throw new InvalidDataException("Missing operand: " + line);
+                    uint value;
+                    if (arg[0] == '"')
+                    {
+                        if (arg.Length < 2 || arg[arg.Length - 1] != '"') throw new InvalidDataException(line);
+                        string literal = UnescapeGeneratedString(arg);
+                        if (!strings.TryGetValue(literal, out value))
+                        {
+                            if (next >= capacity) throw new InvalidDataException("Generated assembly exceeded its declared heap size.");
+                            value = next++;
+                            strings.Add(literal, value);
+                            heap.SetHeapVariable(value, literal);
+                        }
+                    }
+                    else if (arg.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+                        value = Convert.ToUInt32(arg.Substring(2), 16);
+                    else if (!uint.TryParse(arg, out value))
+                    {
+                        bool jump = op == VRC.Udon.VM.Common.OpCode.JUMP || op == VRC.Udon.VM.Common.OpCode.JUMP_IF_FALSE;
+                        value = (jump ? entries : symbols).GetAddressFromSymbol(arg);
+                    }
+                    WriteWord(byteCode, ref pc, value);
+                }
+                if (pc != bytes) throw new InvalidDataException("Generated instruction size mismatch.");
+                return new UdonProgram("UDON", 1, byteCode, heap, entries, symbols, metadata.SyncMetadataTable, metadata.UpdateOrder);
+            }
+        }
+
+        private static string UnescapeGeneratedString(string quoted)
+        {
+            string inner = quoted.Substring(1, quoted.Length - 2);
+            if (inner.IndexOf('\\') < 0) return inner;
+            var sb = new StringBuilder(inner.Length);
+            for (int i = 0; i < inner.Length; i++)
+            {
+                char c = inner[i];
+                if (c == '\\' && i + 1 < inner.Length)
+                {
+                    char next = inner[++i];
+                    sb.Append(next == 'n' ? '\n' : next == 'r' ? '\r' : next == 't' ? '\t' : next == '"' ? '"' : next == '\\' ? '\\' : next);
+                }
+                else sb.Append(c);
+            }
+            return sb.ToString();
+        }
+
+        private static readonly Dictionary<string, VRC.Udon.VM.Common.OpCode> GeneratedOpcodes =
+            ((VRC.Udon.VM.Common.OpCode[])Enum.GetValues(typeof(VRC.Udon.VM.Common.OpCode)))
+            .ToDictionary(op => op.ToString(), op => op, StringComparer.Ordinal);
+
+        private static void WriteWord(byte[] buffer, ref int position, uint word)
+        {
+            buffer[position++] = (byte)(word >> 24);
+            buffer[position++] = (byte)(word >> 16);
+            buffer[position++] = (byte)(word >> 8);
+            buffer[position++] = (byte)word;
         }
 
         [SerializeField, HideInInspector]
@@ -222,7 +410,7 @@ namespace Wasdon
                     var build = JsonUtility.FromJson<WasdonSdk.BuildResult>(RunBuildCommand(args));
                     WasdonSourceWatch.Track(path, build.dependencies);
 
-                    AssembleOutput(File.ReadAllText(build.assembly));
+                    AssembleOutputFile(build.assembly);
                     var mode = build.metadata == null ? null :
                         JsonUtility.FromJson<WasdonSdk.Metadata>(File.ReadAllText(build.metadata)).behaviour?.syncMode;
                     SyncMode = mode == "manual" ? VRC.SDKBase.Networking.SyncType.Manual :
@@ -246,6 +434,26 @@ namespace Wasdon
                 if (program == null && serializedUdonProgramAsset != null)
                     program = serializedUdonProgramAsset.RetrieveProgram();
                 if (program != null) return;
+            }
+
+            // Stream generated assembly files directly from disk so multi-hundred-MB
+            // outputs (e.g. Linux kernels) do not allocate a single managed UTF-16 string.
+            string sourcePath = assemblySource != null ? AssetDatabase.GetAssetPath(assemblySource) : null;
+            string physicalSource = string.IsNullOrEmpty(sourcePath) ? null : WasdonSdk.PhysicalPath(sourcePath);
+            if (IsGeneratedFile(physicalSource))
+            {
+                try
+                {
+                    AssembleOutputFile(physicalSource);
+                    assembledRevision = revision;
+                }
+                catch (Exception e)
+                {
+                    program = null;
+                    assemblyError = e.InnerException != null ? $"{e.Message}\n{e.InnerException.Message}" : e.Message;
+                    Debug.LogException(e, this);
+                }
+                return;
             }
 
             // A file-backed program can be very large. Keep only the
