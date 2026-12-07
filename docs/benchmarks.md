@@ -845,7 +845,7 @@ instructions with both packs.
 
 ## Correctness fixes and post-0.3.1 passes
 
-Measured with `WASDON_NODE_CATALOG=test/catalog.txt zig build stats` comparing
+Measured with `zig build stats` comparing
 `v0.3.1` (`5d4db12`) against the portable defaults after adding 33-bit memory
 effective-address checks, runtime `call_indirect` signature checks, typed
 recursion frame columns (`frames.zig`), `i32.wrap_i64` narrowing and low-word

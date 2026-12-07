@@ -205,15 +205,31 @@ def test(cli, root, packs, coverage):
     assert all(s["state"] == "current" for s in status), status
 
 
+def find_catalog():
+    configured = os.environ.get("WASDON_NODE_CATALOG")
+    if configured:
+        return Path(configured)
+    for start in (Path.cwd(), ROOT):
+        for parent in (start, *start.parents):
+            for rel in ("Library/Wasdon/udon_nodes.txt", ".wasdon/udon_nodes.txt"):
+                candidate = parent / rel
+                if candidate.is_file():
+                    return candidate
+    raise SystemExit(
+        "No Udon node catalog found. Run `zig-out/bin/wasdon nodes setup` (requires .NET 8 SDK), "
+        "export `Library/Wasdon/udon_nodes.txt` from Unity, or set WASDON_NODE_CATALOG."
+    )
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("cli", type=Path)
     parser.add_argument("--packs", default="rust,zig,c", help="the packs the CLI must bundle")
     parser.add_argument("--coverage", type=int, default=512, help="externs probed per pack")
     args = parser.parse_args()
-    os.environ.setdefault("WASDON_NODE_CATALOG", str(ROOT / "test/catalog.txt"))
     check_sources()
     subprocess.run([sys.executable, "-B", ROOT / "tools/test_pack_v2.py"], check=True)
+    os.environ["WASDON_NODE_CATALOG"] = str(find_catalog())
     cli = args.cli.resolve().with_suffix(".exe" if os.name == "nt" else "")
     packs = [p for p in args.packs.split(",") if p]
     with tempfile.TemporaryDirectory() as temp:

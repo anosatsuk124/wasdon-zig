@@ -12,7 +12,13 @@ const wasdon = @import("wasdon_zig");
 const fixtures = @import("fixtures");
 
 pub fn main(init: std.process.Init) !u8 {
-    try wasdon.udon.nodes.loadForProcess(init);
+    wasdon.udon.nodes.loadForProcess(init) catch |err| {
+        std.debug.print(
+            "error: could not load the Udon node catalog ({s}, {t}). Run `zig build && zig-out/bin/wasdon nodes setup` (requires .NET 8 SDK), export `Library/Wasdon/udon_nodes.txt` from Unity, or set WASDON_NODE_CATALOG.\n",
+            .{ init.environ_map.get("WASDON_NODE_CATALOG") orelse "project catalog", err },
+        );
+        return 1;
+    };
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     var out_buf: [8192]u8 = undefined;

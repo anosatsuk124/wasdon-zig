@@ -80,7 +80,6 @@
         "sdk",
         "skills",
         "docs",
-        "test/catalog.txt",
         "LICENSE",
         "README.md",
     },

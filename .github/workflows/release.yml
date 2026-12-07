@@ -47,22 +47,19 @@ jobs:
           mise bin-paths zig >> "$GITHUB_PATH"
           rustup target add wasm32v1-none
           uv python install 3.12.13
-      - name: Build and test the translator
-        run: |
-          zig build -Doptimize=ReleaseFast
-          zig build test -Doptimize=ReleaseFast
+      - name: Build the CLI
+        run: zig build -Doptimize=ReleaseFast
       - uses: actions/setup-dotnet@v6
-        if: matrix.platform == 'linux-x64'
         with:
           dotnet-version: '8.0.x'
-      - name: Verify the complete SDK interface on Linux
-        if: matrix.platform == 'linux-x64'
+      - name: Generate and verify the Udon node catalog
         run: |
-          catalog="$RUNNER_TEMP/udon_nodes.txt"
+          catalog="$(python -c 'import os, pathlib; print(pathlib.Path(os.environ["RUNNER_TEMP"]) / "udon_nodes.txt")')"
           zig-out/bin/wasdon nodes setup --output "$catalog"
           echo "WASDON_NODE_CATALOG=$catalog" >> "$GITHUB_ENV"
-          zig build test -Doptimize=ReleaseFast -Dtest-catalog="$catalog"
           python tools/test_catalog_export.py
+      - name: Test the translator against the SDK catalog
+        run: zig build test -Doptimize=ReleaseFast -Dtest-catalog="$WASDON_NODE_CATALOG"
       - name: Exercise the three packs and an external pack
         run: zig build test-sdk -Doptimize=ReleaseFast
       - name: Verify every generated extern declaration and call

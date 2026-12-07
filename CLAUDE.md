@@ -12,6 +12,7 @@ Read the `docs/` specs before designing or changing any translation logic; the W
 
 - Zig is pinned via `mise` (`mise.toml`); `build.zig.zon` requires `minimum_zig_version = "0.16.0"`.
 - Build the CLI: `zig build` → `zig-out/bin/wasdon_zig`
+- Generate a local node catalog once before running tests/stats/translation: `zig-out/bin/wasdon nodes setup` (requires .NET 8 SDK; writes `.wasdon/udon_nodes.txt`), or set `WASDON_NODE_CATALOG` / `-Dtest-catalog=<path>` to a Unity `Library/Wasdon/udon_nodes.txt` export
 - Run the CLI: `zig build run -- <args>` (`inspect`, `translate`, `check`, `run`)
 - Run all tests: `zig build test` (includes the fuzz targets' seed runs; `zig build fuzz --fuzz` fuzzes continuously, see `docs/fuzzing.md`) (add `-Drust` to include the Rust examples; needs `cargo` + the `wasm32v1-none` and `wasm32-wasip1` targets. `-Drhai` adds `examples/rhai-bench` and `-Dmruby` adds `examples/mruby-bench`, whole interpreters in Rust and C: run them after any change to `lower.zig` — they are the tests that find miscompilations. `-Dlinux=<path to vmlinux.wasm>` translates and boots a Linux kernel, see `examples/linux`)
 - Build the example modules: `zig build examples`
