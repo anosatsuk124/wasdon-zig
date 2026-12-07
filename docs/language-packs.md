@@ -257,12 +257,14 @@ $env:WASDON_NODE_CATALOG = 'C:\My Worlds Project\Library\Wasdon\udon_nodes.txt'
 
 Language bindings are generated from the selected catalog during project setup.
 
-CI runs the .NET exporter on its standard Linux runner and tests every extern against that catalog.
-The Linux job needs network access to the public SDK and NuGet. Other platforms exercise the
-checker, emulator and packs with `test/catalog.txt`. That fixture records interfaces used by
-Wasdon’s tests and examples, with placeholder argument names where labels are irrelevant. Its
-header identifies it as a fixture. Releases include the exporter, binding
-templates and original Wasdon code. The SDK archive and full generated catalog stay local.
+CI runs the .NET exporter (`wasdon nodes setup`) on every runner platform and tests the checker,
+emulator and packs against the generated catalog. The Linux job also probes every extern across all
+bundled packs (`tools/test_bindings.py`). Local `zig build test`, `zig build test-sdk`,
+`zig build stats` and `tools/test_install.py` discover the catalog from `-Dtest-catalog`,
+`WASDON_NODE_CATALOG`, `Library/Wasdon/udon_nodes.txt` or `.wasdon/udon_nodes.txt`. No SDK node
+catalog fixture is checked into the repository or packaged in releases: releases include the
+exporter, binding templates and original Wasdon code, while the SDK archive and generated catalog
+stay local.
 
 ## Release verification
 

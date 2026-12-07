@@ -57,6 +57,23 @@ class QuietServer(http.server.SimpleHTTPRequestHandler):
         self.wfile.write(json.dumps(value).encode())
 
 
+def find_catalog():
+    configured = os.environ.get("WASDON_NODE_CATALOG")
+    if configured:
+        return Path(configured)
+    repo = Path(__file__).resolve().parents[1]
+    for start in (Path.cwd(), repo):
+        for parent in (start, *start.parents):
+            for rel in ("Library/Wasdon/udon_nodes.txt", ".wasdon/udon_nodes.txt"):
+                candidate = parent / rel
+                if candidate.is_file():
+                    return candidate
+    raise SystemExit(
+        "No Udon node catalog found. Run `zig-out/bin/wasdon nodes setup` (requires .NET 8 SDK), "
+        "export `Library/Wasdon/udon_nodes.txt` from Unity, or set WASDON_NODE_CATALOG."
+    )
+
+
 def install(root, base):
     scripts = Path(__file__).resolve().parents[1] / "unity/Wasdon/Tools~"
     prefix = root / "installed sdk"
@@ -70,6 +87,7 @@ def install(root, base):
                                                 env=dict(env, PATH=str(cli.parent))))
     assert len(result["languages"]) == 3
     assert not list((prefix / "share/wasdon").rglob("udon_nodes.txt"))
+    assert not list((prefix / "share/wasdon").rglob("catalog.txt"))
     assert not list((prefix / "share/wasdon").rglob("VRC*.dll"))
     fresh_env = env.copy()
     fresh_env.pop("WASDON_NODE_CATALOG", None)
@@ -78,7 +96,7 @@ def install(root, base):
     assert missing.returncode and "wasdon nodes setup" in missing.stderr and "WASDON_NODE_CATALOG" in missing.stderr, missing
     for lang in result["languages"]:
         assert not (prefix / "share/wasdon/packs" / lang["id"] / "bindings").exists()
-    os.environ.setdefault("WASDON_NODE_CATALOG", str(Path(__file__).resolve().parents[1] / "test/catalog.txt"))
+    os.environ["WASDON_NODE_CATALOG"] = str(find_catalog())
     subprocess.run([cli, "init", root / "first world", "--lang", "c"], cwd=root, check=True)
     built = json.loads(subprocess.check_output([cli, "build", root / "first world", "--json"], cwd=root))
     assert b"[info] Hello from Wasdon" in subprocess.check_output([cli, "run", built["assembly"]], cwd=root)

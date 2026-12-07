@@ -240,9 +240,9 @@ from the repository root.
 
 ```sh
 zig build            # installs zig-out/bin/wasdon and wasdon_zig
+zig-out/bin/wasdon nodes setup  # once (needs .NET 8 SDK), or set WASDON_NODE_CATALOG to a Unity export
 zig build test       # translates, checks and executes the test programs
 zig build examples   # writes example modules under zig-out/wasm/
-zig-out/bin/wasdon nodes setup  # once, for stats, translation and Unity asset generation
 zig build stats      # reports sizes and executed instructions
 zig build unity      # regenerates the Unity example assets
 ```

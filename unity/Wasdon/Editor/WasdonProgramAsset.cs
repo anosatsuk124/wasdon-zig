@@ -28,8 +28,8 @@ namespace Wasdon
     /// Udon Assembly program source for wasdon-zig output.
     ///
     /// The stock Udon Assembly Program Asset assembles into a 512-slot heap,
-    /// whatever the program needs, and fails with "Address: '512' is larger
-    /// than the UdonVM's heap size of '512'." on anything bigger. This asset
+    /// whatever the program needs, and fails with an IndexOutOfRangeException
+    /// on anything bigger. This asset
     /// assembles with a heap sized from the assembly itself: the
     /// "# wasdon-zig heap-size: N" line the translator writes, or, for
     /// assembly from elsewhere, a count of its variables and distinct string
