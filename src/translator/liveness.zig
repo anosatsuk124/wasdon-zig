@@ -166,46 +166,10 @@ pub fn analyzeAt(arena: std.mem.Allocator, n_locals: usize, body: []const Instru
     return out;
 }
 
-/// Locals that only ever hold a condition: every value stored comes
-/// straight from a comparison (or is the constant 0 or 1), and every read
-/// goes straight into a test. Such a local can be a `SystemBoolean` for
-/// life, which spares the conversion to `Int32` at each store and the
-/// comparison with zero at each test — the usual fate of a loop's exit
-/// condition when the compiler computes it before the last statements of
-/// the body. Parameters never qualify.
+/// Conditions, copies, bitwise combinations and selects of conditions may
+/// remain Boolean across stores and branches. Parameters have a fixed ABI.
 pub fn boolLocals(arena: std.mem.Allocator, n_params: usize, local_types: []const wasm.types.ValType, body: []const Instruction) ![]bool {
-    const ok = try arena.alloc(bool, local_types.len);
-    const used = try arena.alloc(bool, local_types.len);
-    @memset(used, false);
-    for (ok, local_types, 0..) |*o, ty, i| o.* = i >= n_params and ty == .i32;
-    scanUses(body, ok, used);
-    // A local never written holds zero and is no use as a Boolean.
-    for (ok, used) |*o, u| o.* = o.* and u;
-    return ok;
-}
-
-fn scanUses(body: []const Instruction, ok: []bool, used: []bool) void {
-    for (body, 0..) |ins, i| switch (ins) {
-        .local_get => |l| if (l < ok.len) {
-            const next: ?Instruction = if (i + 1 < body.len) body[i + 1] else null;
-            const tested = if (next) |n| n == .br_if or n == .if_ or n == .i32_eqz or n == .select else false;
-            if (!tested) ok[l] = false;
-        },
-        .local_tee => |l| if (l < ok.len) {
-            ok[l] = false;
-        },
-        .local_set => |l| if (l < ok.len) {
-            const condition = i > 0 and isCondition(body[i - 1]);
-            if (!condition) ok[l] = false;
-            used[l] = true;
-        },
-        .block, .loop => |b| scanUses(b.body, ok, used),
-        .if_ => |b| {
-            scanUses(b.then_body, ok, used);
-            if (b.else_body) |e| scanUses(e, ok, used);
-        },
-        else => {},
-    };
+    return narrowLocals(arena, n_params, local_types, body, true);
 }
 
 fn isCondition(ins: Instruction) bool {
@@ -220,32 +184,160 @@ fn isCondition(ins: Instruction) bool {
     };
 }
 
-/// The value held by these i32 locals fits in a SystemByte on every path.
-/// Only direct unsigned byte loads qualify. Parameters may arrive as any i32.
+/// A byte local needs a range proof on every assignment and a nonnegative
+/// loop-weighted saving across its loads, stores and widening uses.
 pub fn byteLocals(arena: std.mem.Allocator, n_params: usize, types: []const wasm.types.ValType, body: []const Instruction) ![]bool {
-    const ok = try arena.alloc(bool, types.len);
-    const written = try arena.alloc(bool, types.len);
+    return narrowLocals(arena, n_params, types, body, false);
+}
+
+// The candidates start at the widest fixed point. Every rejected store
+// invalidates dependent copies on the next scan, including cycles.
+fn narrowLocals(a: std.mem.Allocator, params: usize, types: []const wasm.types.ValType, body: []const Instruction, boolean: bool) ![]bool {
+    const ok = try a.alloc(bool, types.len);
+    const written = try a.alloc(bool, types.len);
     @memset(written, false);
-    for (types, 0..) |ty, i| ok[i] = i >= n_params and ty == .i32;
-    scanByteWrites(body, ok, written);
-    for (ok, written) |*flag, used| flag.* = flag.* and used;
+    for (types, 0..) |ty, i| ok[i] = i >= params and ty == .i32;
+    var pass = Narrow{ .a = a, .ok = ok, .written = written, .boolean = boolean };
+    while (pass.changed) {
+        pass.changed = false;
+        try pass.scan(body);
+    }
+    for (ok, written) |*o, w| o.* = o.* and w;
+    if (!boolean) {
+        const scores = try a.alloc(i64, ok.len);
+        @memset(scores, 0);
+        pass.scores = scores;
+        try pass.scan(body);
+        for (ok, scores) |*flag, score| flag.* = flag.* and score >= 0;
+    }
     return ok;
 }
 
-fn scanByteWrites(body: []const Instruction, ok: []bool, written: []bool) void {
-    for (body, 0..) |ins, i| switch (ins) {
-        .local_set, .local_tee => |l| if (l < ok.len) {
-            written[l] = true;
-            if (i == 0 or body[i - 1] != .i32_load8_u) ok[l] = false;
-        },
-        .block, .loop => |b| scanByteWrites(b.body, ok, written),
-        .if_ => |b| {
-            scanByteWrites(b.then_body, ok, written);
-            if (b.else_body) |e| scanByteWrites(e, ok, written);
-        },
-        else => {},
-    };
-}
+const Narrow = struct {
+    a: std.mem.Allocator,
+    ok: []bool,
+    written: []bool,
+    boolean: bool,
+    changed: bool = true,
+    scores: ?[]i64 = null,
+    weight: i64 = 1,
+
+    const Value = struct { fits: bool = false, local: ?u32 = null, raw: bool = false, literal: bool = false };
+    fn cost(p: *Narrow, v: Value, n: i64) void {
+        if (p.scores) |scores| if (v.local) |i| {
+            if (i < scores.len) scores[i] += n * p.weight;
+        };
+    }
+    fn byteInputs(p: *Narrow, a: Value, b: Value) void {
+        if (!b.fits) p.cost(a, -1);
+        if (!a.fits) p.cost(b, -1);
+    }
+    const Stack = std.ArrayList(Value);
+    fn pop(s: *Stack) Value {
+        return s.pop() orelse .{};
+    }
+    fn reject(p: *Narrow, i: u32) void {
+        if (i < p.ok.len and p.ok[i]) {
+            p.ok[i] = false;
+            p.changed = true;
+        }
+    }
+    fn scan(p: *Narrow, body: []const Instruction) std.mem.Allocator.Error!void {
+        var s: Stack = .empty;
+        defer s.deinit(p.a);
+        for (body) |op| {
+            const value: Value = switch (op) {
+                .i32_const => |n| .{ .literal = true, .fits = n >= 0 and n <= @as(i32, if (p.boolean) 1 else 255) },
+                .local_get => |i| .{ .local = i, .fits = i < p.ok.len and p.ok[i] },
+                .local_set, .local_tee => |i| blk: {
+                    const v = pop(&s);
+                    if (i < p.ok.len) {
+                        p.written[i] = true;
+                        if (!v.fits) p.reject(i);
+                        if (p.scores != null and p.ok[i]) {
+                            if (v.raw) p.cost(.{ .local = i }, 1) else if (!v.literal and v.local == null) p.cost(.{ .local = i }, -1);
+                        }
+                    }
+                    if (op == .local_set) continue;
+                    break :blk .{ .local = i, .fits = v.fits };
+                },
+                .i32_and, .i32_or, .i32_xor => blk: {
+                    const b = pop(&s);
+                    const a = pop(&s);
+                    p.byteInputs(a, b);
+                    break :blk .{ .fits = if (op == .i32_and) a.fits or b.fits else a.fits and b.fits };
+                },
+                .i32_add, .i32_sub, .i32_mul, .i32_shl, .i32_shr_s, .i32_shr_u => blk: {
+                    const b = pop(&s);
+                    const a = pop(&s);
+                    p.byteInputs(a, b);
+                    if (p.boolean) {
+                        if (a.local) |i| p.reject(i);
+                        if (b.local) |i| p.reject(i);
+                    }
+                    break :blk .{};
+                },
+                .i32_store8 => {
+                    p.cost(pop(&s), 1);
+                    p.cost(pop(&s), -1);
+                    continue;
+                },
+                .select => blk: {
+                    _ = pop(&s);
+                    const b = pop(&s);
+                    const a = pop(&s);
+                    break :blk .{ .fits = a.fits and b.fits };
+                },
+                .if_ => |b| blk: {
+                    _ = pop(&s);
+                    try p.scan(b.then_body);
+                    if (b.else_body) |other| try p.scan(other);
+                    if (b.bt == .empty) continue;
+                    break :blk .{};
+                },
+                .block, .loop => |b| blk: {
+                    const old = p.weight;
+                    if (op == .loop) p.weight = @min(4096, old * 8);
+                    try p.scan(b.body);
+                    p.weight = old;
+                    if (b.bt == .empty) continue;
+                    break :blk .{};
+                },
+                .br_if, .drop => {
+                    _ = pop(&s);
+                    continue;
+                },
+                .i32_load8_u => blk: {
+                    _ = pop(&s);
+                    break :blk .{ .fits = !p.boolean, .raw = true };
+                },
+                .i32_eqz, .i64_eqz => blk: {
+                    _ = pop(&s);
+                    break :blk .{ .fits = true };
+                },
+                .i64_const, .f32_const, .f64_const, .global_get, .memory_size => .{},
+                .nop => continue,
+                else => blk: {
+                    if (isCondition(op)) {
+                        const b = pop(&s);
+                        p.byteInputs(pop(&s), b);
+                        break :blk .{ .fits = true };
+                    }
+                    // Unknown stack effects erase provenance. Numeric uses
+                    // make a Boolean representation less attractive.
+                    for (s.items) |v| {
+                        if (p.boolean) {
+                            if (v.local) |i| p.reject(i);
+                        } else p.cost(v, -1);
+                    }
+                    s.clearRetainingCapacity();
+                    continue;
+                },
+            };
+            try s.append(p.a, value);
+        }
+    }
+};
 
 // ------------------------------- tests -------------------------------
 

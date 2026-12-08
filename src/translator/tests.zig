@@ -764,7 +764,7 @@ test "modular add reassociation, low-byte stores and UInt16 truth tests" {
         .{ .i32_const = 9 },  .{ .i64_const = 0x123400 },    .{ .i64_store8 = m }, .{ .i32_const = 10 }, .{ .i32_const = 0x101 }, .{ .i32_store8 = m },
         .{ .i32_const = 9 },  .{ .i32_load16_u = m },        .i32_eqz,             .{ .global_set = 2 },
     };
-    var p = try load(try simpleModule(arena.allocator(), &.{ .i32, .i32, .i32 }, &.{}, &body), null);
+    var p = try loadWith(try simpleModule(arena.allocator(), &.{ .i32, .i32, .i32 }, &.{}, &body), null, .{ .store_coalescing = true });
     defer p.deinit();
     _ = p.vm.setVar("__G__g0", .{ .int32 = -1 });
     _ = try p.vm.runEvent("run");
@@ -3037,5 +3037,411 @@ test "a proven nonwrapping subtraction and left shift remove the address guard" 
             try testing.expectEqual(Value{ .int32 = if ((x & 31) < 8) -1 else 0 }, p.global("__G__g1"));
         }
         try testing.expectEqual(@as(u64, if (off) 3 else 0), externCount(&p, address_guard));
+    }
+}
+
+test "a relational upper bound admits the default in a padded jump table" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const mod = try simpleModule(arena.allocator(), &.{ .i32, .i32, .i32 }, &.{.{ .count = 2, .ty = .i32 }}, &.{
+        .{ .global_get = 0 }, .{ .local_set = 0 }, .{ .global_get = 1 }, .{ .i32_const = 15 }, .i32_and, .{ .local_set = 1 },
+        .{ .local_get = 0 },  .{ .local_get = 1 }, .i32_le_u,
+        ifElse(null, &.{block(null, &.{
+            block(null, &.{
+                .{ .local_get = 0 }, .{ .br_table = .{ .labels = &.{ 0, 1, 0 }, .default = 2 } },
+            }),
+            .{ .i32_const = 7 },
+            .{ .global_set = 2 },
+        })}, null),
+    });
+    for ([_]bool{ false, true }) |disabled| {
+        var p = try loadWith(mod, null, .{ .direct_jump_tables = disabled });
+        defer p.deinit();
+        _ = p.vm.setVar("__G__g1", .{ .int32 = 15 });
+        for ([_]i32{ 0, 1, 2, 3, 15, 16, -1 }) |x| {
+            _ = p.vm.setVar("__G__g0", .{ .int32 = x });
+            _ = p.vm.setVar("__G__g2", .{ .int32 = 0 });
+            _ = try p.vm.runEvent("run");
+            try testing.expectEqual(Value{ .int32 = if (x == 0 or x == 2) 7 else 0 }, p.global("__G__g2"));
+        }
+        try testing.expectEqual(@as(u64, if (disabled) 0 else 5), externCount(&p, "SystemUInt32Array.__Get__SystemInt32__SystemUInt32"));
+    }
+}
+
+test "unsigned copy webs shift high-bit values at both widths and cross the signed ABI" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    inline for (.{ ValType.i32, ValType.i64 }) |ty| {
+        const count: I = if (ty == .i32) .{ .i32_const = 1 } else .{ .i64_const = 1 };
+        const shift: I = if (ty == .i32) .i32_shr_u else .i64_shr_u;
+        const mod = try simpleModule(arena.allocator(), &.{ ty, ty }, &.{ .{ .count = 2, .ty = ty }, .{ .count = 1, .ty = .i32 } }, &.{
+            .{ .global_get = 0 }, .{ .local_set = 0 },  .{ .i32_const = 3 }, .{ .local_set = 2 },
+            loop(&.{
+                .{ .local_get = 0 }, .{ .local_set = 1 }, .{ .local_get = 1 }, count,               shift,           .{ .local_set = 0 },
+                .{ .local_get = 2 }, .{ .i32_const = 1 }, .i32_sub,            .{ .local_tee = 2 }, .{ .br_if = 0 },
+            }),
+            .{ .local_get = 0 },  .{ .global_set = 1 },
+        });
+        for ([_]bool{ false, true }) |off| {
+            var p = try loadWith(mod, null, .{ .unsigned_locals = off });
+            defer p.deinit();
+            const bits: u64 = if (ty == .i32) 0xf0000078 else 0xf000000000000078;
+            _ = p.vm.setVar("__G__g0", valueOf(ty, bits));
+            _ = try p.vm.runEvent("run");
+            try testing.expectEqual(bits >> 3, bitsOf(p.global("__G__g1")));
+            const typ = comptime translate_.uintType(ty);
+            try testing.expectEqual(@as(u64, if (off) 0 else 3), externCount(&p, typ ++ ".__op_RightShift__" ++ typ ++ "_SystemInt32__" ++ typ));
+        }
+    }
+}
+
+test "store coalescing retains partial writes on the bounds trap and reads overlapping copies in order" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const m = wasm.instruction.MemArg{ .@"align" = 0, .offset = 0 };
+    const four = wasm.instruction.MemArg{ .@"align" = 0, .offset = 4 };
+    const eight = wasm.instruction.MemArg{ .@"align" = 0, .offset = 8 };
+    const mod = try simpleModule(arena.allocator(), &.{.i32}, &.{.{ .count = 1, .ty = .i32 }}, &.{
+        .{ .global_get = 0 },    .{ .local_set = 0 },
+        .{ .local_get = 0 },     .{ .i32_const = 123 },
+        .{ .i32_store = m },     .{ .local_get = 0 },
+        .{ .i32_const = 254 },   .{ .i32_store = four },
+        .{ .local_get = 0 },     .{ .i32_const = -9 },
+        .{ .i32_store = eight }, .{ .i32_const = 4 },
+        .{ .i32_const = 0 },     .{ .i32_load = m },
+        .{ .i32_store = m },     .{ .i32_const = 8 },
+        .{ .i32_const = 4 },     .{ .i32_load = m },
+        .{ .i32_store = m },     .{ .i32_const = 16 },
+        .{ .i32_const = 0 },     .{ .i32_load = m },
+        .{ .i32_store = m },     .{ .i32_const = 20 },
+        .{ .i32_const = 4 },     .{ .i32_load = m },
+        .{ .i32_store = m },     .{ .i32_const = 0 },
+        .{ .i32_const = 0 },     .{ .i32_store = m },
+        .{ .i32_const = 4 },     .{ .i32_const = 0 },
+        .{ .i32_store = m },
+    });
+    for ([_]bool{ false, true }) |off| {
+        var p = try loadWith(mod, null, .{ .store_coalescing = off });
+        defer p.deinit();
+        _ = try p.vm.runEvent("run");
+        try testing.expectEqual(@as(u32, 0), word(&p, 4));
+        for ([_]usize{ 8, 16, 20 }) |addr| try testing.expectEqual(@as(u32, 123), word(&p, addr));
+        try testing.expectEqual(@as(u64, @intFromBool(!off)), externCount(&p, "SystemArray.__Clear__SystemArray_SystemInt32_SystemInt32__SystemVoid"));
+        _ = p.vm.setVar("__G__g0", .{ .int32 = 65532 });
+        try testing.expectError(error.UdonFault, p.vm.runEvent("run"));
+        try testing.expectEqual(@as(u32, 123), word(&p, 65532));
+    }
+}
+
+test "BigMul, signed DivRem and ordered selects agree on negative operands" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const mod = try simpleModule(arena.allocator(), &.{ .i32, .i32, .i64, .i32, .i32, .i32, .i32 }, &.{}, &.{
+        .{ .global_get = 0 }, .i64_extend_i32_s,    .{ .global_get = 1 }, .i64_extend_i32_s,    .i64_mul,             .{ .global_set = 2 },
+        .{ .global_get = 0 }, .{ .global_get = 1 }, .i32_div_s,           .{ .global_set = 3 }, .{ .global_get = 0 }, .{ .global_get = 1 },
+        .i32_rem_s,           .{ .global_set = 4 }, .{ .global_get = 0 }, .{ .global_get = 1 }, .{ .global_get = 0 }, .{ .global_get = 1 },
+        .i32_lt_s,            .select,              .{ .global_set = 5 }, .{ .global_get = 0 }, .{ .global_get = 1 }, .{ .global_get = 1 },
+        .{ .global_get = 0 }, .i32_le_s,            .select,              .{ .global_set = 6 },
+    });
+    for ([_]bool{ false, true }) |off| {
+        var p = try loadWith(mod, null, .{ .extern_fusions = off });
+        defer p.deinit();
+        _ = p.vm.setVar("__G__g0", .{ .int32 = -23 });
+        _ = p.vm.setVar("__G__g1", .{ .int32 = 7 });
+        _ = try p.vm.runEvent("run");
+        try testing.expectEqual(Value{ .int64 = -161 }, p.global("__G__g2"));
+        for ([_][]const u8{ "__G__g3", "__G__g4", "__G__g5", "__G__g6" }, [_]i32{ -3, -2, -23, 7 }) |name, n|
+            try testing.expectEqual(Value{ .int32 = n }, p.global(name));
+        for ([_][]const u8{ "SystemMath.__BigMul__SystemInt32_SystemInt32__SystemInt64", "SystemMath.__DivRem__SystemInt32_SystemInt32_SystemInt32Ref__SystemInt32", "SystemMath.__Min__SystemInt32_SystemInt32__SystemInt32", "SystemMath.__Max__SystemInt32_SystemInt32__SystemInt32" }) |name|
+            try testing.expectEqual(@as(u64, @intFromBool(!off)), externCount(&p, name));
+    }
+}
+
+test "transitive loop invariants keep a byte address pending and float chains execute in the preheader" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const m = wasm.instruction.MemArg{ .@"align" = 0, .offset = 0 };
+    const mod = try simpleModule(arena.allocator(), &.{ .i32, .f64, .f64, .i32 }, &.{ .{ .count = 2, .ty = .i32 }, .{ .count = 1, .ty = .f64 } }, &.{
+        .{ .global_get = 0 }, .{ .local_set = 0 },   .{ .global_get = 1 }, .{ .local_set = 2 },
+        .{ .i32_const = 10 }, .{ .i32_const = 255 }, .{ .i32_store8 = m }, .{ .i32_const = 3 },
+        .{ .local_set = 1 },
+        .{ .loop = .{ .bt = .{ .value = .f64 }, .body = &.{
+            .{ .local_get = 0 }, .{ .i32_const = 2 }, .i32_mul,            .{ .i32_const = 4 }, .i32_add,  .{ .i32_load8_u = m }, .i32_eqz,            .{ .global_set = 3 },
+            .{ .local_get = 2 }, .f64_abs,            .{ .f64_const = 4 }, .f64_mul,            .f64_sqrt, .{ .local_get = 1 },   .{ .i32_const = 1 }, .i32_sub,
+            .{ .local_tee = 1 }, .{ .br_if = 0 },
+        } } },
+        .{ .global_set = 2 },
+    });
+    for ([_]bool{ false, true }) |off| {
+        var p = try loadWith(mod, null, .{ .loop_invariants = off });
+        defer p.deinit();
+        _ = p.vm.setVar("__G__g0", .{ .int32 = 3 });
+        _ = p.vm.setVar("__G__g1", .{ .double = -9 });
+        _ = try p.vm.runEvent("run");
+        try testing.expectEqual(Value{ .double = 6 }, p.global("__G__g2"));
+        try testing.expectEqual(Value{ .int32 = 0 }, p.global("__G__g3"));
+        try testing.expectEqual(@as(u64, 3), externCount(&p, "SystemBitConverter.__ToBoolean__SystemByteArray_SystemInt32__SystemBoolean"));
+        try testing.expectEqual(@as(u64, if (off) 3 else 1), externCount(&p, "SystemMath.__Sqrt__SystemDouble__SystemDouble"));
+    }
+}
+
+test "multi-caller stack returns preserve caller temporaries while callees share scratch slots" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const compute = [_]I{ .{ .local_get = 0 }, .{ .i32_const = 5 }, .i32_mul, .{ .i32_const = 3 }, .i32_sub };
+    const mod = try callModule(arena.allocator(), &.{
+        .{ .ty = void_type, .body = &.{
+            .{ .global_get = 0 }, .{ .i32_const = 9 }, .i32_mul,
+            .{ .i32_const = 3 },  .{ .call = 1 },      .i32_add,
+            .{ .i32_const = 4 },  .{ .call = 1 },      .i32_add,
+            .{ .i32_const = 5 },  .{ .call = 2 },      .i32_add,
+            .{ .global_set = 1 },
+        } },
+        .{ .ty = i_i, .body = &compute },
+        .{ .ty = i_i, .body = &compute },
+    }, &.{}, null);
+    for ([_]bool{ false, true }) |off| {
+        var p = try loadWith(mod, null, .{ .stack_return = off, .shared_temps = off });
+        defer p.deinit();
+        _ = p.vm.setVar("__G__g0", .{ .int32 = 2 });
+        _ = try p.vm.runEvent("run");
+        try testing.expectEqual(Value{ .int32 = 69 }, p.global("__G__g1"));
+        try testing.expectEqual(!off, p.vm.getVar("__return_to") != null);
+        try testing.expectEqual(!off, p.vm.getVar("__tmp_SystemInt32_0") != null);
+    }
+}
+
+test "signed byte loads sign extend each possible byte at both widths" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const m = wasm.instruction.MemArg{ .@"align" = 0, .offset = 0 };
+    const mod = try simpleModule(arena.allocator(), &.{ .i32, .i32, .i64 }, &.{}, &.{
+        .{ .i32_const = 3 }, .{ .global_get = 0 },  .{ .i32_store8 = m },
+        .{ .i32_const = 3 }, .{ .i32_load8_s = m }, .{ .global_set = 1 },
+        .{ .i32_const = 3 }, .{ .i64_load8_s = m }, .{ .global_set = 2 },
+    });
+    var p = try load(mod, null);
+    defer p.deinit();
+    for (0..256) |i| {
+        const byte: u8 = @intCast(i);
+        _ = p.vm.setVar("__G__g0", .{ .int32 = byte });
+        _ = try p.vm.runEvent("run");
+        const expected: i8 = @bitCast(byte);
+        try testing.expectEqual(Value{ .int32 = expected }, p.global("__G__g1"));
+        try testing.expectEqual(Value{ .int64 = expected }, p.global("__G__g2"));
+    }
+    try testing.expectEqual(@as(u64, 512), externCount(&p, "SystemByte.__op_LeftShift__SystemByte_SystemByte__SystemInt32"));
+}
+
+test "Boolean tees and selects and masked byte copies preserve their narrow values" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const m = wasm.instruction.MemArg{ .@"align" = 0, .offset = 0 };
+    const mod = try simpleModule(arena.allocator(), &.{ .i32, .i32 }, &.{.{ .ty = .i32, .count = 5 }}, &.{
+        .{ .global_get = 0 }, .i32_eqz,             .{ .local_tee = 0 },                                                                                            .{ .local_set = 1 },
+        .{ .local_get = 1 },  .{ .global_get = 0 }, .{ .i32_const = 3 },                                                                                            .i32_eq,
+        .i32_or,              .{ .local_get = 0 },  .{ .global_get = 0 },                                                                                           .select,
+        .{ .local_set = 2 },  .{ .global_get = 0 }, .{ .i32_const = 63 },                                                                                           .i32_and,
+        .{ .local_set = 3 },  .{ .local_get = 3 },  .{ .local_set = 4 },                                                                                            .{ .i32_const = 0 },
+        .{ .local_get = 3 },  .{ .i32_store8 = m }, .{ .i32_const = 1 },                                                                                            .{ .local_get = 4 },
+        .{ .i32_store8 = m }, .{ .local_get = 2 },  ifElse(null, &.{ .{ .i32_const = 1 }, .{ .global_set = 1 } }, &.{ .{ .i32_const = 0 }, .{ .global_set = 1 } }),
+    });
+    var p = try load(mod, null);
+    defer p.deinit();
+    for ([_]i32{ 0, 1, 3, -1, 67 }) |n| {
+        _ = p.vm.setVar("__G__g0", .{ .int32 = n });
+        _ = try p.vm.runEvent("run");
+        try testing.expectEqual(Value{ .int32 = @intFromBool(n == 0 or n == 3) }, p.global("__G__g1"));
+        try testing.expectEqual(@as(u32, @intCast(n & 63)) * 257, word(&p, 0));
+    }
+    try testing.expectEqual(@as(u64, 0), externCount(&p, "SystemConvert.__ToInt32__SystemBoolean__SystemInt32"));
+}
+
+test "absorbing integer identities still execute trapping loads" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const m = wasm.instruction.MemArg{ .@"align" = 0, .offset = 0 };
+    for ([_]I{ .i32_mul, .i32_and, .i32_or, .i32_rem_u }) |op| {
+        const rhs: i32 = if (op == .i32_or) -1 else if (op == .i32_rem_u) 1 else 0;
+        const mod = try simpleModule(arena.allocator(), &.{.i32}, &.{}, &.{ .{ .global_get = 0 }, .{ .i32_load = m }, .{ .i32_const = rhs }, op, .drop });
+        var p = try load(mod, null);
+        defer p.deinit();
+        _ = p.vm.setVar("__G__g0", .{ .int32 = 65533 });
+        try testing.expectError(error.UdonFault, p.vm.runEvent("run"));
+    }
+}
+
+test "all unsigned scalar operators and staging overloads are available in the target and emulator" {
+    inline for (.{ "SystemUInt32", "SystemUInt64" }) |t| {
+        inline for (.{ "Addition", "Subtraction", "Multiplication", "Division", "LogicalAnd", "LogicalOr", "LogicalXor", "LeftShift", "RightShift", "LessThan", "LessThanOrEqual", "GreaterThan", "GreaterThanOrEqual", "Equality", "Inequality" }, 0..) |name, i| {
+            const rhs = if (i == 7 or i == 8) "SystemInt32" else t;
+            const result = if (i >= 9) "SystemBoolean" else t;
+            const sig = t ++ ".__op_" ++ name ++ "__" ++ t ++ "_" ++ rhs ++ "__" ++ result;
+            try testing.expect(udon.nodes.exists(sig));
+            try testing.expect(udon.externs.lookup(sig) != null);
+        }
+        // Typed arrays use dynamicCall's common ctor/Get/Set implementation.
+        // The high-bit copy-web test exercises these arrays in both directions.
+        inline for (.{ t ++ "Array.__ctor__SystemInt32__" ++ t ++ "Array", t ++ "Array.__Get__SystemInt32__" ++ t, t ++ "Array.__Set__SystemInt32_" ++ t ++ "__SystemVoid" }) |sig|
+            try testing.expect(udon.nodes.exists(sig));
+        inline for (.{ "SystemBitConverter.__To" ++ t["System".len..] ++ "__SystemByteArray_SystemInt32__" ++ t, "SystemConvert.__To" ++ t["System".len..] ++ "__SystemByte__" ++ t, "SystemMath.__Min__" ++ t ++ "_" ++ t ++ "__" ++ t, "SystemMath.__Max__" ++ t ++ "_" ++ t ++ "__" ++ t }) |sig| {
+            try testing.expect(udon.nodes.exists(sig));
+            try testing.expect(udon.externs.lookup(sig) != null);
+        }
+    }
+}
+
+test "a pending byte load dispatches through a complete byte-domain table" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const m = wasm.instruction.MemArg{ .@"align" = 0, .offset = 0 };
+    const mod = try simpleModule(arena.allocator(), &.{ .i32, .i32 }, &.{}, &.{
+        .{ .i32_const = 0 }, .{ .global_get = 0 }, .{ .i32_store8 = m },
+        block(null, &.{ block(null, &.{
+            .{ .i32_const = 0 }, .{ .i32_load8_u = m }, .{ .br_table = .{ .labels = &.{ 0, 1, 0 }, .default = 1 } },
+        }), .{ .i32_const = 1 }, .{ .global_set = 1 } }),
+    });
+    for ([_]bool{ false, true }) |off| {
+        var p = try loadWith(mod, null, .{ .direct_jump_tables = off });
+        defer p.deinit();
+        for ([_]i32{ 0, 1, 2, 3, 128, 255 }) |n| {
+            _ = p.vm.setVar("__G__g0", .{ .int32 = n });
+            _ = p.vm.setVar("__G__g1", .{ .int32 = 0 });
+            _ = try p.vm.runEvent("run");
+            try testing.expectEqual(Value{ .int32 = @intFromBool(n == 0 or n == 2) }, p.global("__G__g1"));
+        }
+        try testing.expectEqual(@as(u64, if (off) 0 else 6), externCount(&p, "SystemUInt32Array.__Get__SystemInt32__SystemUInt32"));
+    }
+}
+
+test "signed remainder first preserves intervening effects on division overflow" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    inline for (.{ ValType.i32, ValType.i64 }) |ty| {
+        const mod = try simpleModule(arena.allocator(), &.{ ty, ty, ty, ty }, &.{}, &.{
+            .{ .global_get = 0 }, .{ .global_get = 1 }, if (ty == .i32) .i32_rem_s else .i64_rem_s, .{ .global_set = 2 },
+            .{ .global_get = 0 }, .{ .global_get = 1 }, if (ty == .i32) .i32_div_s else .i64_div_s, .{ .global_set = 3 },
+        });
+        var p = try load(mod, null);
+        defer p.deinit();
+        _ = p.vm.setVar("__G__g0", valueOf(ty, if (ty == .i32) 1 << 31 else 1 << 63));
+        _ = p.vm.setVar("__G__g1", valueOf(ty, std.math.maxInt(u64)));
+        _ = p.vm.setVar("__G__g2", valueOf(ty, 42));
+        try testing.expectError(error.UdonFault, p.vm.runEvent("run"));
+        try testing.expectEqual(@as(u64, 0), bitsOf(p.global("__G__g2")));
+    }
+}
+
+test "folded float expressions preserve negative zero, square roots and comparisons" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const mod = try simpleModule(arena.allocator(), &.{ .f32, .f64, .i32 }, &.{}, &.{
+        .{ .f32_const = 0.0 },  .f32_neg,                            .{ .f32_const = 4.0 }, .f32_div, .{ .global_set = 0 },
+        .{ .f64_const = -2.0 }, .f64_abs,                            .{ .f64_const = 8.0 }, .f64_mul, .f64_sqrt,
+        .{ .global_set = 1 },   .{ .f64_const = std.math.nan(f64) }, .{ .f64_const = 4.0 }, .f64_lt,  .{ .global_set = 2 },
+    });
+    for ([_]bool{ false, true }) |off| {
+        var p = try loadWith(mod, null, .{ .extern_fusions = off });
+        defer p.deinit();
+        _ = try p.vm.runEvent("run");
+        try testing.expectEqual(@as(u64, 0x80000000), bitsOf(p.global("__G__g0")));
+        try testing.expectEqual(Value{ .double = 4.0 }, p.global("__G__g1"));
+        try testing.expectEqual(Value{ .int32 = 0 }, p.global("__G__g2"));
+        try testing.expectEqual(@as(u64, @intFromBool(off)), externCount(&p, "SystemMath.__Sqrt__SystemDouble__SystemDouble"));
+    }
+}
+
+test "a loaded word flows through XOR and logical shift without a signed boundary" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const m = wasm.instruction.MemArg{ .@"align" = 0, .offset = 0 };
+    const mod = try simpleModule(arena.allocator(), &.{ .i32, .i32 }, &.{}, &.{
+        .{ .i32_const = 0 },          .{ .global_get = 0 }, .{ .i32_store = m },
+        .{ .i32_const = 4 },          .{ .i32_const = 0 },  .{ .i32_load = m },
+        .{ .i32_const = 0x12345678 }, .i32_xor,             .{ .i32_const = 4 },
+        .i32_shr_u,                   .{ .i32_store = m },  .{ .i32_const = 4 },
+        .{ .i32_load = m },           .{ .global_set = 1 },
+    });
+    for ([_]bool{ false, true }) |off| {
+        var p = try loadWith(mod, null, .{ .unsigned_locals = off });
+        defer p.deinit();
+        _ = p.vm.setVar("__G__g0", .{ .int32 = -1 });
+        _ = try p.vm.runEvent("run");
+        try testing.expectEqual(Value{ .int32 = 0x0edcba98 }, p.global("__G__g1"));
+        try testing.expectEqual(@as(u64, @intFromBool(!off)), externCount(&p, "SystemUInt32.__op_LogicalXor__SystemUInt32_SystemUInt32__SystemUInt32"));
+    }
+}
+
+test "unsigned min and max retain high-bit order at both widths" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    inline for (.{ ValType.i32, ValType.i64 }) |ty| {
+        const shr: I = if (ty == .i32) .i32_shr_u else .i64_shr_u;
+        const shift0 = [_]I{ .{ .local_get = 0 }, .{ .global_get = 2 }, shr, .{ .local_set = 0 } };
+        const shift1 = [_]I{ .{ .local_get = 1 }, .{ .global_get = 2 }, shr, .{ .local_set = 1 } };
+        const choose = [_]I{ .{ .local_get = 0 }, .{ .local_get = 1 }, .{ .local_get = 0 }, .{ .local_get = 1 } };
+        const body = shift0 ++ shift1 ++ shift0 ++ shift1 ++ choose ++ [_]I{ if (ty == .i32) .i32_lt_u else .i64_lt_u, .select, .{ .global_set = 3 } } ++ choose ++
+            [_]I{ if (ty == .i32) .i32_ge_u else .i64_ge_u, .select, .{ .global_set = 4 }, .{ .local_get = 2 }, .{ .i32_const = 1 }, .i32_sub, .{ .local_tee = 2 }, .{ .br_if = 0 } };
+        const mod = try simpleModule(arena.allocator(), &.{ ty, ty, ty, ty, ty }, &.{ .{ .count = 2, .ty = ty }, .{ .count = 1, .ty = .i32 } }, &.{
+            .{ .global_get = 0 }, .{ .local_set = 0 }, .{ .global_get = 1 }, .{ .local_set = 1 }, .{ .i32_const = 2 }, .{ .local_set = 2 }, loop(&body),
+        });
+        var p = try load(mod, null);
+        defer p.deinit();
+        const high: u64 = if (ty == .i32) 0xfedcba98 else 0xfedcba9876543210;
+        _ = p.vm.setVar("__G__g0", valueOf(ty, high));
+        _ = p.vm.setVar("__G__g1", valueOf(ty, 17));
+        _ = try p.vm.runEvent("run");
+        try testing.expectEqual(@as(u64, 17), bitsOf(p.global("__G__g3")));
+        try testing.expectEqual(high, bitsOf(p.global("__G__g4")));
+        const typ = comptime translate_.uintType(ty);
+        inline for (.{ "Min", "Max" }) |name|
+            try testing.expectEqual(@as(u64, 2), externCount(&p, "SystemMath.__" ++ name ++ "__" ++ typ ++ "_" ++ typ ++ "__" ++ typ));
+    }
+}
+
+test "a negated floating condition selects the mask for unordered inputs" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const mod = try simpleModule(arena.allocator(), &.{ .f64, .i32, .i32 }, &.{}, &.{
+        .{ .i32_const = 0 },  .{ .global_get = 0 },                                                                                           .{ .f64_const = 1 },  .f64_lt,              .i32_eqz,            .i32_sub,
+        .{ .i32_const = 42 }, .i32_and,                                                                                                       .{ .global_set = 1 }, .{ .global_get = 0 }, .{ .f64_const = 1 }, .f64_lt,
+        .i32_eqz,             ifElse(null, &.{ .{ .i32_const = 1 }, .{ .global_set = 2 } }, &.{ .{ .i32_const = 0 }, .{ .global_set = 2 } }),
+    });
+    for ([_]bool{ false, true }) |off| {
+        var p = try loadWith(mod, null, .{ .extern_fusions = off });
+        defer p.deinit();
+        for ([_]f64{ -1, 1, std.math.nan(f64) }) |x| {
+            _ = p.vm.setVar("__G__g0", .{ .double = x });
+            _ = try p.vm.runEvent("run");
+            try testing.expectEqual(Value{ .int32 = if (x < 1) 0 else 42 }, p.global("__G__g1"));
+            try testing.expectEqual(Value{ .int32 = if (x < 1) 0 else 1 }, p.global("__G__g2"));
+        }
+        try testing.expectEqual(@as(u64, if (off) 3 else 0), externCount(&p, "SystemInt32.__op_Subtraction__SystemInt32_SystemInt32__SystemInt32"));
+    }
+}
+
+test "a concrete DivRem reference keeps the live recursion parameter in an Int32 frame" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const mod = try callModule(arena.allocator(), &.{
+        .{ .ty = void_type, .body = &.{ .{ .global_get = 0 }, .{ .call = 1 }, .{ .global_set = 1 } } },
+        .{ .ty = i_i, .body = &.{
+            .{ .local_get = 0 }, .i32_eqz,
+            ifElse(.i32, &.{.{ .i32_const = 0 }}, &.{
+                .{ .local_get = 0 }, .{ .i32_const = 2 }, .i32_div_s, .drop,
+                .{ .local_get = 0 }, .{ .i32_const = 2 }, .i32_rem_s, .drop,
+                .{ .local_get = 0 }, .{ .i32_const = 1 }, .i32_sub,   .{ .call = 1 },
+                .{ .local_get = 0 }, .i32_add,
+            }),
+        } },
+    }, &.{}, null);
+    for ([_]bool{ false, true }) |off| {
+        var p = try loadWith(mod, unrolled(0), .{ .typed_frames = off });
+        defer p.deinit();
+        _ = p.vm.setVar("__G__g0", .{ .int32 = 4 });
+        _ = try p.vm.runEvent("run");
+        try testing.expectEqual(Value{ .int32 = 10 }, p.global("__G__g1"));
+        try testing.expectEqual(@as(u64, 4), externCount(&p, "SystemMath.__DivRem__SystemInt32_SystemInt32_SystemInt32Ref__SystemInt32"));
+        try testing.expectEqual(@as(u64, if (off) 4 else 0), externCount(&p, "SystemObjectArray.__Set__SystemInt32_SystemObject__SystemVoid"));
     }
 }
