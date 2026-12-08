@@ -1626,6 +1626,87 @@ disjoint indexed store. The SROA toggle gave the same executed counts on
 Dijkstra, `wasm-bench-alloc-rs`, `bench-wasi-rs` and the archived Rhai
 guest. On Rhai, enabling SROA added 356 code bytes and seven heap slots.
 
+## Combined Waves 1–6
+
+Weighted Udon VM cost fell on all 34 translated workloads. The UdonSharp control
+gave identical counts. Relative to the v0.3.2 translator, weighted cost fell
+11.2% on a geometric-mean basis across all 35 workloads and 17.8% across the
+14 standard kernels. Across all 35, generated code grew 10.3% and heap use
+fell 8.2% on the same per-workload basis.
+
+The baseline is `c3d5aa0`, which added the benchmark harness to v0.3.2.
+The combined translator is `6e52736`. The guests use Zig 0.16.0 and
+Rust 1.94.0 with the portable Int64 target contract. The original baseline
+covers 27 workloads. Its extended snapshot reproduces those rows and adds
+the seven Rust examples and Rhai. The kernels measure the `Run` event.
+The examples measure their full fixture scenarios, including `_start` for Rhai.
+
+Each ratio divides the baseline measurement by the combined measurement.
+The geometric means give every workload in a group equal weight. Weighted
+cost is the emulator opcode score. Code bytes and heap slots measure static size.
+
+| Workload group | Count | Instructions | EXTERNs | Weighted cost | Code bytes | Heap slots |
+|---|---:|---:|---:|---:|---:|---:|
+| All workloads | 35 | 1.1378× | 1.1303× | 1.1259× | 0.9069× | 1.0897× |
+| Original default suite | 27 | 1.1648× | 1.1599× | 1.1520× | 0.8584× | 1.0452× |
+| Standard kernels | 14 | 1.2321× | 1.2369× | 1.2170× | 0.8013× | 1.0154× |
+| Examples including Rust and Rhai | 21 | 1.0790× | 1.0644× | 1.0689× | 0.9849× | 1.1423× |
+| Additional Rust examples | 7 | 1.0475× | 1.0276× | 1.0376× | 1.0927× | 1.2204× |
+| Rhai interpreter | 1 | 1.0778× | 1.0962× | 1.0717× | 1.0862× | 1.5196× |
+
+CRC32 had the largest relative weighted-cost reduction (1.5341×), followed
+by sort (1.4081×) and Montgomery multiplication (1.3691×). The stencil
+kernel reduced its weighted cost from 994,816 to 757,392 while its code grew
+from 2,284 to 8,576 bytes. Rhai saved 47,056,169 instructions and 10,431,862
+EXTERN calls over its startup scenario.
+
+The tables give baseline → combined counts for each workload.
+
+### Standard kernels
+
+| Workload | Executed instructions | Executed EXTERNs | Weighted cost | Code bytes | Heap slots |
+|---|---:|---:|---:|---:|---:|
+| `bench-poly-matmul` | 276,031 → 219,442 | 64,609 → 53,329 | 724,937 → 597,101 | 2,844 → 6,660 | 90 → 103 |
+| `bench-poly-stencil` | 365,340 → 273,996 | 86,098 → 64,802 | 994,816 → 757,392 | 2,284 → 8,576 | 82 → 130 |
+| `bench-embench-crc32` | 722,991 → 452,655 | 165,895 → 112,647 | 1,747,064 → 1,138,808 | 1,856 → 3,456 | 70 → 92 |
+| `bench-embench-sha256` | 189,324 → 166,740 | 46,391 → 41,507 | 486,106 → 431,722 | 97,764 → 93,472 | 373 → 402 |
+| `bench-embench-fsm` | 605,378 → 512,639 | 119,239 → 98,112 | 1,427,773 → 1,214,049 | 4,948 → 4,832 | 123 → 107 |
+| `bench-coremark-list` | 125,959 → 116,118 | 24,084 → 21,850 | 306,490 → 283,033 | 3,920 → 5,980 | 77 → 96 |
+| `bench-algo-sort` | 767,452 → 502,508 | 152,390 → 106,716 | 1,951,147 → 1,385,705 | 30,488 → 7,052 | 386 → 120 |
+| `bench-algo-dijkstra` | 479,708 → 417,433 | 107,627 → 90,745 | 1,238,351 → 1,080,869 | 6,988 → 9,784 | 130 → 153 |
+| `bench-clbg-nbody` | 706,753 → 663,949 | 161,911 → 151,664 | 1,982,945 → 1,879,253 | 7,844 → 12,472 | 171 → 185 |
+| `bench-clbg-bintree` | 363,065 → 355,070 | 66,025 → 64,674 | 944,376 → 928,244 | 67,572 → 64,240 | 1,001 → 704 |
+| `bench-int64-mont` | 417,280 → 301,564 | 90,123 → 67,082 | 978,020 → 714,330 | 3,948 → 6,252 | 127 → 138 |
+| `bench-vm-dispatch` | 190,164 → 151,023 | 36,121 → 29,233 | 450,429 → 364,609 | 2,188 → 2,584 | 83 → 87 |
+| `bench-lz-codec` | 879,877 → 742,589 | 178,381 → 129,099 | 2,126,281 → 1,711,086 | 6,152 → 5,468 | 116 → 106 |
+| `bench-kmp-search` | 616,854 → 510,019 | 140,200 → 107,332 | 1,527,580 → 1,248,168 | 4,144 → 4,852 | 97 → 97 |
+
+### Application examples and interpreters
+
+| Workload | Executed instructions | Executed EXTERNs | Weighted cost | Code bytes | Heap slots |
+|---|---:|---:|---:|---:|---:|
+| `wasm-bench` | 41,949 → 36,870 | 7,669 → 6,952 | 98,939 → 88,623 | 94,280 → 77,252 | 998 → 694 |
+| `udon-orbit` | 8,123 → 8,121 | 1,926 → 1,926 | 22,536 → 22,533 | 1,484 → 1,476 | 68 → 65 |
+| `pi` | 316,043 → 312,959 | 65,317 → 64,551 | 807,724 → 800,039 | 4,908 → 4,512 | 106 → 110 |
+| `mandelbrot` | 4,173,722 → 3,424,011 | 866,657 → 770,838 | 9,712,358 → 8,268,001 | 7,704 → 8,460 | 208 → 204 |
+| `image-codec` | 1,776,984 → 1,605,780 | 381,514 → 359,163 | 4,388,274 → 4,055,518 | 24,504 → 23,840 | 295 → 289 |
+| `ragdoll` | 10,590,085 → 9,839,738 | 2,471,337 → 2,266,264 | 29,538,386 → 27,555,497 | 21,660 → 28,812 | 306 → 321 |
+| `blockfall` | 592,125 → 461,618 | 122,347 → 97,449 | 1,507,976 → 1,217,253 | 24,724 → 35,452 | 376 → 365 |
+| `sort-bench-zig` | 3,473 → 3,414 | 652 → 646 | 8,268 → 8,144 | 16,124 → 15,928 | 127 → 118 |
+| `grid-bench` | 543,844 → 543,788 | 125,555 → 125,548 | 1,326,081 → 1,325,966 | 36,988 → 45,500 | 260 → 309 |
+| `julia-reference` | 2,662,611 → 2,309,878 | 620,767 → 539,585 | 6,532,247 → 5,675,471 | 10,056 → 15,496 | 175 → 183 |
+| `wasi-hello` | 50,257 → 41,403 | 9,618 → 7,537 | 114,021 → 92,662 | 291,340 → 260,872 | 2,331 → 1,548 |
+| `bench-usharp` | 3,656,398 → 3,656,398 | 686,199 → 686,199 | 8,863,942 → 8,863,942 | 8,396 → 8,396 | 171 → 171 |
+| `bench-zig` | 1,204,697 → 1,109,311 | 153,673 → 148,749 | 2,341,962 → 2,193,144 | 90,216 → 98,008 | 1,297 → 940 |
+| `wasm-bench-rs` | 39,723 → 37,572 | 7,826 → 7,425 | 100,108 → 95,106 | 37,148 → 21,060 | 660 → 390 |
+| `wasm-bench-alloc-rs` | 626,326 → 556,565 | 121,996 → 113,255 | 1,568,046 → 1,436,121 | 76,340 → 78,736 | 713 → 607 |
+| `udon-orbit-rs` | 6,928 → 6,915 | 1,628 → 1,626 | 18,661 → 18,624 | 1,320 → 1,224 | 66 → 64 |
+| `bench-rs` | 1,125,963 → 1,034,758 | 149,492 → 144,568 | 2,219,903 → 2,075,266 | 93,028 → 100,536 | 1,357 → 974 |
+| `sort-bench-rs` | 3,504 → 3,441 | 665 → 658 | 8,377 → 8,240 | 16,180 → 15,952 | 130 → 121 |
+| `grid-bench-rs` | 545,067 → 545,041 | 122,265 → 122,262 | 1,314,234 → 1,314,166 | 45,072 → 46,720 | 294 → 316 |
+| `bench-wasi-rs` | 561,915 → 536,294 | 94,575 → 92,874 | 1,198,871 → 1,159,284 | 553,648 → 497,124 | 3,306 → 2,341 |
+| `rhai-bench-rs` | 651,958,367 → 604,902,198 | 118,927,412 → 108,495,550 | 1,611,670,382 → 1,503,785,105 | 10,319,992 → 9,500,648 | 68,128 → 44,834 |
+
 ## How the numbers are produced
 
 ```sh
