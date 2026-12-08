@@ -272,6 +272,26 @@ literal slots count toward the VM heap limit together with the distinct
 EXTERN signatures. If the optimized layout exceeds that limit, the
 assembler keeps the original layout.
 
+A successful checked conversion can establish that its inverse returns the
+original input. For example, `ToInt32(x: Int64)` must still execute when
+`x` might overflow. Its subsequent widening back to `Int64` can reuse
+`x` while that slot holds the same value. This also applies to narrowing
+an `Int32` to a byte and widening it again.
+
+For `i32.wrap_i64(x) & M`, a constant mask in `0..Int32.MaxValue`
+bounds the entire result. The optimizer can mask the original `Int64` and
+convert the result to `Int32`. It materializes the wide mask in the
+shared initialization routine, or at event entry for assembly with separate
+entry points. A signed widening from `Int32`, or an `Int64` AND with a
+proven small mask, can also make the wrap's two sign-extension shifts
+redundant. A constant-pool proof checks the eight little-endian bytes and
+the writers of the pool and destination.
+
+After an in-place increment `v = v + C`, a saved copy of the old value
+can supply `saved + D` as `v + (D − C)`. The subtraction wraps at 32
+bits. Equal offsets require only the current value of `v`. The relation
+depends on the versions of both slots.
+
 **Byte ranges.** A successful load establishes both its value and the
 validity of the range it read. A store at a disjoint constant address, or
 at a disjoint offset of the same unchanged base, preserves the value.
@@ -298,6 +318,31 @@ source and destination ranges. For example, copying bytes 0→1 and then
 1→2 in the same array propagates byte 0 twice. Both copies must execute.
 Similarly, a fault in the second clear leaves the first clear visible.
 
+Two to eight full-width stores from one typed staging array can share a
+single `BlockCopy`. The addresses must cover consecutive elements. Each
+`Set` stays where its value is computed and selects its element by address,
+so descending and permuted field order work as well. The array constructor
+uses the largest run found for that type. An overwritten address temporary
+can be saved at the original low-address copy.
+
+The combined copy validates its whole range before writing. The optimizer
+therefore needs bounds from the initial allocation or from successful
+dominating accesses. A highest-address-first run can also qualify if a
+successful first store proves the lower addresses valid. The proof accounts
+for signed-index wraparound. A guard, call, intervening memory access, or
+observable assignment ends a candidate run. A later read of staging element
+zero can also require the original stores, including when a fault leaves the
+buffer available to the next event.
+
+Alignment follows integer constants, shifts, sums, differences, products
+and bitwise AND. Four byte swaps can become a word load, a four-byte memory
+copy, and a staged word store. Both four-byte ranges must be in bounds and
+both starting indices must be multiples of four. Consequently the ranges
+are either identical or disjoint. The byte temporaries must be dead, and
+the integer staging buffer must already be accessible. A write through the
+same memory invalidates cached byte values. Its successful bounds check
+remains valid for the same array and address across dominated blocks.
+
 **Control flow and heap lifetime.** Reachability starts at exported events
 and includes labels whose addresses are used by reachable code or retained
 heap initializers. Direct jumps, return-address constants and address-table
@@ -320,6 +365,14 @@ predecessors, including back edges. It invalidates changed slots before
 using the surviving addresses to identify possibly overlapping writes.
 Returning from a dominator subtree restores its parent's facts.
 Independent event entries and indirect targets start with a fresh scope.
+
+A loop with a single fall-through preheader can move its header label past
+an invariant byte-array load and its address calculation. The first entry
+executes the original prefix, including its bounds check. Subsequent
+iterations can skip the prefix when its input slots stay fixed and every
+write in the loop is disjoint from the loaded bytes. An opaque call or
+another path into the loop prevents the move. Arithmetic-only loop
+invariants remain under the lowering pass's existing configuration.
 
 The optimizer computes backward liveness with bitsets of private slots.
 When the three block-by-slot matrices would exceed 24 MiB, a slot read

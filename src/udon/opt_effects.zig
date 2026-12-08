@@ -96,6 +96,25 @@ pub const Family = enum {
     }
 };
 
+pub const Conversion = enum {
+    widen,
+    narrow,
+    unsigned,
+    signed,
+    byte,
+    from_byte,
+
+    pub fn reverses(c: Conversion, first: Conversion) bool {
+        return switch (c) {
+            .narrow => first == .widen,
+            .widen => first == .narrow,
+            .unsigned => first == .signed,
+            .from_byte => first == .byte,
+            else => false,
+        };
+    }
+};
+
 pub const Info = struct {
     argc: u8 = 255,
     reads: u32 = 0,
@@ -103,10 +122,12 @@ pub const Info = struct {
     types: [nodes.Signature.max_args + 2][]const u8 = undefined,
     effect: Effect = .unknown,
     family: Family = .unknown,
+    shift64_left: bool = false,
     commutes: bool = false,
     inverse: ?[]const u8 = null,
     reflects_heap: bool = false,
     int_op: ?IntOp = null,
+    conversion: ?Conversion = null,
     converts_u32: bool = false,
     bool_to_int: bool = false,
     allocates: bool = false,
@@ -128,7 +149,16 @@ pub const Info = struct {
         }
         info.effect = classify(&sig, &info);
         info.int_op = IntOp.of(&sig);
+        info.conversion = std.StaticStringMap(Conversion).initComptime(.{
+            .{ "SystemConvert.__ToInt64__SystemInt32__SystemInt64", .widen },
+            .{ "SystemConvert.__ToInt32__SystemInt64__SystemInt32", .narrow },
+            .{ "SystemConvert.__ToUInt32__SystemInt32__SystemUInt32", .unsigned },
+            .{ "SystemConvert.__ToInt32__SystemUInt32__SystemInt32", .signed },
+            .{ "SystemConvert.__ToByte__SystemInt32__SystemByte", .byte },
+            .{ "SystemConvert.__ToInt32__SystemByte__SystemInt32", .from_byte },
+        }).get(name);
         info.converts_u32 = eq(u8, name, "SystemConvert.__ToUInt32__SystemInt32__SystemUInt32");
+        info.shift64_left = eq(u8, name, "SystemInt64.__op_LeftShift__SystemInt64_SystemInt32__SystemInt64");
         info.bool_to_int = eq(u8, name, "SystemConvert.__ToInt32__SystemBoolean__SystemInt32");
         info.clear = eq(u8, name, "SystemArray.__Clear__SystemArray_SystemInt32_SystemInt32__SystemVoid");
         info.allocates = eq(u8, sig.method, "ctor") and Family.of(sig.ret) != .unknown and eq(u8, sig.ret, sig.type_name) and sig.args_len == 1 and eq(u8, sig.args()[0].type_name, "SystemInt32");
@@ -210,7 +240,9 @@ fn classify(s: *const nodes.Signature, info: *Info) Effect {
     }
     if (eq(u8, t, "SystemConvert") and s.args_len == 1) {
         const src = s.args()[0].type_name;
-        if ((eq(u8, m, "ToUInt32") and eq(u8, src, "SystemInt32")) or
+        if ((eq(u8, m, "ToByte") and eq(u8, src, "SystemInt32")) or
+            (eq(u8, m, "ToInt32") and eq(u8, src, "SystemInt64")) or
+            (eq(u8, m, "ToUInt32") and eq(u8, src, "SystemInt32")) or
             (eq(u8, m, "ToUInt64") and eq(u8, src, "SystemInt64")) or
             (eq(u8, m, "ToInt32") and eq(u8, src, "SystemUInt32")) or
             (eq(u8, m, "ToInt64") and eq(u8, src, "SystemUInt64"))) return .guard;

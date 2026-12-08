@@ -72,6 +72,21 @@ const Pass = struct {
     literals: std.AutoHashMapUnmanaged(Literal, Sym) = .empty,
     immutable: []bool = &.{},
     to_bool: u32 = none,
+    and64: u32 = none,
+    wide: u32 = none,
+    load_word: u32 = none,
+    set_word: u32 = none,
+    memory: Sym = none,
+    memory_min: u32 = 0,
+    init_block: u32 = none,
+    stages: []u32 = &.{},
+    stage_exposed: []bool = &.{},
+    exposed: []bool = &.{},
+    advanced_memory: bool = false,
+    swap_word: Sym = none,
+    saved_address: Sym = none,
+    mask_slots: std.AutoHashMapUnmanaged(Sym, void) = .empty,
+    masks64: std.AutoArrayHashMapUnmanaged(Sym, Sym) = .empty,
 
     const Literal = struct { bits: u32, kind: enum { signed, unsigned, boolean } };
 
@@ -121,12 +136,237 @@ const Pass = struct {
         return entry.value_ptr.*;
     }
 
+    fn constI32(p: *const Pass, s: Sym) ?i32 {
+        if (!p.stable(s) or (s < p.immutable.len and !p.immutable[s])) return null;
+        const v = p.a.vars.items[s];
+        return if (v.init == .int32 and same(v.type_name, i32_type)) v.init.int32 else null;
+    }
+
+    fn growFlags(p: *Pass) !void {
+        if (p.visible.len == p.a.vars.items.len) return;
+        const flags = try filled(p.program_mem, bool, p.a.vars.items.len, true);
+        @memcpy(flags[0..p.visible.len], p.visible);
+        p.visible = flags;
+    }
+
+    fn mask64(p: *Pass, value: Sym) !Sym {
+        const entry = try p.masks64.getOrPut(p.program_mem, value);
+        if (!entry.found_existing) {
+            const s: Sym = @intCast(p.a.vars.items.len);
+            try p.a.vars.append(p.program_mem, .{ .name = "", .type_name = "SystemInt64" });
+            entry.value_ptr.* = s;
+            try p.mask_slots.put(p.program_mem, s, {});
+        }
+        return entry.value_ptr.*;
+    }
+
+    fn deadAfter(p: *const Pass, s: Sym, start: u32, end: u32) bool {
+        if (p.visible[s]) return false;
+        const exposed = s >= p.exposed.len or p.exposed[s];
+        for (p.groups.items[start..@min(end, start +| 96)]) |g| {
+            if (g.deleted) continue;
+            const args = p.operands(g);
+            var rw = p.masks(g);
+            while (rw.read != 0) if (args[take(&rw.read)].arg == s) return false;
+            if (g.ins.op == .jump_indirect and g.ins.arg == s) return false;
+            if (exposed and p.barrier(g)) return false;
+            while (rw.write != 0) if (args[take(&rw.write)].arg == s) return true;
+        }
+        return end - start <= 96 and !exposed;
+    }
+
+    // All exported entries in lowered code test the same initially false
+    // flag. Each slow path sets a return address and jumps to the same
+    // initialization block, which owns the flag's only assignment.
+    fn commonInit(p: *const Pass) ?u32 {
+        const flag = p.a.find("__inited") orelse return null;
+        const ra = p.a.find("__init_RA") orelse return null;
+        const v = p.a.vars.items[flag];
+        if (v.is_export or v.sync != null or v.init != .null_ or !same(v.type_name, "SystemBoolean")) return null;
+        var init: ?u32 = null;
+        for (p.a.labels.items, p.label_block) |l, entry| {
+            if (l.export_name.len == 0) continue;
+            if (entry >= p.blocks.items.len) return null;
+            const branch = p.groups.items[p.blocks.items[entry].lo];
+            if (branch.ins.op != .jump_if_false or p.operands(branch)[0].arg != flag or branch.ins.arg == none) return null;
+            const target = p.label_block[branch.ins.arg];
+            if (target >= p.blocks.items.len) return null;
+            const stub = p.blocks.items[target];
+            if (stub.hi - stub.lo != 2) return null;
+            const save = p.groups.items[stub.lo];
+            const jump = p.groups.items[stub.lo + 1];
+            if (save.ins.op != .copy or save.count != 2 or p.operands(save)[1].arg != ra or
+                jump.ins.op != .jump or jump.count != 0 or jump.ins.arg == none) return null;
+            const dest = p.label_block[jump.ins.arg];
+            if (dest >= p.blocks.items.len or (init != null and init.? != dest)) return null;
+            init = dest;
+        }
+        const b = p.blocks.items[init orelse return null];
+        for (p.groups.items, 0..) |g, i| {
+            var w = p.masks(g).write;
+            while (w != 0) if (p.operands(g)[take(&w)].arg == flag and i != b.lo) return null;
+        }
+        return init;
+    }
+
+    // A pooled Int64 has two possible values: its zero default and the
+    // eight bytes read by its sole writer. Both can prove a mask small.
+    fn pooledMasks(p: *Pass) !void {
+        if (p.reflects_heap) return;
+        const pool = p.a.find("__kpool") orelse return;
+        const pv = p.a.vars.items[pool];
+        if (pv.is_export or pv.sync != null or !p.stable(pool) or !same(pv.type_name, "SystemByteArray")) return;
+        var encoded: ?[]const u8 = null;
+        const writes = try filled(p.mem, u8, p.visible.len, 0);
+        var loads: std.ArrayList(Group) = .empty;
+        for (p.groups.items) |g| {
+            var w = p.masks(g).write;
+            const args = p.operands(g);
+            while (w != 0) writes[args[take(&w)].arg] +|= 1;
+            for (args, 0..) |arg, j| if (arg.arg == pool) {
+                if (g.ins.op != .extern_) return;
+                const info = &p.infos[g.ins.arg];
+                if (j == 1 and info.from_base64 and encoded == null) {
+                    const src = args[0].arg;
+                    const init = p.a.vars.items[src].init;
+                    if (!p.immutable[src] or init != .string) return;
+                    encoded = init.string;
+                } else if (j == 0 and info.effect == .read) {
+                    if (same(info.types[2], "SystemInt64")) try loads.append(p.mem, g);
+                } else if (j != 0 or (info.effect != .get and info.effect != .block_copy)) return;
+            };
+        }
+        const data = encoded orelse return;
+        const n = std.base64.standard.Decoder.calcSizeForSlice(data) catch return;
+        const bytes = try p.mem.alloc(u8, n);
+        std.base64.standard.Decoder.decode(bytes, data) catch return;
+        for (loads.items) |g| {
+            const args = p.operands(g);
+            const dst = args[2].arg;
+            const v = p.a.vars.items[dst];
+            const off = p.constI32(args[1].arg) orelse continue;
+            if (writes[dst] != 1 or v.init != .null_ or v.is_export or v.sync != null or !p.stable(dst) or
+                !std.mem.startsWith(u8, v.name, "__c_") or off < 0 or @as(u64, @intCast(off)) + 8 > bytes.len) continue;
+            if (std.mem.readInt(u64, bytes[@intCast(off)..][0..8], .little) <= std.math.maxInt(i32))
+                try p.mask_slots.put(p.program_mem, dst, {});
+        }
+    }
+
+    fn prepareMemory(p: *Pass) !void {
+        if (p.reflects_heap) return;
+        p.init_block = p.commonInit() orelse none;
+        p.memory = p.a.find("__G__memory") orelse return;
+        if (!p.stable(p.memory) or !same(p.a.vars.items[p.memory].type_name, "SystemByteArray")) return;
+        // Prove that only the first element of each private array is
+        // observable. Bit reinterpretations also write and read that element.
+        p.stages = try filled(p.mem, u32, p.visible.len, none);
+        const names = [_][]const u8{ "__st_i32", "__st_u32", "__st_i64", "__st_u64", "__st_f32", "__st_f64" };
+        var allowed = try filled(p.mem, bool, p.visible.len, false);
+        p.stage_exposed = try filled(p.mem, bool, p.visible.len, false);
+        var pending = try filled(p.mem, u32, p.visible.len, none);
+        for (names) |name| {
+            const s = p.a.find(name) orelse continue;
+            const v = p.a.vars.items[s];
+            allowed[s] = !v.is_export and v.sync == null and p.stable(s);
+        }
+        const unknown: Info = .{};
+        var memory_writes: usize = 0;
+        for (p.blocks.items, 0..) |b, bi| {
+            for (p.groups.items[b.lo..b.hi], b.lo..) |g, i| {
+                const args = p.operands(g);
+                const info = if (g.ins.op == .extern_) &p.infos[g.ins.arg] else &unknown;
+                var writes = p.masks(g).write;
+                while (writes != 0) if (args[take(&writes)].arg == p.memory) {
+                    memory_writes += 1;
+                    if (bi == p.init_block and info.allocates and args.len == 2) {
+                        if (p.constI32(args[0].arg)) |n| p.memory_min = @intCast(@max(0, n));
+                    }
+                };
+                for (args, 0..) |arg, j| {
+                    const s = arg.arg;
+                    if (!allowed[s]) continue;
+                    if (info.allocates and j == 1 and p.constI32(args[0].arg) == 1 and p.stages[s] == none and
+                        same(info.types[1], p.a.vars.items[s].type_name))
+                    {
+                        p.stages[s] = @intCast(i);
+                    } else if (info.effect == .set and j == 0 and p.constI32(args[1].arg) == 0 and p.effect(g) == .set) {
+                        pending[s] = @intCast(bi);
+                    } else if (info.effect == .get and j == 0 and p.constI32(args[1].arg) == 0) {
+                        if (pending[s] != bi) p.stage_exposed[s] = true;
+                    } else if (info.effect == .block_copy and (j == 0 or j == 2) and p.constI32(args[j + 1].arg) == 0) {
+                        const count = p.constI32(args[4].arg) orelse -1;
+                        const size = stageSize(p.a.vars.items[s].type_name);
+                        if (count < 0 or count > size) allowed[s] = false else if (j == 2 and count == size) {
+                            pending[s] = @intCast(bi);
+                        } else if (pending[s] != bi) p.stage_exposed[s] = true;
+                    } else allowed[s] = false;
+                }
+            }
+        }
+        const memory = p.a.vars.items[p.memory];
+        if (memory_writes != 1 or memory.is_export or memory.sync != null) p.memory_min = 0;
+        for (allowed, p.stages) |ok, *ctor| if (!ok) {
+            ctor.* = none;
+        };
+        for (p.stages) |ctor| if (ctor != none) {
+            p.saved_address = try p.scratchI32();
+            break;
+        };
+        if (p.a.find("__st_i32")) |s| {
+            if (p.stages[s] != none and p.load_word != none and p.set_word != none and same(p.a.vars.items[s].type_name, "SystemInt32Array"))
+                p.swap_word = try p.scratchI32();
+        }
+    }
+
+    fn scratchI32(p: *Pass) !Sym {
+        const s: Sym = @intCast(p.a.vars.items.len);
+        try p.a.vars.append(p.program_mem, .{ .name = "", .type_name = i32_type, .call_scratch = true });
+        try p.growFlags();
+        p.visible[s] = false;
+        return s;
+    }
+
+    fn stageSize(t: []const u8) u8 {
+        return switch (effects.Family.of(t)) {
+            .i32_, .u32_, .f32_ => 4,
+            .i64_, .u64_, .f64_ => 8,
+            else => 0,
+        };
+    }
+
+    fn stageDeadAfter(p: *const Pass, s: Sym, start: u32, end: u32) bool {
+        // Every permitted read addresses element zero. A full overwrite
+        // makes changes to the previous contents unobservable.
+        for (p.groups.items[start..@min(end, start +| 96)]) |g| {
+            if (g.deleted or g.ins.op != .extern_) continue;
+            const args = p.operands(g);
+            const e = p.infos[g.ins.arg].effect;
+            if (e == .set and args[0].arg == s and p.constI32(args[1].arg) == 0) return true;
+            if ((e == .get or e == .block_copy) and args[0].arg == s) return false;
+            if (e == .block_copy and args[2].arg == s and p.constI32(args[4].arg) == stageSize(p.a.vars.items[s].type_name)) return true;
+            if (p.barrier(g) and p.stage_exposed[s]) return false;
+        }
+        return end - start <= 96 and !p.stage_exposed[s];
+    }
+
     fn stable(p: *const Pass, s: Sym) bool {
         return s >= p.unstable.len or !p.unstable[s];
     }
 
     fn operands(p: *const Pass, g: Group) []Instr {
         return p.a.code.items[g.first..][0..g.count];
+    }
+
+    fn replaceCall(p: *Pass, i: u32, id: u32, args: []const Sym) !void {
+        const g = &p.groups.items[i];
+        if (args.len > g.count) {
+            g.first = @intCast(p.a.code.items.len);
+            _ = try p.a.code.addManyAsSlice(p.program_mem, args.len);
+        }
+        g.count = @intCast(args.len);
+        g.ins = .{ .op = .extern_, .arg = id };
+        g.deleted = false;
+        for (p.operands(g.*), args) |*ins, s| ins.* = .{ .op = .push, .arg = s };
     }
 
     fn masks(p: *const Pass, g: Group) struct { read: u32, write: u32 } {
@@ -441,6 +681,16 @@ const Fact = struct {
     allocated: bool = false,
     length: u32 = 0,
     boolean: ?bool = null,
+    zeros: u6 = 0,
+    nonnegative: bool = false,
+    checked_nonnegative: u32 = 0,
+    fits_i32: bool = false,
+    conversion: ?effects.Conversion = null,
+    source: Sym = none,
+    source_at: u32 = 0,
+    // For a saved copy of the previous version of an incremented slot.
+    previous: ?u64 = null,
+    increment: i32 = 0,
 };
 const Expr = struct { id: u32 = none, a: u64 = 0, b: u64 = 0, result: Sym = none, at: u32 = 0 };
 const MemValue = struct { loc: Range = undefined, result: Sym = none, at: u32 = 0 };
@@ -454,10 +704,9 @@ const Forward = struct {
     clock: u32 = 0,
     epoch: u32 = 0,
     wheel: u32 = 0,
-    // Bounds witnesses outlive stores. These and pending store candidates
-    // are strictly local to one block and do not participate in rollback.
-    bounds: [16]MemValue = undefined,
+    bounds: Scoped(MemValue),
     bound_count: u32 = 0,
+    store_bound_count: u32 = 0,
     stores: [8]Access = undefined,
     store_count: usize = 0,
     bulk: ?Access = null,
@@ -498,7 +747,39 @@ const Forward = struct {
         if (f.bits(s)) |v| return .{ .off = @bitCast(v) };
         const v = f.fact(s);
         if (v.at > f.epoch and v.derived and f.fact(v.address.base).at < v.at) return v.address;
+        if (v.at > f.epoch and v.alias != none) {
+            const base = f.fact(v.alias);
+            if (base.at > v.at and base.previous == v.number)
+                return .{ .base = v.alias, .off = 0 -% base.increment };
+        }
         return .{ .base = s };
+    }
+    fn zeros(f: *const Forward, s: Sym) u6 {
+        if (f.bits(s)) |x| return @ctz(x);
+        const v = f.fact(s);
+        return if (v.at > f.epoch) v.zeros else 0;
+    }
+    fn nonnegative(f: *const Forward, s: Sym) bool {
+        if (f.bits(s)) |x| return x <= std.math.maxInt(i32);
+        const v = f.fact(s);
+        return v.checked_nonnegative > f.epoch or (v.at > f.epoch and v.nonnegative);
+    }
+    fn copyFact(f: *Forward, src: Sym, dst: Sym) Fact {
+        const address = f.addr(src);
+        const typed = f.p.typeEqual(src, dst);
+        const orig = f.fact(src);
+        var v: Fact = if (typed and orig.at > f.epoch) orig else .{};
+        v.at = f.clock;
+        v.alias = if (typed) src else none;
+        v.number = f.number(src);
+        v.address = address;
+        v.derived = typed and address.base != none and address.base != dst;
+        // A copied reference does not establish a fresh allocation.
+        v.allocated = false;
+        v.previous = null;
+        v.zeros = if (typed) f.zeros(src) else 0;
+        v.nonnegative = typed and f.nonnegative(src);
+        return v;
     }
     fn write(f: *Forward, s: Sym, v: Fact) !void {
         try f.slots.put(f.p.mem, s, v);
@@ -513,15 +794,22 @@ const Forward = struct {
         const args = f.p.operands(g.*);
         args[0].arg = src;
         args[1].arg = dst;
-        const address = f.addr(src);
-        const typed = f.p.typeEqual(src, dst);
-        try f.write(dst, .{ .at = f.clock, .alias = if (typed) src else none, .number = f.number(src), .address = address, .derived = typed and address.base != none and address.base != dst });
+        try f.write(dst, f.copyFact(src, dst));
     }
 
     fn fold(f: *Forward, g: *Group, info: *const Info) !bool {
         if (f.p.reflects_heap) return false;
         const args = f.p.operands(g.*);
         const a = args[0].arg;
+        if (info.conversion) |conv| {
+            const input = f.fact(a);
+            if (input.at > f.epoch and input.conversion != null and conv.reverses(input.conversion.?) and
+                input.source_at > f.epoch and f.fact(input.source).at < input.source_at)
+            {
+                try f.copy(g, input.source, args[1].arg);
+                return true;
+            }
+        }
         if (info.bool_to_int) {
             const b = f.boolean(a) orelse return false;
             try f.copy(g, try f.p.literal(@intFromBool(b), .signed), args[1].arg);
@@ -589,6 +877,60 @@ const Forward = struct {
         return false;
     }
 
+    fn scalarFact(f: *const Forward, id: u32, a: Sym, b: Sym, dst: Sym) Fact {
+        var v: Fact = .{ .at = f.clock };
+        const info = &f.p.infos[id];
+        if (id == f.p.to_bool) {
+            if (f.bits(a)) |n| v.boolean = n != 0;
+        }
+        if (info.conversion) |conv| {
+            v.conversion = conv;
+            v.source = a;
+            v.source_at = f.clock;
+            v.fits_i32 = conv == .widen;
+            v.nonnegative = conv == .from_byte or conv == .signed;
+            if (conv == .widen) v.nonnegative = f.nonnegative(a);
+        }
+        if (id == f.p.and64 and (f.smallMask64(a) or f.smallMask64(b))) {
+            v.fits_i32 = true;
+            v.nonnegative = true;
+        }
+        const op = info.int_op orelse return v;
+        if (op.comparison()) return v;
+        const x = f.bits(a);
+        const y = f.bits(b);
+        const za = f.zeros(a);
+        const zb = f.zeros(b);
+        v.zeros = switch (op) {
+            .add, .sub => @min(za, zb),
+            .mul => @min(32, za +| zb),
+            .and_ => @max(za, zb),
+            .shl => if (y) |k| @min(32, za +| @as(u5, @truncate(k))) else za,
+            else => 0,
+        };
+        if (op == .and_) v.nonnegative = f.nonnegative(a) or f.nonnegative(b);
+        if (op == .add or (op == .sub and y != null)) {
+            if (y orelse x) |k| {
+                const offset: i32 = @bitCast(if (op == .sub) 0 -% k else k);
+                const src = if (y != null) a else b;
+                const base = f.addr(src);
+                v.address = .{ .base = base.base, .off = base.off +% offset };
+                v.derived = base.base != none and base.base != dst;
+                if (src == dst) {
+                    v.previous = f.number(src);
+                    v.increment = offset;
+                }
+            }
+        }
+        return v;
+    }
+
+    fn smallMask64(f: *const Forward, s: Sym) bool {
+        const v = f.fact(s);
+        if (v.at > f.epoch and v.fits_i32 and v.nonnegative) return true;
+        return f.p.mask_slots.contains(s);
+    }
+
     fn range(f: *const Forward, arr: Sym, index: Sym, width: u32) Range {
         return .{ .arr = arr, .addr = f.addr(index), .width = width, .family = if (f.p.stable(arr)) effects.Family.of(f.p.a.vars.items[arr].type_name) else .unknown };
     }
@@ -598,18 +940,29 @@ const Forward = struct {
     }
 
     fn knownBounds(f: *const Forward, r: Range, prior_bulk: ?Access) bool {
+        return f.checkBounds(r, prior_bulk, false);
+    }
+
+    fn insideInitialMemory(f: *const Forward, r: Range) bool {
+        return r.arr == f.p.memory and r.addr.base == none and r.addr.off >= 0 and
+            @as(i64, r.addr.off) + r.width <= f.p.memory_min;
+    }
+
+    fn checkBounds(f: *const Forward, r: Range, prior_bulk: ?Access, include_stores: bool) bool {
         if (r.width == 0 or r.family == .unknown) return false;
         const alloc = f.fact(r.arr);
         if (alloc.allocated and alloc.at > f.epoch and r.addr.base == none and r.addr.off >= 0 and
             @as(i64, r.addr.off) + r.width <= alloc.length) return true;
         var low = r.addr.base == none and r.addr.off >= 0;
         var high = false;
-        const n = @min(f.bound_count, f.bounds.len);
+        const n_read = @min(f.bound_count, 16);
+        const n = n_read + if (include_stores) @min(f.store_bound_count, 16) else @as(u32, 0);
         for (0..n + @as(usize, if (prior_bulk != null) 2 else 0)) |i| {
-            const entry: MemValue = if (i < n) f.bounds[i] else .{
+            const entry: MemValue = if (i < n_read) f.bounds.items[i] else if (i < n) f.bounds.items[16 + i - n_read] else .{
                 .loc = if (i == n) prior_bulk.?.loc else prior_bulk.?.src orelse continue,
                 .at = prior_bulk.?.at,
             };
+            if (entry.result != none and (!include_stores or f.p.groups.items[entry.result].deleted)) continue;
             const a = entry.loc;
             if (a.arr != r.arr or !f.current(a, entry.at) or a.width == 0) continue;
             if (std.meta.eql(a.addr, r.addr) and r.width <= a.width) return true;
@@ -621,10 +974,13 @@ const Forward = struct {
         }
         return false;
     }
-    fn witness(f: *Forward, r: Range) void {
-        if (r.width == 0) return;
-        f.bounds[f.bound_count % f.bounds.len] = .{ .loc = r, .at = f.clock };
-        f.bound_count += 1;
+    // A deletable store cannot prove its own replacement safe for DSE.
+    fn witness(f: *Forward, r: Range, store_group: u32) !void {
+        if (r.width == 0 or (store_group != none and !f.p.advanced_memory)) return;
+        const counter = if (store_group == none) &f.bound_count else &f.store_bound_count;
+        const i = counter.* % 16 + @as(u32, if (store_group == none) 0 else 16);
+        try f.bounds.put(f.p.mem, i, .{ .loc = r, .at = f.clock, .result = store_group });
+        counter.* += 1;
     }
     fn saved(f: *const Forward, r: Range, dst: Sym) ?Sym {
         for (f.loads.items) |entry| {
@@ -647,7 +1003,6 @@ const Forward = struct {
     fn resetLocal(f: *Forward) void {
         f.store_count = 0;
         f.bulk = null;
-        f.bound_count = 0;
     }
     fn observe(f: *Forward, r: Range) void {
         var n: usize = 0;
@@ -755,7 +1110,7 @@ const Forward = struct {
                 f.visibleWrite(result);
                 try f.write(result, .{ .at = f.clock });
                 try f.remember(loc, result);
-                f.witness(loc);
+                try f.witness(loc, none);
             } else {
                 if (f.saved(loc, result) == result and std.mem.startsWith(u8, f.p.a.vars.items[arr].name, "__st_")) {
                     g.deleted = true;
@@ -766,6 +1121,7 @@ const Forward = struct {
                 } else f.store_count = 0;
                 try f.invalidate(loc);
                 try f.remember(loc, result);
+                try f.witness(loc, i);
             }
             return;
         }
@@ -826,7 +1182,282 @@ const Forward = struct {
             }
         }
         try f.invalidate(loc);
+        if (well_typed) {
+            try f.witness(loc, i);
+            if (store.src) |src| try f.witness(src, i);
+        }
         if (well_typed) if (staged) |v| try f.remember(loc, v);
+    }
+
+    fn nextLive(p: *const Pass, start: u32, end: u32) ?u32 {
+        for (start..end) |i| if (!p.groups.items[i].deleted) return @intCast(i);
+        return null;
+    }
+
+    // Match the lowered wrap before copy propagation loses the identity
+    // of an in-place shift. All intermediate destinations must be dead.
+    fn simplifyWrap(f: *Forward, at: u32, end: u32) !void {
+        const p = f.p;
+        const left = &p.groups.items[at];
+        if (p.reflects_heap or !same(p.a.externs.items[left.ins.arg], shl_i64) or p.effect(left.*) != .pure) return;
+        const l = p.operands(left.*);
+        const x = f.read(l[0].arg);
+        if (f.bits(f.read(l[1].arg)) != 32) return;
+        const j = nextLive(p, at + 1, end) orelse return;
+        const right = &p.groups.items[j];
+        if (right.ins.op != .extern_ or !same(p.a.externs.items[right.ins.arg], shr_i64) or p.effect(right.*) != .pure) return;
+        const r = p.operands(right.*);
+        if (r[0].arg != l[2].arg or f.bits(f.read(r[1].arg)) != 32) return;
+        const k = nextLive(p, j + 1, end) orelse return;
+        const narrow = &p.groups.items[k];
+        if (narrow.ins.op != .extern_ or p.infos[narrow.ins.arg].conversion != .narrow or p.effect(narrow.*) != .guard) return;
+        const n = p.operands(narrow.*);
+        if (n[0].arg != r[2].arg or (l[2].arg != r[2].arg and !p.deadAfter(l[2].arg, j + 1, end))) return;
+        const v = f.fact(x);
+        if ((v.at > f.epoch and v.fits_i32) or p.mask_slots.contains(x)) {
+            if (!p.deadAfter(r[2].arg, k + 1, end)) return;
+            n[0].arg = x;
+            left.deleted = true;
+            right.deleted = true;
+            return;
+        }
+        const m = nextLive(p, k + 1, end) orelse return;
+        const mask = &p.groups.items[m];
+        if (p.and64 == none or p.wide == none or mask.ins.op != .extern_ or p.infos[mask.ins.arg].int_op != .and_ or
+            p.effect(mask.*) != .pure or !same(p.infos[mask.ins.arg].types[0], i32_type)) return;
+        const args = p.operands(mask.*);
+        const other = if (args[0].arg == n[1].arg) args[1].arg else if (args[1].arg == n[1].arg) args[0].arg else return;
+        if (other == n[1].arg) return;
+        const small = f.read(other);
+        const mask_value = p.constI32(small) orelse return;
+        if (mask_value < 0 or !p.deadAfter(r[2].arg, k + 1, end) or
+            (args[2].arg != n[1].arg and !p.deadAfter(n[1].arg, m + 1, end))) return;
+        // A propagated constant slot must still hold the literal at the AND.
+        const wide_mask = try p.mask64(small);
+        left.ins.arg = p.and64;
+        l[0].arg = x;
+        l[1].arg = wide_mask;
+        l[2].arg = r[2].arg;
+        right.deleted = true;
+        n[1].arg = args[2].arg;
+        mask.deleted = true;
+    }
+
+    // Interpret only the scalar instructions between memory operations.
+    // Reuse the normal affine facts and roll these speculative writes back
+    // before processing the resulting groups in execution order.
+    const Lookahead = struct {
+        f: *Forward,
+        pos: u32,
+        end: u32,
+        undo: usize,
+        clock: u32,
+        exposed_write: bool = false,
+
+        fn init(f: *Forward, start: u32, end: u32) Lookahead {
+            return .{ .f = f, .pos = start, .end = @min(end, start +| 96), .undo = f.slots.undo.items.len, .clock = f.clock };
+        }
+        fn restore(w: *Lookahead) void {
+            w.f.slots.restore(w.undo);
+            w.f.clock = w.clock;
+        }
+        fn next(w: *Lookahead, swapping: bool) !?u32 {
+            const f = w.f;
+            const p = f.p;
+            while (w.pos < w.end) {
+                const i = w.pos;
+                w.pos += 1;
+                const g = p.groups.items[i];
+                if (g.deleted) continue;
+                f.clock += 1;
+                const args = p.operands(g);
+                const is_copy = g.ins.op == .copy and g.count == 2;
+                if (!is_copy and (g.ins.op != .extern_ or p.effect(g) != .pure)) return i;
+                const dst = args[args.len - 1].arg;
+                if (p.visible[dst] or !p.stable(dst)) return null;
+                if (dst < p.exposed.len and p.exposed[dst]) w.exposed_write = true;
+                if (swapping) for (args) |arg| {
+                    if (same(p.a.vars.items[arg.arg].type_name, "SystemByte")) return null;
+                };
+                const a = f.read(args[0].arg);
+                try f.write(dst, if (is_copy) f.copyFact(a, dst) else f.scalarFact(g.ins.arg, a, if (args.len == 3) f.read(args[1].arg) else none, dst));
+            }
+            return null;
+        }
+    };
+
+    fn stageCtor(p: *const Pass, s: Sym) ?u32 {
+        return if (s < p.stages.len and p.stages[s] != none) p.stages[s] else null;
+    }
+    const Lane = struct {
+        set: u32,
+        copy: u32,
+        addr: Addr,
+        base_number: u64,
+        index: Sym,
+        index_number: u64,
+        bounded: bool,
+        lower_valid: bool,
+    };
+
+    fn packStores(f: *Forward, at: u32, end: u32) !void {
+        const p = f.p;
+        const first = p.groups.items[at];
+        const buf = p.operands(first)[0].arg;
+        const ctor = stageCtor(p, buf) orelse return;
+        const info = &p.infos[first.ins.arg];
+        const width = info.width;
+        if (width != 4 and width != 8) return;
+        var w = Lookahead.init(f, at, end);
+        defer w.restore();
+        var lanes: [8]Lane = undefined;
+        var best: usize = 0;
+        var low_index: Sym = none;
+        var low_off: i32 = 0;
+        for (&lanes, 0..) |*lane, i| {
+            const si = (try w.next(false)) orelse break;
+            const set = p.groups.items[si];
+            if (set.ins.op != .extern_ or set.ins.arg != first.ins.arg or p.effect(set) != .set) break;
+            const s = p.operands(set);
+            if (s[0].arg != buf or f.bits(f.read(s[1].arg)) != 0) break;
+            const ci = (try w.next(false)) orelse break;
+            const transfer = p.groups.items[ci];
+            if (transfer.ins.op != .extern_ or p.infos[transfer.ins.arg].effect != .block_copy) break;
+            const c = p.operands(transfer);
+            if (c[0].arg != buf or c[2].arg != p.memory or p.constI32(f.read(c[1].arg)) != 0 or p.constI32(f.read(c[4].arg)) != width) break;
+            const index = f.read(c[3].arg);
+            if (!p.stable(index) or !same(p.a.vars.items[index].type_name, i32_type)) break;
+            const loc = f.range(p.memory, index, width);
+            const a = loc.addr;
+            const root = if (a.base == none) 0 else f.number(a.base);
+            if (i != 0 and (lanes[0].addr.base != a.base or root != lanes[0].base_number)) break;
+            lane.* = .{ .set = si, .copy = ci, .addr = a, .base_number = root, .index = index, .index_number = f.number(index), .bounded = f.checkBounds(loc, null, true), .lower_valid = f.nonnegative(index) or
+                (a.base != none and a.off >= 0 and f.nonnegative(a.base)) };
+            var lo = lane;
+            var hi = lane;
+            var bounded = true;
+            var duplicate = false;
+            for (lanes[0 .. i + 1], 0..) |*x, j| {
+                if (j < i and x.addr.off == a.off) duplicate = true;
+                if (@mod(@as(i64, x.addr.off) - a.off, width) != 0) duplicate = true;
+                if (x.addr.off < lo.addr.off) lo = x;
+                if (x.addr.off > hi.addr.off) hi = x;
+                bounded = bounded and x.bounded;
+            }
+            if (duplicate) break;
+            if (i == 0 or @as(i64, hi.addr.off) - lo.addr.off != i * width) continue;
+            // If the highest access succeeds, all lower indices are valid
+            // when the low end is nonnegative. A nonnegative base plus
+            // nonnegative offsets cannot wrap through unsigned zero.
+            // Aligned bases put both offsets in the same signed half when
+            // they lie in the same alignment unit.
+            const alignment: i64 = if (a.base != none) @as(i64, 1) << f.zeros(a.base) else 1;
+            const same_unit = @divFloor(@as(i64, hi.addr.off), alignment) == @divFloor(@as(i64, lo.addr.off), alignment);
+            if (!bounded) {
+                // A fault may end this event and leave element zero or an
+                // intervening scalar write visible to the next event.
+                if (w.exposed_write or p.stage_exposed[buf]) continue;
+                const whole: Range = .{ .arr = p.memory, .addr = lo.addr, .width = @intCast((i + 1) * width), .family = .byte };
+                if (!f.insideInitialMemory(whole) and (hi.copy != lanes[0].copy or (!lo.lower_valid and !same_unit))) continue;
+            }
+            if (lane.copy != lo.copy and !p.stageDeadAfter(buf, ci + 1, end)) continue;
+            const base = lo.addr.base;
+            const start = if (f.number(lo.index) == lo.index_number) lo.index else if (base != none and lo.addr.off == 0 and f.number(base) == root) base else p.saved_address;
+            best = i + 1;
+            low_index = start;
+            low_off = lo.addr.off;
+        }
+        if (best < 2) return;
+        for (lanes[0..best], 0..) |lane, i| {
+            p.operands(p.groups.items[lane.set])[1].arg = try p.literal(@intCast(@divExact(@as(i64, lane.addr.off) - low_off, width)), .signed);
+            const transfer = &p.groups.items[lane.copy];
+            if (low_index == p.saved_address and lane.addr.off == low_off) {
+                transfer.ins = .{ .op = .copy };
+                transfer.count = 2;
+                const args = p.operands(transfer.*);
+                args[0].arg = lane.index;
+                args[1].arg = low_index;
+            } else if (i + 1 < best) {
+                transfer.deleted = true;
+            } else {
+                const args = p.operands(transfer.*);
+                args[3].arg = low_index;
+                args[4].arg = try p.literal(@intCast(width * best), .signed);
+            }
+        }
+        const len = &p.operands(p.groups.items[ctor])[0].arg;
+        if (p.constI32(len.*).? < best) len.* = try p.literal(@intCast(best), .signed);
+    }
+
+    // Each lane has a Get, a byte BlockCopy and a Set. Scalar address
+    // arithmetic may reuse its destinations between lanes.
+    fn swapBytes(f: *Forward, at: u32, end: u32) !void {
+        const p = f.p;
+        const buf = p.a.find("__st_i32").?;
+        const zero = p.literals.get(.{ .bits = 0, .kind = .signed }) orelse return;
+        if (!f.checkBounds(f.range(buf, zero, 1), null, true)) return;
+        var w = Lookahead.init(f, at, end);
+        defer w.restore();
+        var groups: [4][3]u32 = undefined;
+        var temps: [4]Sym = undefined;
+        var starts: [2]Addr = undefined;
+        var roots: [2]u64 = undefined;
+        var indices: [2]Sym = undefined;
+        var b_number: u64 = undefined;
+        for (&groups, 0..) |*lane, k| {
+            for (lane, 0..) |*pos, j| {
+                pos.* = (try w.next(true)) orelse return;
+                const g = p.groups.items[pos.*];
+                if (g.ins.op != .extern_) return;
+                const args = p.operands(g);
+                const e = p.effect(g);
+                if (args.len == 0 or args[0].arg != p.memory) return;
+                if (j == 0) {
+                    if (e != .get) return;
+                    temps[k] = args[2].arg;
+                    if (p.visible[temps[k]]) return;
+                    if (k == 1 and f.number(indices[1]) != b_number) return;
+                } else if (j == 1) {
+                    if (e != .block_copy or args[2].arg != p.memory or p.constI32(f.read(args[4].arg)) != 1) return;
+                } else if (e != .set or args[2].arg != temps[k]) return;
+                const ports = switch (j) {
+                    0 => &[_]usize{0},
+                    1 => &[_]usize{ 0, 1 },
+                    else => &[_]usize{1},
+                };
+                for (ports) |side| {
+                    const index = f.read(args[if (j == 1 and side == 0) @as(usize, 3) else 1].arg);
+                    if (!p.stable(index) or !same(p.a.vars.items[index].type_name, i32_type)) return;
+                    const a = f.addr(index);
+                    const root = if (a.base == none) 0 else f.number(a.base);
+                    if (k == 0 and j == side) {
+                        const loc = f.range(p.memory, index, 4);
+                        if (f.zeros(index) < 2 or (!f.insideInitialMemory(loc) and !f.checkBounds(loc, null, true))) return;
+                        starts[side] = a;
+                        roots[side] = root;
+                        indices[side] = index;
+                        if (side == 1) b_number = f.number(index);
+                    } else if (starts[side].base != a.base or roots[side] != root or
+                        @as(i64, starts[side].off) + @as(i64, @intCast(k)) != a.off) return;
+                }
+                if (j == 0) try f.write(temps[k], .{ .at = f.clock });
+            }
+        }
+        for (temps) |s| if (!p.deadAfter(s, w.pos, end)) return;
+        if (!p.stageDeadAfter(buf, w.pos, end)) return;
+        for (groups) |lane| for (lane) |pos| {
+            p.groups.items[pos].deleted = true;
+        };
+        const four = try p.literal(4, .signed);
+        const copy_id = p.groups.items[groups[0][1]].ins.arg;
+        // The second Get provides a group for the copy back to B. Keep
+        // both original address computations and the original word's bits.
+        try p.replaceCall(groups[0][0], p.load_word, &.{ p.memory, indices[0], p.swap_word });
+        const transfer = &p.groups.items[groups[0][1]];
+        transfer.deleted = false;
+        p.operands(transfer.*)[4].arg = four;
+        try p.replaceCall(groups[0][2], p.set_word, &.{ buf, zero, p.swap_word });
+        try p.replaceCall(groups[1][0], copy_id, &.{ buf, zero, p.memory, indices[1], four });
     }
 
     fn block(f: *Forward, b: Block) !void {
@@ -839,6 +1470,17 @@ const Forward = struct {
                 f.epoch = f.clock;
                 f.resetLocal();
                 continue;
+            }
+            if (g.ins.op == .extern_) {
+                const raw = &f.p.infos[g.ins.arg];
+                if (raw.shift64_left) {
+                    try f.simplifyWrap(@intCast(i), b.hi);
+                    if (g.deleted) continue;
+                }
+                if (f.p.advanced_memory and raw.effect == .set and raw.width >= 4)
+                    try f.packStores(@intCast(i), b.hi);
+                if (f.p.advanced_memory and raw.effect == .get and raw.family == .byte and f.p.swap_word != none)
+                    try f.swapBytes(@intCast(i), b.hi);
             }
             var args = f.p.operands(g.*);
             const masks = f.p.masks(g.*);
@@ -905,19 +1547,7 @@ const Forward = struct {
             info = &f.p.infos[g.ins.arg];
             const a = args[0].arg;
             const c = if (args.len == 3) args[1].arg else none;
-            var value = Fact{ .at = f.clock };
-            if (g.ins.arg == f.p.to_bool) {
-                if (f.bits(a)) |n| value.boolean = n != 0;
-            }
-            if (info.int_op == .add) {
-                const k = f.bits(c) orelse f.bits(a);
-                if (k) |offset| {
-                    const src = if (f.bits(c) != null) a else c;
-                    const base = f.addr(src);
-                    value.address = .{ .base = base.base, .off = base.off +% @as(i32, @bitCast(offset)) };
-                    value.derived = base.base != none and base.base != result;
-                }
-            }
+            const value = f.scalarFact(g.ins.arg, a, c, result);
             var x = f.number(a);
             var y = if (c == none) std.math.maxInt(u64) else f.number(c);
             if (info.commutes and y < x) std.mem.swap(u64, &x, &y);
@@ -935,13 +1565,18 @@ const Forward = struct {
                 }
                 try f.exprs.put(f.p.mem, index, .{ .id = g.ins.arg, .a = x, .b = y, .result = result, .at = f.clock });
                 try f.write(result, value);
+                if (info.conversion == .unsigned and a < f.slots.items.len and !f.nonnegative(a)) {
+                    var checked = f.fact(a);
+                    checked.checked_nonnegative = f.clock;
+                    try f.write(a, checked);
+                }
             }
         }
     }
 
-    const Mark = struct { slots: usize, exprs: usize, loads: usize, epoch: u32, wheel: u32 };
+    const Mark = struct { slots: usize, exprs: usize, loads: usize, epoch: u32, wheel: u32, bounds: usize, bound_count: u32, store_bound_count: u32 };
     fn mark(f: *const Forward) Mark {
-        return .{ .slots = f.slots.undo.items.len, .exprs = f.exprs.undo.items.len, .loads = f.loads.undo.items.len, .epoch = f.epoch, .wheel = f.wheel };
+        return .{ .slots = f.slots.undo.items.len, .exprs = f.exprs.undo.items.len, .loads = f.loads.undo.items.len, .epoch = f.epoch, .wheel = f.wheel, .bounds = f.bounds.undo.items.len, .bound_count = f.bound_count, .store_bound_count = f.store_bound_count };
     }
     fn restore(f: *Forward, m: Mark) void {
         f.slots.restore(m.slots);
@@ -949,6 +1584,9 @@ const Forward = struct {
         f.loads.restore(m.loads);
         f.epoch = m.epoch;
         f.wheel = m.wheel;
+        f.bounds.restore(m.bounds);
+        f.bound_count = m.bound_count;
+        f.store_bound_count = m.store_bound_count;
     }
 
     /// Collect *all* paths back to the immediate dominator, including the
@@ -1011,6 +1649,7 @@ const Forward = struct {
         var f: Forward = .{
             .p = p,
             .slots = .{ .items = try filled(p.mem, Fact, p.visible.len, .{}) },
+            .bounds = .{ .items = try filled(p.mem, MemValue, 32, .{}) },
             .exprs = .{ .items = try filled(p.mem, Expr, 1024, .{}) },
             .loads = .{ .items = try filled(p.mem, MemValue, 16, .{}) },
         };
@@ -1320,6 +1959,7 @@ const Backwards = struct {
 
     fn run(p: *Pass) !void {
         var s: Backwards = .{ .l = try Liveness.init(p), .touched = try filled(p.mem, u32, p.visible.len, none), .live = try p.mem.alloc(bool, p.visible.len), .pending = try filled(p.mem, u32, p.visible.len, none), .end = 0, .observer = none, .barrier_at = none };
+        if (p.exposed.len == 0) p.exposed = try p.program_mem.dupe(bool, s.l.exposed) else @memcpy(p.exposed, s.l.exposed[0..p.exposed.len]);
         // Descending block order makes a stale timestamp exceed the block end.
         var k = p.blocks.items.len;
         while (k != 0) {
@@ -1399,6 +2039,120 @@ fn invertBranch(p: *Pass, b: u32, at: u32, cond: Sym) !void {
     }
 }
 
+// A contiguous loop with a fall-through preheader needs no instruction
+// motion. Moving the header label past its invariant prefix executes the
+// prefix on entry and skips it on every back edge.
+fn hoistLoopPrefixes(p: *Pass) !void {
+    if (p.reflects_heap) return;
+    const graph = try Graph.init(p);
+    const writes = try filled(p.mem, u16, p.visible.len, 0);
+    for (p.blocks.items, 0..) |*header, h| {
+        if (h == 0 or !header.reachable) continue;
+        var last = h;
+        var entry = false;
+        for (graph.pred.of(@intCast(h))) |pred| {
+            if (pred == h - 1) entry = true else if (pred >= h and pred < p.blocks.items.len) last = @max(last, pred) else break;
+        } else {
+            const pre = &p.blocks.items[h - 1];
+            const successors = graph.succ.of(@intCast(h - 1));
+            if (!entry or successors.len != 1 or successors[0] != h or last - h > 16 or
+                p.blocks.items[last].hi - header.lo > 256) continue;
+            // A single-block loop must have an actual back edge too.
+            if (last == h and std.mem.indexOfScalar(u32, graph.pred.of(@intCast(h)), @intCast(h)) == null) continue;
+            var tail = pre.hi;
+            while (tail > pre.lo and p.groups.items[tail - 1].deleted) tail -= 1;
+            if (tail == pre.lo) continue;
+            const edge = p.groups.items[tail - 1];
+            if (edge.ins.clobbers_call_scratch or (isTerminator(edge.ins.op) and (edge.ins.op != .jump or edge.count != 0))) continue;
+            var closed = true;
+            for (h + 1..last + 1) |b| {
+                for (graph.pred.of(@intCast(b))) |pred| if (pred < h or pred > last) {
+                    closed = false;
+                    break;
+                };
+            }
+            if (!closed) continue;
+            const region = p.groups.items[header.lo..p.blocks.items[last].hi];
+            var changed: [256]Sym = undefined;
+            var n: usize = 0;
+            for (region) |g| {
+                if (g.deleted) continue;
+                if (p.barrier(g) or g.ins.clobbers_call_scratch) {
+                    closed = false;
+                    break;
+                }
+                var mask = p.masks(g).write;
+                while (mask != 0) {
+                    const dst = p.operands(g)[take(&mask)].arg;
+                    if (writes[dst] == 0) {
+                        if (n == changed.len) {
+                            closed = false;
+                            break;
+                        }
+                        changed[n] = dst;
+                        n += 1;
+                    }
+                    writes[dst] += 1;
+                }
+                if (!closed) break;
+            }
+            defer for (changed[0..n]) |s| {
+                writes[s] = 0;
+            };
+            if (!closed) continue;
+            // Arithmetic-only LICM belongs to the lowering's independently
+            // configurable invariant_arith pass. Move the UASM load and
+            // the invariant prefix that computes its operands.
+            var after_load = header.lo;
+            var split = header.lo;
+            while (split + 1 < header.hi) : (split += 1) {
+                const g = p.groups.items[split];
+                if (g.deleted) continue;
+                if (g.ins.op != .extern_) break;
+                const e = p.effect(g);
+                if (e != .pure and e != .read and e != .get) break;
+                const args = p.operands(g);
+                const dst = args[args.len - 1].arg;
+                if (p.visible[dst] or writes[dst] != 1) break;
+                var invariant = true;
+                for (args[0 .. args.len - 1]) |arg| if (writes[arg.arg] != 0) {
+                    invariant = false;
+                    break;
+                };
+                if (!invariant or (e != .pure and !loopPreservesLoad(p, g, region))) break;
+                writes[dst] = 0;
+                if (e != .pure) after_load = split + 1;
+            }
+            if (after_load == header.lo) continue;
+            if (edge.ins.op == .jump) p.groups.items[tail - 1].deleted = true;
+            pre.hi = after_load;
+            header.lo = after_load;
+        }
+    }
+}
+
+fn loopPreservesLoad(p: *const Pass, load: Group, region: []const Group) bool {
+    const args = p.operands(load);
+    if (!same(p.a.vars.items[args[0].arg].type_name, "SystemByteArray")) return false;
+    const address = p.constI32(args[1].arg);
+    const width = p.infos[load.ins.arg].width;
+    for (region) |g| {
+        if (g.deleted or g.ins.op != .extern_) continue;
+        const info = &p.infos[g.ins.arg];
+        const e = info.effect;
+        if (e != .set and e != .write_array and e != .block_copy) continue;
+        const a = p.operands(g);
+        const j: usize = if (e == .block_copy) 2 else 0;
+        const family = effects.Family.of(p.a.vars.items[a[j].arg].type_name);
+        if (!p.stable(a[j].arg) or family == .unknown) return false;
+        if (family != .byte) continue;
+        const offset = p.constI32(a[j + 1].arg) orelse return false;
+        const size: i32 = if (e == .set) 1 else if (e == .block_copy or info.clear) p.constI32(a[j + 2].arg) orelse return false else return false;
+        if (address == null or size < 0 or width == 0 or !Addr.disjoint(.{ .off = address.? }, width, .{ .off = offset }, @intCast(size))) return false;
+    }
+    return true;
+}
+
 fn emit(p: *Pass) !void {
     var next: u32 = none;
     const first = try p.mem.alloc(u32, p.blocks.items.len + 1);
@@ -1426,23 +2180,32 @@ fn emit(p: *Pass) !void {
         }
         first[b] = next;
     }
-    var out: u32 = 0;
+    var code: std.ArrayList(Instr) = .empty;
+    try code.ensureTotalCapacity(p.program_mem, p.a.code.items.len);
+    const events = try filled(p.mem, bool, p.blocks.items.len + 1, false);
+    if (p.init_block != none) events[p.init_block] = true else {
+        var any = false;
+        for (p.a.labels.items, p.label_block) |l, b_| if (l.export_name.len != 0 and b_ < events.len) {
+            events[b_] = true;
+            any = true;
+        };
+        if (!any) events[0] = true;
+    }
     const positions = first;
     for (p.blocks.items, 0..) |block, i| {
-        positions[i] = out;
+        positions[i] = @intCast(code.items.len);
         if (!block.reachable) continue;
+        if (events[i]) for (p.masks64.keys(), p.masks64.values()) |small, wide_| {
+            try code.appendSlice(p.program_mem, &.{ .{ .op = .push, .arg = small }, .{ .op = .push, .arg = wide_ }, .{ .op = .extern_, .arg = p.wide } });
+        };
         for (p.groups.items[block.lo..block.hi]) |g| {
             if (g.deleted) continue;
-            for (p.operands(g)) |arg| {
-                p.a.code.items[out] = arg;
-                out += 1;
-            }
-            p.a.code.items[out] = g.ins;
-            out += 1;
+            try code.appendSlice(p.program_mem, p.operands(g));
+            try code.append(p.program_mem, g.ins);
         }
     }
-    positions[p.blocks.items.len] = out;
-    p.a.code.shrinkRetainingCapacity(out);
+    positions[p.blocks.items.len] = @intCast(code.items.len);
+    p.a.code = code;
     for (p.a.labels.items, p.label_block) |*l, block| if (block != none) {
         l.pos = positions[block];
     };
@@ -1491,8 +2254,13 @@ pub fn optimize(a: *Asm) Allocator.Error!void {
     defer arena.deinit();
     const mem = arena.allocator();
 
+    const nodes = @import("nodes.zig");
+    const and64 = if (nodes.exists(and_i64)) try a.internExtern(and_i64) else none;
+    const wide = if (nodes.exists(widen_i32)) try a.internExtern(widen_i32) else none;
+    const load_word = if (nodes.exists(load32)) try a.internExtern(load32) else none;
+    const set_word = if (nodes.exists(set_i32)) try a.internExtern(set_i32) else none;
     const bool_sig = "SystemConvert.__ToBoolean__SystemInt32__SystemBoolean";
-    const to_bool = if (@import("nodes.zig").exists(bool_sig)) try a.internExtern(bool_sig) else none;
+    const to_bool = if (nodes.exists(bool_sig)) try a.internExtern(bool_sig) else none;
     var infos: std.ArrayList(Info) = .empty;
     var i: usize = 0;
     while (i < a.externs.items.len) : (i += 1) {
@@ -1502,7 +2270,7 @@ pub fn optimize(a: *Asm) Allocator.Error!void {
     }
     const visible = try mem.alloc(bool, a.vars.items.len);
     for (a.vars.items, visible) |v, *flag| flag.* = !private(v);
-    var p: Pass = .{ .a = a, .mem = mem, .program_mem = mem, .to_bool = to_bool, .visible = visible, .label_block = try mem.alloc(u32, a.labels.items.len), .unstable = try filled(mem, bool, visible.len, false), .infos = infos.items };
+    var p: Pass = .{ .a = a, .mem = mem, .program_mem = mem, .to_bool = to_bool, .and64 = and64, .wide = wide, .load_word = load_word, .set_word = set_word, .visible = visible, .label_block = try mem.alloc(u32, a.labels.items.len), .unstable = try filled(mem, bool, visible.len, false), .infos = infos.items };
     if (!try p.parse()) return;
     for (p.groups.items) |g| {
         if (g.ins.op == .extern_ and p.infos[g.ins.arg].reflects_heap) {
@@ -1528,6 +2296,8 @@ pub fn optimize(a: *Asm) Allocator.Error!void {
     p.a = &staged;
     try p.checkTypes();
     try p.initLiterals();
+    try p.pooledMasks();
+    try p.prepareMemory();
     try p.thread(true);
     try p.reach();
     const rounds = 3;
@@ -1539,12 +2309,9 @@ pub fn optimize(a: *Asm) Allocator.Error!void {
         // Fuse producers with their original destinations before forwarding
         // reads of a local to the temporary from which it was initialized.
         if (iteration == 0) try Backwards.run(&p);
+        p.advanced_memory = iteration == 0 and p.stages.len > 0;
         try Forward.run(&p);
-        if (p.visible.len != staged.vars.items.len) {
-            const flags = try filled(mem, bool, staged.vars.items.len, true);
-            @memcpy(flags[0..p.visible.len], p.visible);
-            p.visible = flags;
-        }
+        try p.growFlags();
         try Backwards.run(&p);
         // The last layout pass may bypass a transfer once no later
         // liveness analysis needs its shared-pool lifetime boundary.
@@ -1552,6 +2319,7 @@ pub fn optimize(a: *Asm) Allocator.Error!void {
         try p.reach();
         p.mem = mem;
     }
+    try hoistLoopPrefixes(&p);
     const written = try filled(mem, bool, p.visible.len, false);
     for (p.groups.items) |g| {
         if (g.deleted) continue;
@@ -1577,7 +2345,10 @@ pub fn optimize(a: *Asm) Allocator.Error!void {
         const preferred = switch (v.init) {
             .int32 => |n| if (n < 0) std.fmt.bufPrint(&buf, "__c_i32_n{d}", .{-@as(i64, n)}) else std.fmt.bufPrint(&buf, "__c_i32_{d}", .{n}),
             .uint32 => |n| std.fmt.bufPrint(&buf, "__c_u32_{d}", .{n}),
-            .null_ => @as([]const u8, "__false"),
+            .null_ => if (v.call_scratch) std.fmt.bufPrint(&buf, "__tmp_opt_i32_{d}", .{s}) else if (same(v.type_name, "SystemInt64"))
+                std.fmt.bufPrint(&buf, "__c_opt_i64_{d}", .{s})
+            else
+                @as([]const u8, "__false"),
             else => unreachable,
         } catch unreachable;
         var name: []const u8 = preferred;
@@ -1592,7 +2363,8 @@ pub fn optimize(a: *Asm) Allocator.Error!void {
     try a.var_names.ensureTotalCapacity(a.gpa, @intCast(staged.vars.items.len));
     try a.owned_tables.appendSlice(a.gpa, staged.owned_tables.items);
     staged.owned_tables.clearRetainingCapacity();
-    a.code.shrinkRetainingCapacity(staged.code.items.len);
+    try a.code.ensureTotalCapacity(a.gpa, staged.code.items.len);
+    a.code.items.len = staged.code.items.len;
     a.vars.items.len = staged.vars.items.len;
     @memcpy(a.code.items, staged.code.items);
     @memcpy(a.vars.items, staged.vars.items);
@@ -1604,6 +2376,11 @@ pub fn optimize(a: *Asm) Allocator.Error!void {
 const testing = std.testing;
 const i32_type = "SystemInt32";
 const add_i32 = "SystemInt32.__op_Addition__SystemInt32_SystemInt32__SystemInt32";
+const widen_i32 = "SystemConvert.__ToInt64__SystemInt32__SystemInt64";
+const narrow_i64 = "SystemConvert.__ToInt32__SystemInt64__SystemInt32";
+const and_i64 = "SystemInt64.__op_LogicalAnd__SystemInt64_SystemInt64__SystemInt64";
+const shl_i64 = "SystemInt64.__op_LeftShift__SystemInt64_SystemInt32__SystemInt64";
+const shr_i64 = "SystemInt64.__op_RightShift__SystemInt64_SystemInt32__SystemInt64";
 const get_i32 = "SystemInt32Array.__Get__SystemInt32__SystemInt32";
 const set_i32 = "SystemInt32Array.__Set__SystemInt32_SystemInt32__SystemVoid";
 const guard_u32 = "SystemConvert.__ToUInt32__SystemInt32__SystemUInt32";
@@ -1642,6 +2419,7 @@ fn executeProbe(a: *Asm, field: []const u8, byte_index: ?usize, want: i32, fault
     const got: i32 = if (byte_index) |i| v.array.bytes[i] else switch (v) {
         .uint32 => |x| @bitCast(x),
         .boolean => |b| @intFromBool(b),
+        .int64 => |x| @intCast(x),
         else => v.int32,
     };
     try testing.expectEqual(want, got);
@@ -1970,8 +2748,8 @@ test "typed scratch store survives a BlockCopy to bytes and is invalidated by a 
     try a.call("SystemInt32Array.__ctor__SystemInt32__SystemInt32Array", &.{ one, scratch });
     try a.copy(scratch, alias);
     // An opaque call clears the equality between the two receiver slots.
-    const checked = try slot(&a, "checked", "SystemByte");
-    try a.call("SystemConvert.__ToByte__SystemInt32__SystemByte", &.{ zero, checked });
+    const checked = try slot(&a, "checked", "SystemSByte");
+    try a.call("SystemConvert.__ToSByte__SystemInt32__SystemSByte", &.{ zero, checked });
     try a.call("SystemByteArray.__ctor__SystemInt32__SystemByteArray", &.{ four, bytes });
     try a.call(set_i32, &.{ scratch, zero, nine });
     try a.call("SystemBuffer.__BlockCopy__SystemArray_SystemInt32_SystemArray_SystemInt32_SystemInt32__SystemVoid", &.{ scratch, zero, bytes, zero, four });
@@ -2473,4 +3251,519 @@ test "adding zero still checks a dynamically typed operand before an observable 
     try a.optimize();
     try testing.expectEqual(1, calls(&a, add_i32));
     try executeProbe(&a, "flag", null, 7, true);
+}
+
+test "pack three typed stores in every address order and resize the matching constructor" {
+    inline for (.{ "Int32", "UInt32", "Int64", "UInt64", "Single", "Double" }, .{ "i32", "u32", "i64", "u64", "f32", "f64" }, .{ 4, 4, 8, 8, 4, 8 }) |ty, suffix, width| {
+        const t = "System" ++ ty;
+        const ctor = t ++ "Array.__ctor__SystemInt32__" ++ t ++ "Array";
+        for ([_][3]usize{ .{ 0, 1, 2 }, .{ 2, 1, 0 }, .{ 1, 2, 0 }, .{ 0, 2, 1 } }) |order| {
+            var a: Asm = .init(testing.allocator);
+            defer a.deinit();
+            const mem = try slot(&a, "__G__memory", "SystemByteArray");
+            const st = try slot(&a, "__st_" ++ suffix, t ++ "Array");
+            const zero = try integer(&a, "__c_zero", 0);
+            const one = try integer(&a, "__c_one", 1);
+            const w = try integer(&a, "__c_w", width);
+            const twice = try integer(&a, "__c_2w", 2 * width);
+            const len = try integer(&a, "__c_len", 3 * width);
+            const addr = [_]Sym{ zero, w, twice };
+            const result = try slot(&a, "result", i32_type);
+            var vals: [3]Sym = undefined;
+            try a.exportHere("Go");
+            inline for (0..3, .{ "a", "b", "c" }) |i, name| {
+                const value = try integer(&a, "__c_" ++ name, @intCast(i + 1));
+                vals[i] = if (comptime same(ty, "Int32")) value else blk: {
+                    const dst = try slot(&a, name, t);
+                    try a.call("SystemConvert.__To" ++ ty ++ "__SystemInt32__" ++ t, &.{ value, dst });
+                    break :blk dst;
+                };
+            }
+            try a.call(byte_ctor, &.{ len, mem });
+            try a.call(ctor, &.{ one, st });
+            for (order) |i| {
+                try a.call(t ++ "Array.__Set__SystemInt32_" ++ t ++ "__SystemVoid", &.{ st, zero, vals[i] });
+                try a.call(copy_bytes, &.{ st, zero, mem, addr[i], w });
+            }
+            const out = try slot(&a, "last", t);
+            try a.call("SystemBitConverter.__To" ++ ty ++ "__SystemByteArray_SystemInt32__" ++ t, &.{ mem, twice, out });
+            if (comptime same(ty, "Int32")) try a.copy(out, result) else try a.call("SystemConvert.__ToInt32__" ++ t ++ "__SystemInt32", &.{ out, result });
+            try a.jump(none);
+            try a.optimize();
+            try testing.expectEqual(1, calls(&a, copy_bytes));
+            for (a.code.items, 0..) |ins, i| if (ins.op == .extern_ and ins.arg == a.extern_ids.get(ctor).?) {
+                try testing.expectEqual(3, a.vars.items[a.code.items[i - 2].arg].init.int32);
+            };
+            try execute(&a, "result", 3);
+        }
+    }
+}
+
+test "packed stores preserve OOB prefixes, wraparound and live staging contents" {
+    const Case = enum { ascending_fault, highest_first, negative_low, live_stage, changed_value };
+    for (std.enums.values(Case)) |case| {
+        var a: Asm = .init(testing.allocator);
+        defer a.deinit();
+        const mem = try slot(&a, "__G__memory", "SystemByteArray");
+        const st = try slot(&a, "__st_i32", "SystemInt32Array");
+        const zero = try integer(&a, "__c_zero", 0);
+        const one = try integer(&a, "__c_one", 1);
+        const four = try integer(&a, "__c_four", 4);
+        const len = try integer(&a, "__c_len", if (case == .ascending_fault or case == .highest_first) 4 else 8);
+        const base = try integer(&a, "base", if (case == .negative_low) -4 else 0);
+        const hi = try slot(&a, "__f_L1__", i32_type);
+        const value = try integer(&a, "__f_L2__", 1);
+        const out = try integer(&a, "out", 0);
+        try a.exportHere("Go");
+        try a.call(byte_ctor, &.{ len, mem });
+        try a.call("SystemInt32Array.__ctor__SystemInt32__SystemInt32Array", &.{ one, st });
+        try a.call(add_i32, &.{ base, four, hi });
+        const high_first = case == .highest_first or case == .negative_low;
+        const lo_addr = if (case == .negative_low) base else zero;
+        const hi_addr = if (case == .negative_low) hi else four;
+        try a.call(set_i32, &.{ st, zero, value });
+        try a.call(copy_bytes, &.{ st, zero, mem, if (high_first) hi_addr else lo_addr, four });
+        if (case == .changed_value) try a.call(add_i32, &.{ value, one, value });
+        try a.call(set_i32, &.{ st, zero, if (case == .changed_value) value else four });
+        try a.call(copy_bytes, &.{ st, zero, mem, if (high_first) lo_addr else hi_addr, four });
+        if (case == .live_stage) try a.call(get_i32, &.{ st, zero, out });
+        try a.jump(none);
+        try a.optimize();
+        const combined = case == .highest_first or case == .changed_value;
+        try testing.expectEqual(@as(u32, if (combined) 1 else 2), calls(&a, copy_bytes));
+        switch (case) {
+            .ascending_fault, .negative_low => try executeProbe(&a, "__G__memory", 0, 1, true),
+            .highest_first => try executeProbe(&a, "__G__memory", 0, 0, true),
+            .live_stage => try execute(&a, "out", 4),
+            .changed_value => try executeProbe(&a, "__G__memory", 4, 2, false),
+        }
+    }
+}
+
+test "checked inverse conversions keep the first guard and its overflow" {
+    inline for (.{ .{ "Int32", "Int64" }, .{ "UInt32", "Int32" }, .{ "Int64", "Int32" }, .{ "Int32", "Byte" } }) |pair| {
+        for ([_]bool{ false, true }) |overflow| {
+            const src = "System" ++ pair[0];
+            const mid = "System" ++ pair[1];
+            const first = "SystemConvert.__To" ++ pair[1] ++ "__" ++ src ++ "__" ++ mid;
+            const second = "SystemConvert.__To" ++ pair[0] ++ "__" ++ mid ++ "__" ++ src;
+            var a: Asm = .init(testing.allocator);
+            defer a.deinit();
+            const n = try integer(&a, "input", if (overflow) 256 else 17);
+            const x = if (comptime same(src, i32_type)) n else if (comptime same(src, "SystemUInt32"))
+                try a.declare(.{ .name = "u", .type_name = src, .init = .{ .uint32 = if (overflow) 0xffff_ffff else 17 } })
+            else
+                try slot(&a, "x", src);
+            const temp = try slot(&a, "__f_T0__", mid);
+            const result = try slot(&a, "result", src);
+            const marker = try integer(&a, "marker", 0);
+            try a.exportHere("Go");
+            if (comptime same(src, "SystemInt64")) {
+                try a.call(widen_i32, &.{ n, x });
+                if (overflow) try a.call(shl_i64, &.{ x, try integer(&a, "__c_32", 32), x });
+            }
+            try a.call(first, &.{ x, temp });
+            try a.call(second, &.{ temp, result });
+            try a.copy(n, marker);
+            try a.jump(none);
+            try a.optimize();
+            const trap = overflow and !same(mid, "SystemInt64");
+            // The i64 source in this fixture is itself initialized by widening.
+            try testing.expect(calls(&a, second) <= @as(u32, @intFromBool(same(src, "SystemInt64"))));
+            try executeProbe(&a, "marker", null, if (trap) 0 else if (overflow) 256 else 17, trap);
+            try executeProbe(&a, "result", null, if (trap) 0 else if (overflow) 256 else 17, trap);
+        }
+    }
+}
+
+test "masked i64 wrap with shared shift destination handles positive, sign and overflowing inputs" {
+    for ([_]i32{ 255, 0x7fff_ffff, -2 }) |mask| {
+        var a: Asm = .init(testing.allocator);
+        defer a.deinit();
+        const input = try integer(&a, "input", -1);
+        const x = try slot(&a, "wide", "SystemInt64");
+        const work = try slot(&a, "__f_T0__", "SystemInt64");
+        const wrapped = try slot(&a, "__f_T1__", i32_type);
+        const dst = try slot(&a, "result", i32_type);
+        const count = try integer(&a, "__c_32", 32);
+        const amount = try integer(&a, "__c_m", mask);
+        try a.exportHere("Go");
+        try a.call(widen_i32, &.{ input, x });
+        try a.call(shl_i64, &.{ x, count, x });
+        const low = try slot(&a, "low", "SystemInt64");
+        try a.call(widen_i32, &.{ try integer(&a, "input2", 0x2345), low });
+        try a.call("SystemInt64.__op_LogicalOr__SystemInt64_SystemInt64__SystemInt64", &.{ x, low, x });
+        try a.call(shl_i64, &.{ x, count, work });
+        try a.call(shr_i64, &.{ work, count, work });
+        try a.call(narrow_i64, &.{ work, wrapped });
+        try a.call("SystemInt32.__op_LogicalAnd__SystemInt32_SystemInt32__SystemInt32", &.{ amount, wrapped, dst });
+        try a.jump(none);
+        try a.optimize();
+        try testing.expectEqual(@as(u32, @intFromBool(mask >= 0)), calls(&a, and_i64));
+        try testing.expectEqual(@as(u32, @intFromBool(mask < 0)), calls(&a, shr_i64));
+        try execute(&a, "result", 0x2345 & mask);
+    }
+}
+
+test "already sign-extended i64 wraps directly through an unchanged widening or positive wide mask" {
+    for ([_]bool{ false, true }) |masked| {
+        var a: Asm = .init(testing.allocator);
+        defer a.deinit();
+        const input = try integer(&a, "input", -17);
+        const x = try slot(&a, "__f_L0__", "SystemInt64");
+        const rhs = try slot(&a, "__f_L1__", "SystemInt64");
+        const result = try slot(&a, "result", i32_type);
+        const n = try integer(&a, "__c_32", 32);
+        try a.exportHere("Go");
+        try a.call(widen_i32, &.{ input, x });
+        if (masked) {
+            try a.call(widen_i32, &.{ try integer(&a, "__c_mask", 255), rhs });
+            try a.call(and_i64, &.{ x, rhs, x });
+        }
+        try a.call(shl_i64, &.{ x, n, x });
+        try a.call(shr_i64, &.{ x, n, x });
+        try a.call(narrow_i64, &.{ x, result });
+        try a.jump(none);
+        try a.optimize();
+        try testing.expectEqual(0, calls(&a, shl_i64));
+        try testing.expectEqual(0, calls(&a, shr_i64));
+        try execute(&a, "result", if (masked) 239 else -17);
+    }
+}
+
+test "word swaps require dominated bounds, four-byte alignment and dead byte results" {
+    const Case = enum { disjoint, equal, partial, unaligned, later_fault, live_byte, changed_address };
+    for (std.enums.values(Case)) |case| {
+        var a: Asm = .init(testing.allocator);
+        defer a.deinit();
+        const mem = try slot(&a, "__G__memory", "SystemByteArray");
+        const st = try slot(&a, "__st_i32", "SystemInt32Array");
+        const zero = try integer(&a, "__c_zero", 0);
+        const one = try integer(&a, "__c_one", 1);
+        const two = try integer(&a, "__c_two", 2);
+        const four = try integer(&a, "__c_four", 4);
+        const len = try integer(&a, "__c_len", if (case == .later_fault) 6 else 16);
+        const input = try integer(&a, "input", if (case == .equal) 0 else 1);
+        const base = try slot(&a, "__f_L0__", i32_type);
+        const addr = try slot(&a, "__f_L1__", i32_type);
+        const byte = try slot(&a, "__f_L2__", "SystemByte");
+        const live = try slot(&a, "live", i32_type);
+        const probe = try slot(&a, "probe", i32_type);
+        const cond = try slot(&a, "cond", "SystemBoolean");
+        const body = try a.newLabel();
+        try a.exportHere("Go");
+        try a.call(byte_ctor, &.{ len, mem });
+        try a.call("SystemInt32Array.__ctor__SystemInt32__SystemInt32Array", &.{ one, st });
+        try a.call("SystemConvert.__ToByte__SystemInt32__SystemByte", &.{ try integer(&a, "__c_ten", 10), byte });
+        try a.call(byte_set, &.{ mem, zero, byte });
+        if (case == .partial) {
+            try a.copy(one, base);
+        } else if (case == .unaligned) {
+            try a.call(add_i32, &.{ input, four, base });
+        } else {
+            try a.call("SystemInt32.__op_LeftShift__SystemInt32_SystemInt32__SystemInt32", &.{ input, two, base });
+        }
+        if (case != .later_fault) try a.call(load32, &.{ mem, base, probe });
+        try a.jumpIfFalse(cond, body);
+        try a.jump(none);
+        a.bind(body);
+        if (case == .changed_address) try a.copy(input, base);
+        const offsets = [_]Sym{ zero, one, two, try integer(&a, "__c_three", 3) };
+        for (offsets, 0..) |off, i| {
+            try a.call(byte_get, &.{ mem, off, byte });
+            const b = if (i == 0) base else addr;
+            if (i != 0) try a.call(add_i32, &.{ base, off, addr });
+            try a.call(copy_bytes, &.{ mem, b, mem, off, one });
+            try a.call(byte_set, &.{ mem, b, byte });
+        }
+        if (case == .live_byte) try a.call("SystemConvert.__ToInt32__SystemByte__SystemInt32", &.{ byte, live });
+        try a.jump(none);
+        try a.optimize();
+        const merged = case == .disjoint or case == .equal;
+        try testing.expectEqual(@as(u32, if (merged) 2 else 4), calls(&a, copy_bytes));
+        const pos: usize = switch (case) {
+            .equal => 0,
+            .unaligned => 5,
+            else => 4,
+        };
+        try executeProbe(&a, "__G__memory", pos, 10, case == .later_fault);
+        if (case == .live_byte) try execute(&a, "live", 0);
+    }
+}
+
+test "post-increment addresses use the current base and the wrapping difference" {
+    for ([_]i32{ 9, -7, std.math.minInt(i32) }) |d| {
+        var a: Asm = .init(testing.allocator);
+        defer a.deinit();
+        const v = try integer(&a, "base", 12);
+        const c = try integer(&a, "__c_inc", 9);
+        const off = try integer(&a, "__c_off", d);
+        const saved = try slot(&a, "__f_L0__", i32_type);
+        const out = try slot(&a, "out", i32_type);
+        try a.exportHere("Go");
+        try a.copy(v, saved);
+        try a.call(add_i32, &.{ v, c, v });
+        try a.call(add_i32, &.{ saved, off, out });
+        try a.jump(none);
+        try a.optimize();
+        try testing.expect(a.find("__f_L0__") == null);
+        try testing.expectEqual(@as(u32, if (d == 9) 1 else 2), calls(&a, add_i32));
+        try execute(&a, "out", 12 +% d);
+    }
+}
+
+test "loop preheader executes an invariant load once and retains aliasing loop loads" {
+    for ([_]bool{ false, true }) |alias| {
+        var a: Asm = .init(testing.allocator);
+        defer a.deinit();
+        const mem = try slot(&a, "__G__memory", "SystemByteArray");
+        const size = try integer(&a, "__c_size", 8);
+        const zero = try integer(&a, "__c_zero", 0);
+        const four = try integer(&a, "__c_four", 4);
+        const one = try integer(&a, "__c_one", 1);
+        const byte = try slot(&a, "value", "SystemByte");
+        const counter = try integer(&a, "counter", 0);
+        const loaded = try slot(&a, "__f_L0__", i32_type);
+        const cond = try slot(&a, "__f_L1__", "SystemBoolean");
+        const out = try slot(&a, "out", i32_type);
+        const head = try a.newLabel();
+        try a.exportHere("Go");
+        try a.call(byte_ctor, &.{ size, mem });
+        try a.call("SystemConvert.__ToByte__SystemInt32__SystemByte", &.{ one, byte });
+        a.bind(head);
+        try a.call(load32, &.{ mem, zero, loaded });
+        try a.call(add_i32, &.{ out, loaded, out });
+        try a.call(byte_set, &.{ mem, if (alias) zero else four, byte });
+        try a.call(add_i32, &.{ counter, one, counter });
+        try a.call("SystemInt32.__op_Equality__SystemInt32_SystemInt32__SystemBoolean", &.{ counter, four, cond });
+        try a.jumpIfFalse(cond, head);
+        try a.jump(none);
+        try a.optimize();
+        const load_id = a.extern_ids.get(load32).?;
+        for (a.code.items, 0..) |g, i| if (g.op == .extern_ and g.arg == load_id) {
+            try testing.expectEqual(!alias, i < a.labels.items[head].pos);
+        };
+        try execute(&a, "out", if (alias) 3 else 0);
+    }
+}
+
+test "a checked dynamic base permits a highest-first eight-element store but a later guard preserves the first write" {
+    for ([_]bool{ false, true }) |interrupted| {
+        var a: Asm = .init(testing.allocator);
+        defer a.deinit();
+        const mem = try slot(&a, "__G__memory", "SystemByteArray");
+        const st = try slot(&a, "__st_i32", "SystemInt32Array");
+        const base = try integer(&a, "base", 0);
+        const zero = try integer(&a, "__c_zero", 0);
+        const one = try integer(&a, "__c_one", 1);
+        const four = try integer(&a, "__c_four", 4);
+        const size = try integer(&a, "__c_len", 32);
+        const checked = try slot(&a, "__f_T0__", "SystemUInt32");
+        const addr = try slot(&a, "__f_T1__", i32_type);
+        try a.exportHere("Go");
+        try a.call(byte_ctor, &.{ size, mem });
+        try a.call("SystemInt32Array.__ctor__SystemInt32__SystemInt32Array", &.{ one, st });
+        try a.call(guard_u32, &.{ base, checked });
+        inline for (.{ 7, 2, 5, 4, 3, 6, 1, 0 }) |k| {
+            if (interrupted and k == 2) try a.call(guard_u32, &.{ try integer(&a, "neg", -1), checked });
+            const offset = try integer(&a, "__c_off_" ++ std.fmt.comptimePrint("{d}", .{k}), k * 4);
+            try a.call(add_i32, &.{ base, offset, addr });
+            try a.call(set_i32, &.{ st, zero, offset });
+            try a.call(copy_bytes, &.{ st, zero, mem, addr, four });
+        }
+        try a.jump(none);
+        try a.optimize();
+        if (!interrupted) try testing.expectEqual(1, calls(&a, copy_bytes));
+        try executeProbe(&a, "__G__memory", 28, 28, interrupted);
+        try executeProbe(&a, "__G__memory", 8, if (interrupted) 0 else 8, interrupted);
+    }
+}
+
+test "a later base or saved-slot assignment invalidates post-increment rewriting" {
+    for ([_]bool{ false, true }) |overwrite_save| {
+        var a: Asm = .init(testing.allocator);
+        defer a.deinit();
+        const v = try integer(&a, "base", 12);
+        const inc = try integer(&a, "__c_inc", 9);
+        const replacement = try integer(&a, "replacement", 41);
+        const saved = try slot(&a, "__f_L0__", i32_type);
+        const out = try slot(&a, "out", i32_type);
+        try a.exportHere("Go");
+        try a.copy(v, saved);
+        try a.call(add_i32, &.{ v, inc, v });
+        try a.copy(replacement, if (overwrite_save) saved else v);
+        try a.call(add_i32, &.{ saved, inc, out });
+        try a.jump(none);
+        try a.optimize();
+        try execute(&a, "out", if (overwrite_save) 50 else 21);
+    }
+}
+
+test "pure loop prefixes require loop-invariant operands" {
+    for ([_]bool{ false, true }) |mutating| {
+        var a: Asm = .init(testing.allocator);
+        defer a.deinit();
+        const x = try integer(&a, "input", 2);
+        const count = try integer(&a, "count", 0);
+        const one = try integer(&a, "__c_one", 1);
+        const three = try integer(&a, "__c_three", 3);
+        const t = try slot(&a, "__f_L0__", i32_type);
+        const out = try slot(&a, "out", i32_type);
+        const cond = try slot(&a, "__f_T0__", "SystemBoolean");
+        const head = try a.newLabel();
+        const mul = "SystemInt32.__op_Multiplication__SystemInt32_SystemInt32__SystemInt32";
+        try a.exportHere("Go");
+        try a.copy(one, count);
+        const mem = try slot(&a, "memory", "SystemByteArray");
+        const val = try slot(&a, "__f_L1__", i32_type);
+        try a.call(byte_ctor, &.{ try integer(&a, "__c_len", 16), mem });
+        a.bind(head);
+        try a.call(mul, &.{ x, x, t });
+        try a.call(load32, &.{ mem, t, val });
+        try a.call(add_i32, &.{ out, t, out });
+        if (mutating) try a.call(add_i32, &.{ x, one, x });
+        try a.call(add_i32, &.{ count, one, count });
+        try a.call("SystemInt32.__op_Equality__SystemInt32_SystemInt32__SystemBoolean", &.{ count, three, cond });
+        try a.jumpIfFalse(cond, head);
+        try a.jump(none);
+        try a.optimize();
+        for (a.code.items, 0..) |ins, i| if (ins.op == .extern_ and ins.arg == a.extern_ids.get(mul).?) {
+            try testing.expectEqual(!mutating, i < a.labels.items[head].pos);
+        };
+        try execute(&a, "out", if (mutating) 13 else 8);
+    }
+}
+
+test "only unmodified constant pool bytes establish a positive i64 mask" {
+    for ([_]bool{ false, true }) |mutate| {
+        var a: Asm = .init(testing.allocator);
+        defer a.deinit();
+        const data = try a.declare(.{ .name = "__kpool_b64", .type_name = "SystemString", .init = .{ .string = "/wAAAAAAAAA=" } });
+        const pool = try slot(&a, "__kpool", "SystemByteArray");
+        const mask = try slot(&a, "__c_i64_ff", "SystemInt64");
+        const work = try slot(&a, "__f_T0__", "SystemInt64");
+        const out = try slot(&a, "result", i32_type);
+        const n = try integer(&a, "__c_32", 32);
+        const zero = try integer(&a, "__c_zero", 0);
+        try a.exportHere("Go");
+        try a.call("SystemConvert.__FromBase64String__SystemString__SystemByteArray", &.{ data, pool });
+        if (mutate) {
+            const byte = try slot(&a, "byte", "SystemByte");
+            try a.call("SystemConvert.__ToByte__SystemInt32__SystemByte", &.{ try integer(&a, "__c_high", 127), byte });
+            try a.call(byte_set, &.{ pool, try integer(&a, "__c_last", 7), byte });
+        }
+        try a.call("SystemBitConverter.__ToInt64__SystemByteArray_SystemInt32__SystemInt64", &.{ pool, zero, mask });
+        try a.call(widen_i32, &.{ try integer(&a, "input", -1), work });
+        try a.call(and_i64, &.{ work, mask, work });
+        try a.call(shl_i64, &.{ work, n, work });
+        try a.call(shr_i64, &.{ work, n, work });
+        try a.call(narrow_i64, &.{ work, out });
+        try a.jump(none);
+        try a.optimize();
+        try testing.expectEqual(@as(u32, @intFromBool(mutate)), calls(&a, shr_i64));
+        try execute(&a, "result", 255);
+    }
+}
+
+test "guarded shared initialization supplies memory size and one mask initializer for two events" {
+    var a: Asm = .init(testing.allocator);
+    defer a.deinit();
+    const flag = try slot(&a, "__inited", "SystemBoolean");
+    const ra = try slot(&a, "__init_RA", "SystemUInt32");
+    const mem = try slot(&a, "__G__memory", "SystemByteArray");
+    const st = try slot(&a, "__st_i32", "SystemInt32Array");
+    const zero = try integer(&a, "__c_zero", 0);
+    const one = try integer(&a, "__c_one", 1);
+    const four = try integer(&a, "__c_four", 4);
+    const len = try integer(&a, "__c_len", 8);
+    const n = try integer(&a, "__c_32", 32);
+    const big = try slot(&a, "input", "SystemInt64");
+    const tmp = try slot(&a, "__f_T0__", "SystemInt64");
+    const low = try slot(&a, "__f_T1__", i32_type);
+    const result = try slot(&a, "result", i32_type);
+    const stub = try a.newLabel();
+    const body = try a.newLabel();
+    const init = try a.newLabel();
+    try a.exportHere("Go");
+    try a.jumpIfFalse(flag, stub);
+    a.bind(body);
+    try a.call(shl_i64, &.{ big, n, tmp });
+    try a.call(shr_i64, &.{ tmp, n, tmp });
+    try a.call(narrow_i64, &.{ tmp, low });
+    try a.call("SystemInt32.__op_LogicalAnd__SystemInt32_SystemInt32__SystemInt32", &.{ low, one, result });
+    for ([_]Sym{ zero, four }) |address| {
+        try a.call(set_i32, &.{ st, zero, one });
+        try a.call(copy_bytes, &.{ st, zero, mem, address, four });
+    }
+    try a.jump(none);
+    try a.exportHere("Again");
+    try a.jumpIfFalse(flag, stub);
+    try a.jump(body);
+    a.bind(stub);
+    try a.copy(try a.declare(.{ .name = "__ra", .type_name = "SystemUInt32", .init = .{ .address = body } }), ra);
+    try a.jump(init);
+    a.bind(init);
+    try a.call("SystemInt32.__op_Equality__SystemInt32_SystemInt32__SystemBoolean", &.{ zero, zero, flag });
+    try a.call(byte_ctor, &.{ len, mem });
+    try a.call("SystemInt32Array.__ctor__SystemInt32__SystemInt32Array", &.{ one, st });
+    try a.jumpIndirect(ra);
+    try a.optimize();
+    try testing.expectEqual(1, calls(&a, widen_i32));
+    try testing.expectEqual(1, calls(&a, and_i64));
+    try testing.expectEqual(1, calls(&a, copy_bytes));
+    try executeProbe(&a, "__G__memory", 4, 1, false);
+}
+
+test "a packed store keeps the low address before the index temporary is overwritten" {
+    var a: Asm = .init(testing.allocator);
+    defer a.deinit();
+    const mem = try slot(&a, "__G__memory", "SystemByteArray");
+    const st = try slot(&a, "__st_i32", "SystemInt32Array");
+    const base = try integer(&a, "base", 1);
+    const zero = try integer(&a, "__c_zero", 0);
+    const one = try integer(&a, "__c_one", 1);
+    const four = try integer(&a, "__c_four", 4);
+    const eight = try integer(&a, "__c_eight", 8);
+    const addr = try slot(&a, "__f_T0__", i32_type);
+    const probe = try slot(&a, "probe", i32_type);
+    try a.exportHere("Go");
+    try a.call(byte_ctor, &.{ try integer(&a, "__c_len", 16), mem });
+    try a.call("SystemInt32Array.__ctor__SystemInt32__SystemInt32Array", &.{ one, st });
+    try a.call(load32, &.{ mem, base, probe });
+    try a.call(add_i32, &.{ base, eight, addr });
+    try a.call(load32, &.{ mem, addr, probe });
+    for ([_]Sym{ four, eight }) |offset| {
+        try a.call(add_i32, &.{ base, offset, addr });
+        try a.call(set_i32, &.{ st, zero, offset });
+        try a.call(copy_bytes, &.{ st, zero, mem, addr, four });
+    }
+    try a.jump(none);
+    try a.optimize();
+    try testing.expectEqual(1, calls(&a, copy_bytes));
+    try executeProbe(&a, "__G__memory", 5, 4, false);
+    try executeProbe(&a, "__G__memory", 9, 8, false);
+}
+
+test "faulting stores retain element zero when a later event can read the staging buffer" {
+    var a: Asm = .init(testing.allocator);
+    defer a.deinit();
+    const mem = try slot(&a, "__G__memory", "SystemByteArray");
+    const st = try slot(&a, "__st_i32", "SystemInt32Array");
+    const zero = try integer(&a, "__c_zero", 0);
+    const one = try integer(&a, "__c_one", 1);
+    const four = try integer(&a, "__c_four", 4);
+    try a.exportHere("Go");
+    try a.call(byte_ctor, &.{ four, mem });
+    try a.call("SystemInt32Array.__ctor__SystemInt32__SystemInt32Array", &.{ one, st });
+    for ([_]Sym{ four, zero }) |off| {
+        try a.call(set_i32, &.{ st, zero, off });
+        try a.call(copy_bytes, &.{ st, zero, mem, off, four });
+    }
+    try a.jump(none);
+    try a.exportHere("Read");
+    try a.call(get_i32, &.{ st, zero, try slot(&a, "result", i32_type) });
+    try a.jump(none);
+    try a.optimize();
+    try testing.expectEqual(2, calls(&a, copy_bytes));
+    try executeProbe(&a, "__st_i32", 0, 4, true);
 }

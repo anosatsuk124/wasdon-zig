@@ -1383,6 +1383,52 @@ Changes below are Wave 5A minus Wave 4 on the matched inputs. Negative values in
 | `bench-lz-codec` | 0 | 0 | 0 | -8 | +1 |
 | `bench-kmp-search` | -15 | 0 | -20 | -48 | 0 |
 
+## Wave 6A post-lowering optimization
+
+The comparison runs the same 35 guest fixtures through the optimizer at
+`a3b8308` and Wave 6A. The 14 standard kernels count the `Run` event.
+The remaining workloads count their fixture's full event scenario.
+
+| Metric | 14 kernels, base | 14 kernels, Wave 6A | All 35, base | All 35, Wave 6A |
+|---|---:|---:|---:|---:|
+| Executed instructions | 5,688,127 | 5,663,173 | 646,423,261 | 646,253,192 |
+| Executed EXTERNs | 1,225,776 | 1,222,016 | 118,622,364 | 118,607,804 |
+| Weighted cost | 14,558,998 | 14,506,066 | 1,613,613,714 | 1,613,216,338 |
+| Code bytes | 243,156 | 242,308 | 11,514,936 | 11,509,356 |
+| Heap slots | 2,350 | 2,348 | 59,691 | 59,647 |
+
+Selected changes below are Wave 6A minus the base. Weighted cost fell or held
+steady on all 35 workloads. The historical standard-suite baseline gives a
+geometric mean weighted-cost ratio of 1.1612× across 14 kernels. The historical
+all-suite baseline gives 1.0974× across the 27 workloads it contains.
+
+| Workload | Executed instructions Δ | Executed EXTERNs Δ | Weighted cost Δ | Code bytes Δ | Heap slots Δ |
+|---|---:|---:|---:|---:|---:|
+| `ragdoll` | −64,626 | −10,771 | −236,962 | −192 | 0 |
+| `rhai-bench-rs` | −80,434 | −22 | −107,348 | −3,224 | −44 |
+| `bench-embench-fsm` | −9,894 | −3,298 | −26,384 | −240 | −1 |
+| `bench-poly-matmul` | −12,288 | 0 | −16,384 | −80 | −1 |
+| `bench-algo-dijkstra` | −2,484 | −414 | −9,108 | −48 | 0 |
+| `bench-embench-sha256` | −270 | −45 | −990 | −240 | 0 |
+| `bench-clbg-nbody` | 0 | 0 | 0 | −96 | +2 |
+| `wasm-bench-alloc-rs` | 0 | 0 | 0 | 0 | +6 |
+| `bench-algo-sort` | 0 | 0 | 0 | 0 | 0 |
+| `bench-clbg-bintree` | 0 | 0 | 0 | 0 | 0 |
+
+The descending tree stores illustrate the need for a lower-bound proof.
+Their address expression includes `12 * i + 33160`, followed by offsets
+four and eight bytes lower. For `i = −2763` those addresses are 4, 0, and
+−4. The last store would fault after two writes. Seeing the highest offset
+first is insufficient until the compiler can exclude that index.
+
+The all-suite table uses a 1,162,341-byte Rhai guest. For comparison with the
+pinned 1,162,332-byte guest in the Wave 5A table, the checker reported zero
+findings and the VM executed 613,235,466 instructions and 111,629,749 EXTERNs.
+ReleaseFast translation and rendering of that pinned guest to `/dev/null`
+took a median **0.629 s** across seven runs after one warm-up on CPU 0 of an
+Intel Core i7-1270P (range 0.624–0.665 s). A separate seven-run sample on
+CPU 2 during concurrent builds had a median of 1.540 s.
+
 ## How the numbers are produced
 
 ```sh
