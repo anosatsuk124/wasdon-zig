@@ -1390,6 +1390,56 @@ Zig `Fib` event from 507,715 to 486,433 instructions. For `Ack`,
 EXTERNs fell from 38,000 to 34,520 and indirect jumps from
 1,830 to 650. The `Tak` event kept the same executed counts.
 
+## Four-copy loop endpoints and disjoint memory windows
+
+The Wave 6B and Wave 5B (`cb45426`) measurements use the same archived
+Wasm guests and UdonSharp control. Across all 35 workloads, the geometric mean
+speedups were 1.0070× for executed instructions, 1.0038× for EXTERNs and
+1.0056× for weighted cost. Geometric mean code size and heap use increased
+by 1.2% and 1.3%, respectively. Counts below use the same events as the
+Wave 5B table.
+
+| Workload | Wave 4 instructions | Wave 5B instructions | Wave 6B instructions | Wave 5B EXTERNs | Wave 6B EXTERNs |
+|---|---:|---:|---:|---:|---:|
+| `bench-poly-stencil` | 308,844 | 308,844 | 275,404 | 70,962 | 65,154 |
+| `bench-poly-matmul` | 235,071 | 222,770 | 220,210 | 53,585 | 53,329 |
+| `mandelbrot` | 4,173,450 | 3,620,207 | 3,516,117 | 776,624 | 770,842 |
+| `julia-reference` | 2,517,341 | 2,372,873 | 2,322,116 | 550,167 | 539,587 |
+| `bench-lz-codec` | 871,695 | 794,509 | 794,509 | 141,934 | 141,934 |
+| `bench-coremark-list` | 118,953 | 119,595 | 118,316 | 22,595 | 22,336 |
+| `bench-clbg-bintree` | 355,354 | 356,634 | 355,354 | 64,730 | 64,730 |
+| `wasm-bench-rs` | 39,049 | 39,423 | 38,936 | 7,587 | 7,624 |
+| `wasm-bench-alloc-rs` | 569,192 | 569,844 | 569,030 | 114,868 | 114,828 |
+
+The stencil's four adjacent cells request 20 double loads in scalar order.
+Their disjoint version reads 14 distinct doubles. The second loop body and
+its range checks increase Udon code size from 5,880 to 8,812 bytes and
+heap use from 89 to 132 slots. In the three-load sliding-window test,
+eight iterations read 12 words with disjoint spans and 24 with overlap.
+Both out-of-bounds reads and writes preserve the scalar prefix in memory.
+
+The CoreMark list regression came from grouping a loop with an outward
+exit and repeatedly testing its remaining distance. The new group backedge
+uses one integer comparison. The binary-tree regression came from peeling
+a recursive body that reads several node fields. Charging for those loads
+restores the Wave 4 instruction and EXTERN counts. In both Rust benchmarks,
+two derived pointers each saved one addition and introduced one update.
+The allocator also traverses unknown-length chains in which each load
+supplies the next address. Keeping these traversals scalar brings its
+instruction and EXTERN counts below Wave 4. The Rust `wasm-bench-rs`
+scenario saves 487 instructions relative to Wave 5B and uses 37 more
+EXTERNs. The only matched workload with a higher instruction count is
+the Zig `wasm-bench` scenario, up eight instructions and two EXTERNs.
+
+Dijkstra's 3,104-byte shadow-stack frame has six fixed access shapes and
+ten other frame references, including a call that receives the frame
+address. Wave 5B left at least one frame reference unclassified in all
+nine recognized Rust allocator frames, 46 of 47 WASI frames, and 2,174 of
+2,178 Rhai frames. Bounded subscript analysis lets a scalar slot survive a
+disjoint indexed store. The SROA toggle gave the same executed counts on
+Dijkstra, `wasm-bench-alloc-rs`, `bench-wasi-rs` and the archived Rhai
+guest. On Rhai, enabling SROA added 356 code bytes and seven heap slots.
+
 ## How the numbers are produced
 
 ```sh

@@ -146,6 +146,18 @@ const Peel = struct {
     }
 };
 
+// Memory accesses lower to an address computation and an extern call.
+// Stores also need a byte representation for the value being written.
+fn peelCost(body: []const I) usize {
+    var cost = ast.count(body);
+    wasm.instruction.forEach(body, &cost, struct {
+        fn add(n: *usize, op: I) void {
+            if (ast.Mem.of(op)) |m| n.* += if (m.store) @as(usize, 3) else 2;
+        }
+    }.add);
+    return cost;
+}
+
 /// Expand only calls in the original body. Self calls in the inserted
 /// copy remain calls, including when several copies occur in one expression.
 pub fn peelRecursion(t: *tr.Translator, codes: []Code, tail_converted: []const bool) !bool {
@@ -157,7 +169,7 @@ pub fn peelRecursion(t: *tr.Translator, codes: []Code, tail_converted: []const b
     for (codes, tail_converted, t.num_imported_funcs..) |*code, converted, index| {
         const f = t.funcs[index];
         if (converted or !f.reachable or f.event_uses != 0 or !t.cg.recursive[index] or members[t.cg.scc[index]] != 1 or f.ty.results.len > 1) continue;
-        const size = ast.count(code.body);
+        const size = peelCost(code.body);
         if (size > 40) continue;
         const sites = std.mem.count(u32, t.cg.directCallees(@intCast(index)), &.{@intCast(index)});
         if (sites == 0 or size + sites * (size + f.ty.params.len) > 140) continue;

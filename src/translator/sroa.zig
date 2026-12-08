@@ -8,29 +8,7 @@ const I = ast.I;
 const List = ast.List;
 const Ty = wasm.types.ValType;
 
-const Mem = struct {
-    ty: Ty,
-    width: u32,
-    offset: u32,
-    store: bool,
-    full: bool,
-
-    fn of(op: I) ?Mem {
-        @setEvalBranchQuota(10000);
-        return switch (op) {
-            inline else => |arg, tag| if (comptime @TypeOf(arg) == wasm.instruction.MemArg) blk: {
-                const name = @tagName(tag);
-                const ty = comptime std.meta.stringToEnum(Ty, name[0..3]).?;
-                const store = comptime std.mem.startsWith(u8, name[4..], "store");
-                const suffix = name[if (store) 9 else 8..];
-                const width: u32 = if (suffix.len == 0)
-                    (if (ty == .i64 or ty == .f64) 8 else 4)
-                else if (comptime std.mem.startsWith(u8, suffix, "8")) 1 else if (comptime std.mem.startsWith(u8, suffix, "16")) 2 else if (comptime std.mem.startsWith(u8, suffix, "32")) 4 else @compileError("unclassified scalar memory width");
-                break :blk .{ .ty = ty, .width = width, .offset = arg.offset, .store = store, .full = suffix.len == 0 };
-            } else null,
-        };
-    }
-};
+const Mem = ast.Mem;
 
 const Slot = struct {
     ty: Ty,
@@ -61,52 +39,8 @@ const Slot = struct {
     }
 };
 
-/// Locally pure operand producers. An instruction outside this list is a
-/// visibility barrier even when we can determine its stack effect.
-fn pureInputs(op: I) ?usize {
-    return switch (op) {
-        .local_get, .global_get, .i32_const, .i64_const, .f32_const, .f64_const, .memory_size => 0,
-        .select => 3,
-        .local_tee, .i32_eqz, .i64_eqz, .i32_wrap_i64, .i64_extend_i32_s, .i64_extend_i32_u => 1,
-        .i32_clz, .i32_ctz, .i32_popcnt, .i64_clz, .i64_ctz, .i64_popcnt => 1,
-        .i32_extend8_s, .i32_extend16_s, .i64_extend8_s, .i64_extend16_s, .i64_extend32_s => 1,
-        .f32_abs, .f64_abs, .f32_neg, .f64_neg, .f32_sqrt, .f64_sqrt => 1,
-        .i32_reinterpret_f32, .f32_reinterpret_i32, .i64_reinterpret_f64, .f64_reinterpret_i64 => 1,
-        .i32_add, .i32_sub, .i32_mul, .i32_and, .i32_or, .i32_xor, .i32_shl, .i32_shr_s, .i32_shr_u, .i32_rotl, .i32_rotr => 2,
-        .i64_add, .i64_sub, .i64_mul, .i64_and, .i64_or, .i64_xor, .i64_shl, .i64_shr_s, .i64_shr_u, .i64_rotl, .i64_rotr => 2,
-        .i32_eq, .i32_ne, .i32_lt_s, .i32_lt_u, .i32_gt_s, .i32_gt_u, .i32_le_s, .i32_le_u, .i32_ge_s, .i32_ge_u => 2,
-        .i64_eq, .i64_ne, .i64_lt_s, .i64_lt_u, .i64_gt_s, .i64_gt_u, .i64_le_s, .i64_le_u, .i64_ge_s, .i64_ge_u => 2,
-        .f32_add, .f32_sub, .f32_mul, .f32_div, .f32_eq, .f32_ne, .f32_lt, .f32_le, .f32_gt, .f32_ge => 2,
-        .f64_add, .f64_sub, .f64_mul, .f64_div, .f64_eq, .f64_ne, .f64_lt, .f64_le, .f64_gt, .f64_ge => 2,
-        else => null,
-    };
-}
-
-// Locate the address underneath a store's value without moving its evaluation.
-fn inputs(op: I) ?usize {
-    return switch (op) {
-        .i32_div_s, .i32_div_u, .i32_rem_s, .i32_rem_u, .i64_div_s, .i64_div_u, .i64_rem_s, .i64_rem_u => 2,
-        .f32_min, .f32_max, .f32_copysign, .f64_min, .f64_max, .f64_copysign => 2,
-        .f32_ceil, .f32_floor, .f32_trunc, .f32_nearest, .f64_ceil, .f64_floor, .f64_trunc, .f64_nearest => 1,
-        .i32_trunc_f32_s, .i32_trunc_f32_u, .i32_trunc_f64_s, .i32_trunc_f64_u => 1,
-        .i64_trunc_f32_s, .i64_trunc_f32_u, .i64_trunc_f64_s, .i64_trunc_f64_u => 1,
-        .i32_trunc_sat_f32_s, .i32_trunc_sat_f32_u, .i32_trunc_sat_f64_s, .i32_trunc_sat_f64_u => 1,
-        .i64_trunc_sat_f32_s, .i64_trunc_sat_f32_u, .i64_trunc_sat_f64_s, .i64_trunc_sat_f64_u => 1,
-        .f32_convert_i32_s, .f32_convert_i32_u, .f32_convert_i64_s, .f32_convert_i64_u, .f32_demote_f64 => 1,
-        .f64_convert_i32_s, .f64_convert_i32_u, .f64_convert_i64_s, .f64_convert_i64_u, .f64_promote_f32 => 1,
-        else => if (Mem.of(op)) |m| (if (m.store) null else 1) else pureInputs(op),
-    };
-}
-
-fn operandStart(body: []const I, end: usize) ?usize {
-    var need: usize = 1;
-    var j = end;
-    while (need != 0 and j != 0) {
-        j -= 1;
-        need = need - 1 + (inputs(body[j]) orelse return null);
-    }
-    return if (need == 0) j else null;
-}
+const pureInputs = ast.pureInputs;
+const operandStart = ast.operandStart;
 
 const Address = struct { start: usize, add: i32 };
 
@@ -128,6 +62,46 @@ const Range = struct {
         return x.start < y.end and y.start < x.end;
     }
 };
+// Bounds relative to the frame, or absolute bounds on an unsigned index.
+// Limit the expression depth and require nonwrapping index arithmetic.
+const Bounds = struct { frame: bool, lo: u32, hi: u32 };
+
+fn boundedAddress(expr: []const I, frame: u32, fuel: u8) ?Bounds {
+    if (expr.len == 0 or fuel == 0) return null;
+    const last = expr[expr.len - 1];
+    if (expr.len == 1) {
+        if (last == .local_get and last.local_get == frame) return .{ .frame = true, .lo = 0, .hi = 0 };
+        if (last == .i32_const and last.i32_const >= 0) {
+            const k: u32 = @intCast(last.i32_const);
+            return .{ .frame = false, .lo = k, .hi = k };
+        }
+        return null;
+    }
+    if (last == .i32_load8_u or last == .i32_load16_u)
+        return .{ .frame = false, .lo = 0, .hi = if (last == .i32_load8_u) 255 else 65535 };
+    if (last != .i32_add and last != .i32_and and last != .i32_shl) return null;
+    const split = operandStart(expr, expr.len - 1) orelse return null;
+    const x = expr[0..split];
+    const y = expr[split .. expr.len - 1];
+    if (last == .i32_and) {
+        for ([2][]const I{ x, y }) |term| {
+            if (term.len == 1 and term[0] == .i32_const and term[0].i32_const >= 0)
+                return .{ .frame = false, .lo = 0, .hi = @intCast(term[0].i32_const) };
+        }
+        return null;
+    }
+    const left = boundedAddress(x, frame, fuel - 1) orelse return null;
+    if (last == .i32_shl) {
+        if (left.frame or y.len != 1 or y[0] != .i32_const) return null;
+        const shift: u5 = @truncate(@as(u32, @bitCast(y[0].i32_const)));
+        if (left.hi > @as(u32, std.math.maxInt(u32)) >> shift) return null;
+        return .{ .frame = false, .lo = left.lo << shift, .hi = left.hi << shift };
+    }
+    const right = boundedAddress(y, frame, fuel - 1) orelse return null;
+    if (left.frame and right.frame) return null;
+    return .{ .frame = left.frame or right.frame, .lo = std.math.add(u32, left.lo, right.lo) catch return null, .hi = std.math.add(u32, left.hi, right.hi) catch return null };
+}
+
 const State = struct { valid: bool = false, dirty: bool = false };
 const SlotsByOp = std.AutoHashMapUnmanaged(*const I, usize);
 
@@ -137,7 +111,7 @@ const Pass = struct {
     frame: u32,
     size: u32,
     slots: std.ArrayList(Slot) = .empty,
-    fills: std.AutoArrayHashMapUnmanaged(*const I, Range) = .empty,
+    ranges: std.AutoArrayHashMapUnmanaged(*const I, Range) = .empty,
     accesses: SlotsByOp = .empty,
     address_ops: SlotsByOp = .empty,
     frame_uses: usize = 0,
@@ -171,13 +145,21 @@ const Pass = struct {
                 const addr = frameAddress(body, end, p.frame) orelse continue;
                 const limit = @as(i64, addr.add) + body[j - 1].i32_const;
                 if (addr.add < 0 or limit > p.size) continue;
-                try p.fills.put(p.a, op, .{ .start = @intCast(addr.add), .end = @intCast(limit) });
+                try p.ranges.put(p.a, op, .{ .start = @intCast(addr.add), .end = @intCast(limit) });
                 p.classified += 1;
             },
             else => {
                 const m = Mem.of(op.*) orelse continue;
                 const end = if (m.store) operandStart(body, j) orelse continue else j;
-                const addr = frameAddress(body, end, p.frame) orelse continue;
+                const addr = frameAddress(body, end, p.frame) orelse {
+                    const start = operandStart(body, end) orelse continue;
+                    const r = boundedAddress(body[start..end], p.frame, 12) orelse continue;
+                    const high = @as(u64, r.hi) + m.offset + m.width;
+                    if (!r.frame or high > p.size) continue;
+                    try p.ranges.put(p.a, op, .{ .start = r.lo + m.offset, .end = @intCast(high) });
+                    p.classified += 1;
+                    continue;
+                };
                 const offset = @as(i64, addr.add) + m.offset;
                 if (offset < 0 or offset + m.width > p.size) continue;
                 p.classified += 1;
@@ -244,9 +226,9 @@ const Pass = struct {
                 if (b.else_body) |e| if (p.unknownWrite(e)) return true;
             },
             .call, .call_indirect, .atomic, .memory_init, .memory_copy => return true,
-            .memory_fill => if (!p.fills.contains(op)) return true,
+            .memory_fill => if (!p.ranges.contains(op)) return true,
             else => if (Mem.of(op.*)) |m| {
-                if (m.store and !p.accesses.contains(op)) return true;
+                if (m.store and !p.accesses.contains(op) and !p.ranges.contains(op)) return true;
             },
         };
         return false;
@@ -372,7 +354,7 @@ pub fn optimize(a: A, code: ast.Code, params: usize) !ast.Code {
         for (p.slots.items, 0..) |other, k| {
             if (i != k and r.overlaps(.{ .start = other.start(), .end = other.start() + other.width })) s.eligible = false;
         }
-        for (p.fills.values()) |f| if (r.overlaps(f)) {
+        for (p.ranges.values()) |f| if (r.overlaps(f)) {
             s.eligible = false;
         };
         s.eligible = s.eligible and s.repeated;

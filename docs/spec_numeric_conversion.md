@@ -257,7 +257,10 @@ when the bases are invariant throughout the loop. Both updates occur at
 the IV write, including when a branch skips it. A second IV assignment
 immediately followed by an exit can still supply the observable exit value.
 The pass also runs after loop unrolling, when a group advances by four
-strides and its copies use different displacements.
+strides and its copies use different displacements. A derived cursor costs
+one addition on every backedge. The pass requires at least one family of
+related addresses to save two operations per iteration before introducing
+additional cursors that save only one.
 
 Addition is modular, and multiplication by an odd number permutes i32
 residues. An even scale needs a separate proof for a primary equality test.
@@ -284,19 +287,40 @@ the counter before and after its update. This takes precedence over creating
 a running address that would still need an update per copy. Larger known
 trip counts divisible by four can use groups of four
 with up to 240 copied work instructions. Small dynamic loops (up to 45 work
-instructions) can use a four-copy main loop followed by scalar code. For a
-positive power-of-two stride, an unsigned modular distance of at least four
-strides guarantees that the next four iterations miss an equality exit.
-Ordered tests also check the original ordering before entering a group.
-A bottom-tested loop executes its mandatory first iteration before the
-guard. Copying preserves internal labels, discarded operands and the order
-of trapping operations. Each group normally advances the IV once. Reads
-within copy `k` include `k * stride`, folded into an explicit address
-displacement where possible. An outward branch in that copy targets the
-original enclosing label and materializes the current IV on the taken
-path. Copies with conditional exits to value-carrying labels retain
-per-copy IV updates so branch arguments stay available. The per-function
-expansion budget is 4,096 Wasm instructions.
+instructions) can use a four-copy main loop followed by scalar code.
+
+With IV strength reduction enabled, a positive power-of-two stride `s`
+allows the translator to compute a group endpoint in the preheader:
+
+```text
+end4 = limit - ((limit - initial) & (4*s - 1))
+```
+
+Both subtractions use i32 modular arithmetic. A known trip count gives
+`end4 = initial + (trips & ~3) * s`, including when the cursor and limit
+share a runtime base. The group backedge compares the new cursor with
+`end4` using one equality comparison. If fewer than four iterations fit,
+execution goes directly to the scalar test. When the limit is unreachable
+by the stride, the scalar loop retains the original comparison and
+continues until an observable exit or trap.
+
+A signed or unsigned ordered loop checks its original ordering before
+using the modular distance. Its scalar tail retains that ordering even
+when an update wraps. If the bound lies between two cursor values, the
+ordered tail can take four steps. An unknown-count bottom-tested loop peels its first
+iteration before computing the endpoint. Without IV strength reduction,
+the local-free unroller can test the distance in the group header.
+
+A four-copy group normally advances its counter once. It can also advance
+other constant-stride cursors once when every copy reaches its end
+unconditionally. Within copy `k`, uses include the appropriate multiple
+of each cursor's stride as an explicit, wrapping i32 displacement.
+An outward branch targets the original enclosing label and materializes
+the current counter on the taken path. Conditional exits to value-carrying
+labels retain individual counter updates so branch arguments stay
+available. Each expansion pass has a growth budget of 4,096 Wasm
+instructions per function. Unknown-length serial pointer chases keep
+their scalar traversal when every load produces the next address.
 
 ### Countdown elimination and loop specialization
 

@@ -460,9 +460,15 @@ const DerivedLoops = struct {
             try d.walk(a, body, null);
             if (d.uses.items.len == 0) continue;
             d.groups = (try planFamilies(a, d.uses.items)).items;
+            const profitable_family = for (d.groups) |g| {
+                if (g.saved >= 2) break true;
+            } else false;
             var changed = false;
             for (d.groups) |*g| {
-                if (g.saved < 2 and !(g.saved == 1 and d.groups.len > 1 and g.family.base != null)) continue;
+                // Do not introduce a set of extra recurrences whose updates
+                // consume every saved operation. A cheaper family can share
+                // a profitable group's IV walk through a multi-exit loop.
+                if (g.saved < 2 and !(g.saved == 1 and profitable_family and g.family.base != null)) continue;
                 g.slot = p.fresh();
                 var bias = try p.baseOperand(a, out, g.family);
                 if (g.bias != 0) {
@@ -558,7 +564,8 @@ pub fn optimize(a: A, code: ast.Code, params: []const wasm.types.ValType, mod: w
     var pass: Pass = .{ .mod = mod, .loop_unroll = loop_unroll, .first = @intCast(n), .next = @intCast(n), .reads = reads };
     var body = try ast.rewrite(a, &pass, code.body, null);
     if (!loop_unroll) body = try ast.rewrite(a, DerivedLoops{ .pass = &pass }, body, null);
-    return finish(a, code, body, pass);
+    const reduced = try finish(a, code, body, pass);
+    return if (loop_unroll) loops.optimizeGroups(a, reduced, params.len, mod) else reduced;
 }
 
 pub fn afterUnroll(a: A, code: ast.Code, params: usize, mod: wasm.Module) !ast.Code {

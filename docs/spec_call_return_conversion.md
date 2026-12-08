@@ -383,9 +383,12 @@ ordinary direct-call inlining.
 
 The function must be the sole member of its recursive component, have at
 most one result, and have no event binding. Functions converted by the
-tail-recursion pass keep their existing loop. The limits are 40 Wasm
-instructions before expansion and 140 after expansion, including local
-initialization. The recursive cloning budget below applies to the expanded
+tail-recursion pass keep their existing loop. The pre-expansion budget
+is 40 cost units. A scalar load counts as three units and a store as
+four to account for their Udon address and byte operations. Other Wasm
+instructions count as one. The estimated cost over all copied sites and
+the final instruction count, including local initialization, must each
+fit within 140. The recursive cloning budget below applies to the expanded
 body. Use `--without recursion_peel` to measure this pass independently.
 
 ### The first levels save nothing
