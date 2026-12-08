@@ -1493,11 +1493,12 @@ pub const Translator = struct {
             const at = try self.rtVar("SystemInt32");
             const more = try self.rtVar("SystemBoolean");
             const loop = try a.newLabel();
+            const nonpositive = try a.newLabel();
             const done = try a.newLabel();
             const c1 = try self.constI32(1);
             a.bind(r.label);
             try a.call("SystemInt32.__op_GreaterThan__SystemInt32_SystemInt32__SystemBoolean", &.{ r.args[2], c0, more });
-            try a.jumpIfFalse(more, done);
+            try a.jumpIfFalse(more, nonpositive);
             try a.call("SystemInt32Array.__Set__SystemInt32_SystemInt32__SystemVoid", &.{ st, c0, r.args[1] });
             try a.call(block_copy, &.{ st, c0, mem, r.args[0], c1 });
             try a.copy(c1, filled);
@@ -1510,6 +1511,8 @@ pub const Translator = struct {
             try a.call(block_copy, &.{ mem, r.args[0], mem, at, chunk });
             try a.call(add, &.{ filled, chunk, filled });
             try a.jump(loop);
+            a.bind(nonpositive);
+            try a.call(block_copy, &.{ mem, r.args[0], mem, r.args[0], r.args[2] });
             a.bind(done);
             try a.jumpIndirect(r.ra);
         }

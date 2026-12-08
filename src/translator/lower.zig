@@ -41,9 +41,6 @@ const Error = tr.Error;
 
 const no_def = std.math.maxInt(u32);
 
-/// `Options.disable.byte_operators`, where `Entry` methods can see it.
-var byte_operators_off = false;
-
 /// Local indices at and above this value name per-function scratch locals
 /// used by the instruction-sequence expansions in `snippets`.
 const scratch_base: u32 = 0xFFFF_FF00;
@@ -126,8 +123,8 @@ const Entry = struct {
     }
 
     /// An unsigned byte that is still in memory.
-    fn isByte(e: Entry) bool {
-        return e.kind == .byte_local or (e.kind == .mem and e.load.?.byte and e.ty == .i32 and !byte_operators_off);
+    fn isByte(e: Entry, disable: tr.Disable) bool {
+        return e.kind == .byte_local or (e.kind == .mem and e.load.?.byte and e.ty == .i32 and !disable.byte_operators);
     }
 
     /// A constant a `SystemByte` can hold.
@@ -226,7 +223,6 @@ const LoopInvariants = struct {
 };
 
 pub fn lowerFunction(t: *Translator, func_index: u32) Error!void {
-    byte_operators_off = t.options.disable.byte_operators;
     var l: Lowerer = .{ .t = t, .a = &t.a, .f = &t.funcs[func_index], .f_idx = func_index };
     defer l.deinit();
     try l.run(t.mod.codes[func_index - t.num_imported_funcs]);
@@ -473,7 +469,7 @@ const Lowerer = struct {
     /// released by the caller.
     fn condAny(self: *Lowerer, e: *Entry, want: bool) Error!Sym {
         // A byte in memory tests in one extern, but only for "non-zero".
-        if (e.isByte()) return self.condBool(e, true);
+        if (e.isByte(self.t.options.disable) or (!self.t.options.disable.boolean_ops and e.kind == .mem and e.load.? == &loads.i32_load16_u)) return self.condBool(e, true);
         if (e.kind != .cond) return self.condBool(e, want);
         // The slot holds the opposite sense: swap the comparison that
         // produced it if that is still the last instruction.
@@ -499,7 +495,7 @@ const Lowerer = struct {
             e.* = .{ .ty = .i32, .kind = .cond, .sym = d, .owned = true, .pool = pool, .negated = !e.negated };
             return d;
         }
-        if (e.kind == .mem and e.isByte()) {
+        if (e.kind == .mem and e.isByte(self.t.options.disable)) {
             // "Is this byte non-zero" is a single read.
             const mem = try self.memory();
             const sa = try self.loadAddress(e);
@@ -1270,8 +1266,9 @@ const Lowerer = struct {
                 try self.release(dst);
             },
             // A dropped segment behaves as an empty one from then on.
-            .data_drop => |segment| if (self.t.mod.datas[@min(segment, self.t.mod.datas.len - 1)].passive) {
-                try self.a.copy(try self.t.emptySegment(), try self.t.segmentSym(segment));
+            .data_drop => |segment| {
+                if (segment >= self.t.mod.datas.len) return self.t.fail(error.Invalid, "data.drop refers to missing segment {d}", .{segment});
+                if (self.t.mod.datas[segment].passive) try self.a.copy(try self.t.emptySegment(), try self.t.segmentSym(segment));
             },
             .atomic => return self.t.fail(error.Unsupported, "function {s} uses atomic instructions (threads proposal); the Udon VM runs one thread. `wasdon-zig inspect` lists everything a module needs", .{self.f.name}),
 
@@ -1485,7 +1482,7 @@ const Lowerer = struct {
             const b_ident = b.kind == .konst and switch (op) {
                 .add, .sub, .or_, .xor, .shl, .shr_s => b.bits == 0,
                 .mul, .div_s => signed(ty, b.bits) == 1,
-                .and_ => signed(ty, b.bits) == -1 or (a.isByte() and b.bits & 255 == 255),
+                .and_ => signed(ty, b.bits) == -1 or (a.isByte(self.t.options.disable) and b.bits & 255 == 255),
                 .rem_s => false,
             };
             if (b_ident) return self.push(a);
@@ -1497,7 +1494,7 @@ const Lowerer = struct {
             };
             if (a_ident) return self.push(b);
         }
-        if (ty == .i32 and bothBytes(a, b)) {
+        if (ty == .i32 and self.bothBytes(a, b)) {
             if (byteBinSig(op)) |sig| return self.result(.i32, sig, &try self.byteOperands(&a, &b));
         }
         // 64-bit shifts take an Int32 count.
@@ -1565,8 +1562,8 @@ const Lowerer = struct {
     /// byte can hold, and at least one is in memory: a `SystemByte`
     /// operator can take them as they are, sparing each its conversion to
     /// Int32.
-    fn bothBytes(a: Entry, b: Entry) bool {
-        return (a.isByte() or b.isByte()) and (a.isByte() or a.isByteConst()) and (b.isByte() or b.isByteConst());
+    fn bothBytes(self: *Lowerer, a: Entry, b: Entry) bool {
+        return (a.isByte(self.t.options.disable) or b.isByte(self.t.options.disable)) and (a.isByte(self.t.options.disable) or a.isByteConst()) and (b.isByte(self.t.options.disable) or b.isByteConst());
     }
 
     /// The two `SystemByte` operands of a byte operator, entries released.
@@ -1609,7 +1606,7 @@ const Lowerer = struct {
     fn eqz(self: *Lowerer, ty: ValType) Error!void {
         var a = try self.pop();
         if (a.kind == .konst) return self.pushI32(@intFromBool(a.bits == 0));
-        if (a.isByte() or (!self.t.options.disable.boolean_ops and a.kind == .mem and a.load.? == &loads.i32_load16_u)) _ = try self.condBool(&a, true);
+        if (a.isByte(self.t.options.disable) or (!self.t.options.disable.boolean_ops and a.kind == .mem and a.load.? == &loads.i32_load16_u)) _ = try self.condBool(&a, true);
         if (a.kind == .cond) {
             a.negated = !a.negated;
             return self.push(a);
@@ -1658,7 +1655,7 @@ const Lowerer = struct {
         }
         if (isInt(ty) and a.kind == .konst and b.kind == .konst)
             return self.pushI32(@intFromBool(foldCmp(ty, op, a.bits, b.bits, unsigned)));
-        if (ty == .i32 and bothBytes(a, b)) {
+        if (ty == .i32 and self.bothBytes(a, b)) {
             // Against zero, (in)equality is the one-extern byte test.
             const zero_test = (op == .eq or op == .ne) and (a.isZero() or b.isZero());
             if (zero_test) {
@@ -1771,6 +1768,7 @@ const Lowerer = struct {
     fn remS(self: *Lowerer, ty: ValType) Error!void {
         var b = try self.pop();
         var a = try self.pop();
+        if (a.kind == .mem) try self.loadNow(&a);
         if (b.kind == .konst) {
             if (a.kind == .konst) if (fold(ty, .rem_s, a.bits, b.bits)) |r| return self.pushConst(ty, r);
             if (signed(ty, b.bits) == -1) {
@@ -1798,7 +1796,7 @@ const Lowerer = struct {
         try self.push(try self.alias(&b));
         try self.remRaw(ty);
         try self.store(try self.pop(), d);
-        self.a.bind(end);
+        self.bindJoin(end);
         try self.release(a);
         try self.release(b);
         try self.push(.{ .ty = ty, .kind = .temp, .sym = d, .owned = true, .pool = pool });
@@ -2401,8 +2399,10 @@ const Lowerer = struct {
         if (self.stack.items.len < w) return self.t.fail(error.Invalid, "operand stack underflow in function {s}", .{self.f.name});
 
         const a = self.t.arena();
-        const in = try a.dupe(Entry, self.stack.items[self.stack.items.len - w ..]);
-        self.stack.shrinkRetainingCapacity(self.stack.items.len - w);
+        const below = self.stack.items.len - w;
+        try self.flushShared(null, below);
+        const in = try a.dupe(Entry, self.stack.items[below..]);
+        self.stack.shrinkRetainingCapacity(below);
         var ops: std.ArrayList(Sym) = .empty;
         const Temp = struct { pool: u8, sym: Sym };
         var temps: std.ArrayList(Temp) = .empty;

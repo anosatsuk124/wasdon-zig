@@ -2628,3 +2628,137 @@ test "a string field backed by memory is written after the start function, with 
     try testing.expectEqual(Value{ .int32 = 0 }, p.global("__G__g1"));
     try testing.expectEqual(Value{ .int32 = 0xEE }, p.global("__G__g2"));
 }
+
+test "signed remainder evaluates a pending dividend on the minus-one path" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const m = wasm.instruction.MemArg{ .@"align" = 0, .offset = 4 };
+    for ([_]I{ .{ .i32_const = -1 }, .{ .global_get = 1 } }) |divisor| {
+        const body = [_]I{
+            .{ .global_get = 0 }, .{ .local_set = 0 },
+            .{ .i32_const = 16 }, .{ .i32_const = 127 },
+            .{ .i32_store = m },  .{ .local_get = 0 },
+            .{ .i32_load = m },   divisor,
+            .i32_rem_s,           .drop,
+            .{ .local_get = 0 },  .{ .i32_load = m },
+            .{ .global_set = 2 },
+        };
+        const mod = try simpleModule(arena.allocator(), &.{ .i32, .i32, .i32 }, &.{.{ .count = 1, .ty = .i32 }}, &body);
+        for ([_]i32{ 16, 65535 }) |addr| {
+            var p = try load(mod, null);
+            defer p.deinit();
+            _ = p.vm.setVar("__G__g0", .{ .int32 = addr });
+            _ = p.vm.setVar("__G__g1", .{ .int32 = -1 });
+            if (addr == 16) {
+                _ = try p.vm.runEvent("run");
+                try testing.expectEqual(Value{ .int32 = 127 }, p.global("__G__g2"));
+            } else try testing.expectError(error.UdonFault, p.vm.runEvent("run"));
+        }
+    }
+}
+
+test "a guarded cursor with two increments may skip its sentinel" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const twice = [_]I{ .{ .local_get = 0 }, .{ .i32_const = 1 }, .i32_add, .{ .local_set = 0 } } ** 2;
+    const access = [_]I{ .{ .local_get = 0 }, .{ .local_get = 2 }, .i32_add, .{ .global_set = 0 } };
+    const guarded_body = access ++ twice;
+    // Exercise both the direct if and its br_if-to-inner-block form.
+    const cond = [_]I{ .{ .local_get = 0 }, .{ .local_get = 1 }, .i32_lt_u };
+    const blocks = [_]I{block(null, &cond ++ &[_]I{ .{ .br_if = 0 }, .{ .br = 1 } })} ++ guarded_body;
+    const direct = cond ++ [_]I{ifElse(null, &guarded_body, null)};
+    for ([_][]const I{ &direct, &.{block(null, &blocks)} }) |guard| {
+        const tail = [_]I{ .{ .local_get = 3 }, .{ .i32_const = -1 }, .i32_add, .{ .local_tee = 3 }, .{ .br_if = 0 } };
+        const body = [_]I{ .{ .i32_const = 1 }, .{ .local_set = 1 }, .{ .i32_const = 5 }, .{ .local_set = 2 }, .{ .i32_const = 3 }, .{ .local_set = 3 }, loop(try std.mem.concat(arena.allocator(), I, &.{ guard, &tail })), .{ .local_get = 0 }, .{ .global_set = 1 } };
+        const mod = try simpleModule(arena.allocator(), &.{ .i32, .i32 }, &.{.{ .ty = .i32, .count = 4 }}, &body);
+        for ([_]bool{ false, true }) |off| {
+            var p = try loadWith(mod, null, .{ .induction = off });
+            defer p.deinit();
+            _ = try p.vm.runEvent("run");
+            try testing.expectEqual(Value{ .int32 = 2 }, p.global("__G__g1"));
+        }
+    }
+}
+
+test "memory.fill validates empty and unsigned-large ranges" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_][2]i32{ .{ 65536, 0 }, .{ 65537, 0 }, .{ 0, -1 } }) |args| {
+        var p = try load(try simpleModule(arena.allocator(), &.{}, &.{}, &.{ .{ .i32_const = args[0] }, .{ .i32_const = 1 }, .{ .i32_const = args[1] }, .memory_fill }), null);
+        defer p.deinit();
+        if (args[0] == 65536) {
+            _ = try p.vm.runEvent("run");
+        } else try testing.expectError(error.UdonFault, p.vm.runEvent("run"));
+    }
+}
+
+test "an invalid data.drop reports its segment index" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const mod = try simpleModule(arena.allocator(), &.{}, &.{}, &.{.{ .data_drop = 0 }});
+    try testing.expectError(error.Invalid, load(mod, null));
+}
+
+test "a reentrant host event preserves pending global reads" {
+    const global = wasm.module.Global{ .ty = .{ .valtype = .i32, .mut = .mutable }, .init = &.{.{ .i32_const = 7 }} };
+    const mod: wasm.Module = .{
+        .types_ = &.{ .{ .params = &.{ .i32, .i32, .i32 }, .results = &.{} }, void_type },
+        .imports = &.{ .{ .module = "udon.instance", .name = "VRCUdonCommonInterfacesIUdonEventReceiver.__SendCustomEvent__SystemString__SystemVoid", .desc = .{ .func = 0 } }, .{ .module = "fields", .name = "self", .desc = .{ .global = .{ .valtype = .i32, .mut = .immutable } } } },
+        .globals = &.{ global, global },
+        .funcs = &.{ 1, 1 },
+        .exports = &.{ .{ .name = "run", .desc = .{ .func = 1 } }, .{ .name = "change", .desc = .{ .func = 2 } } },
+        .codes = &.{
+            .{ .locals = &.{}, .body = &.{ .{ .global_get = 1 }, .{ .global_get = 0 }, .{ .i32_const = 0 }, .{ .i32_const = 6 }, .{ .call = 0 }, .{ .global_set = 2 } } },
+            .{ .locals = &.{}, .body = &.{ .{ .i32_const = 21 }, .{ .global_set = 1 } } },
+        },
+        .memories = &.{.{ .min = 1, .max = 1 }},
+        .datas = &.{.{ .memory_index = 0, .offset = &.{.{ .i32_const = 0 }}, .init = "change" }},
+    };
+    var p = try load(mod, .{ .version = 1, .fields = &.{.{ .key = "self", .source = .{ .kind = .import, .name = "self" }, .type_name = udon.nodes.behaviour_type, .default = .{ .string = "this" } }} });
+    defer p.deinit();
+    _ = try p.vm.runEvent("run");
+    try testing.expectEqual(Value{ .int32 = 21 }, p.global("__G__g1"));
+    try testing.expectEqual(Value{ .int32 = 7 }, p.global("__G__g2"));
+}
+
+test "conditional branch tests both bytes of a halfword without Boolean negation" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const m = wasm.instruction.MemArg{ .@"align" = 0, .offset = 0 };
+    const mod = try simpleModule(arena.allocator(), &.{ .i32, .i32 }, &.{}, &.{ .{ .i32_const = 0 }, .{ .global_get = 0 }, .{ .i32_store16 = m }, block(null, &.{ .{ .i32_const = 0 }, .{ .i32_load16_u = m }, .{ .br_if = 0 }, .{ .i32_const = 1 }, .{ .global_set = 1 } }) });
+    for ([_]i32{ 0, 256 }) |value| {
+        var p = try load(mod, null);
+        defer p.deinit();
+        _ = p.vm.setVar("__G__g0", .{ .int32 = value });
+        _ = try p.vm.runEvent("run");
+        try testing.expectEqual(Value{ .int32 = @intFromBool(value == 0) }, p.global("__G__g1"));
+        try testing.expect(std.mem.indexOf(u8, p.text, "__op_UnaryNegation__") == null);
+    }
+}
+
+test "parallel translations keep byte operator options per invocation" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const m = wasm.instruction.MemArg{ .@"align" = 0, .offset = 0 };
+    const mod = try simpleModule(arena.allocator(), &.{.i32}, &.{}, &.{ .{ .i32_const = 0 }, .{ .i32_load8_u = m }, .{ .i32_const = 5 }, .i32_add, .{ .global_set = 0 } });
+    const Worker = struct {
+        fn check(module: wasm.Module, disable: bool, result: *anyerror!void) void {
+            result.* = run(module, disable);
+        }
+        fn run(module: wasm.Module, disable: bool) !void {
+            for (0..4) |_| {
+                var p = try loadWith(module, null, .{ .byte_operators = disable });
+                defer p.deinit();
+                _ = try p.vm.runEvent("run");
+                try testing.expectEqual(Value{ .int32 = 5 }, p.global("__G__g0"));
+                try testing.expectEqual(!disable, std.mem.indexOf(u8, p.text, "SystemByte.__op_Addition__") != null);
+            }
+        }
+    };
+    var first: anyerror!void = {};
+    const thread = try std.Thread.spawn(.{}, Worker.check, .{ mod, true, &first });
+    const second = Worker.run(mod, false);
+    thread.join();
+    try first;
+    try second;
+}
