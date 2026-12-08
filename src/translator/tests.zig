@@ -3001,3 +3001,41 @@ test "loop bounds converge for a billion-trip limit and keep the live counter" {
         }
     }
 }
+
+test "a predicate stops describing its right local after the local is overwritten" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const mod = try simpleModule(arena.allocator(), &.{ .i32, .i32, .i32 }, &.{.{ .ty = .i32, .count = 2 }}, &.{
+        .{ .global_get = 0 }, .{ .i32_const = 31 }, .i32_and,            .{ .local_set = 0 },
+        .{ .global_get = 1 }, .{ .local_set = 1 },  .{ .local_get = 0 }, .{ .local_get = 1 },
+        .i32_ge_u,            .{ .global_get = 2 }, .{ .local_set = 1 }, ifElse(null, &.{ .{ .local_get = 1 }, .{ .i32_const = 0 }, .i32_gt_u, .{ .global_set = 1 } }, null),
+    });
+    var p = try load(mod, null);
+    defer p.deinit();
+    _ = p.vm.setVar("__G__g0", .{ .int32 = 24 });
+    _ = p.vm.setVar("__G__g1", .{ .int32 = 20 });
+    _ = p.vm.setVar("__G__g2", .{ .int32 = -1 });
+    _ = try p.vm.runEvent("run");
+    try testing.expectEqual(Value{ .int32 = 1 }, p.global("__G__g1"));
+}
+
+test "a proven nonwrapping subtraction and left shift remove the address guard" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const m = wasm.instruction.MemArg{ .@"align" = 0, .offset = 4 };
+    const mod = try simpleModule(arena.allocator(), &.{ .i32, .i32 }, &.{.{ .count = 1, .ty = .i32 }}, &.{
+        .{ .global_get = 0 },                                                                                                                                     .{ .i32_const = 31 }, .i32_and, .{ .local_tee = 0 }, .{ .i32_const = 8 }, .i32_ge_u,
+        ifElse(null, &.{ .{ .local_get = 0 }, .{ .i32_const = 8 }, .i32_sub, .{ .i32_const = 3 }, .i32_shl, .{ .i32_load8_u = m }, .{ .global_set = 1 } }, null),
+    });
+    for ([_]bool{ false, true }) |off| {
+        var p = try loadWith(mod, null, .{ .dataflow = off, .byte_operators = true });
+        defer p.deinit();
+        for ([_]i32{ 7, 8, 31, -1 }) |x| {
+            _ = p.vm.setVar("__G__g0", .{ .int32 = x });
+            _ = p.vm.setVar("__G__g1", .{ .int32 = -1 });
+            _ = try p.vm.runEvent("run");
+            try testing.expectEqual(Value{ .int32 = if ((x & 31) < 8) -1 else 0 }, p.global("__G__g1"));
+        }
+        try testing.expectEqual(@as(u64, if (off) 3 else 0), externCount(&p, address_guard));
+    }
+}

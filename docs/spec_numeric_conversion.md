@@ -60,7 +60,7 @@ unchanged.
 
 The forward analysis in `src/translator/dataflow.zig` starts parameters
 with unknown values and declared locals at zero. It tracks exact integer
-bits, bits known to be zero, signed non-negativity, unsigned upper bounds
+bits, bits known to be zero, signed non-negativity, unsigned intervals
 for `i32`, and whether an `i64` fits in a signed `i32`. A literal initializer
 of a private immutable global supplies an exact value. Imported and exported
 globals and globals aliased by host fields retain their runtime reads.
@@ -71,6 +71,12 @@ takes the larger upper bound. For example, the true edge of
 `x <u 16` bounds the same local by 15. The fall-through edge of
 `br_if (x <s 0)` establishes that `x` is non-negative. Assigning to
 `x` invalidates comparisons still on the stack that refer to its old value.
+Comparisons between two locals also refine both incoming intervals. For
+example, on the true edge of `x <u y`, the maximum of `x` is at most
+the maximum of `y` minus one. A write to either local invalidates the
+relationship. A constant left shift preserves a bound when its maximum
+cannot overflow, and subtraction preserves a bound when the smallest
+minuend is at least the largest subtrahend.
 Loop headers meet the initial entry with all backedges until stable.
 From the third iteration, a growing upper bound widens to the maximum
 allowed by the surviving sign fact. Lowering uses the resulting facts at

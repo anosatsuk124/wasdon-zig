@@ -6,13 +6,14 @@ const tr = @import("translate.zig");
 const I = wasm.Instruction;
 const Ty = wasm.types.ValType;
 const A = std.mem.Allocator;
-const max32 = std.math.maxInt(u32);
+const max32: u32 = std.math.maxInt(u32);
 const signed_max = std.math.maxInt(i32);
 
 pub const Fact = struct {
     const_val: ?u64 = null,
     known_zero: u64 = 0,
     u32_max: u32 = max32,
+    u32_min: u32 = 0,
     nonneg: bool = false,
     fits_i32: bool = false,
 
@@ -24,6 +25,7 @@ pub const Fact = struct {
             .known_zero = ~value,
             .nonneg = if (ty == .i32) value <= signed_max else value <= std.math.maxInt(i64),
             .fits_i32 = ty == .i32 or std.math.cast(i32, @as(i64, @bitCast(value))) != null,
+            .u32_min = if (ty == .i32) @intCast(value) else 0,
             .u32_max = if (ty == .i32) @intCast(value) else max32,
         };
     }
@@ -35,6 +37,7 @@ pub const Fact = struct {
             .fits_i32 = a.fits_i32 and b.fits_i32,
             .known_zero = a.known_zero & b.known_zero,
             .u32_max = @max(a.u32_max, b.u32_max),
+            .u32_min = @min(a.u32_min, b.u32_min),
         };
     }
 
@@ -43,6 +46,7 @@ pub const Fact = struct {
         if (ty == .i32) {
             r.u32_max = @min(r.u32_max, @as(u32, @truncate(~r.known_zero)));
             if (r.nonneg) r.u32_max = @min(r.u32_max, signed_max);
+            if (r.u32_min > r.u32_max) return .{};
             r.nonneg = r.u32_max <= signed_max;
             r.known_zero |= ~(@as(u64, max32) >> @clz(r.u32_max));
         } else if (ty == .i64) {
@@ -98,7 +102,7 @@ const Rel = enum {
     }
 };
 
-const Predicate = struct { local: u32, ty: Ty, rel: Rel, c: u64 };
+const Predicate = struct { local: u32, ty: Ty, rel: Rel, c: u64 = 0, other: ?u32 = null };
 const Value = struct {
     fact: Fact = .{},
     local: ?u32 = null,
@@ -110,11 +114,45 @@ fn pop(stack: *Stack) Value {
     return stack.pop() orelse .{};
 }
 
+// Intersect the unsigned intervals implied by an ordered pair. A signed
+// ordering gives the same bounds when both operands are nonnegative.
+fn refinePair(lo: *Fact, hi: *Fact, strict: bool) void {
+    const delta: u32 = @intFromBool(strict);
+    lo.u32_max = @min(lo.u32_max, hi.u32_max -| delta);
+    hi.u32_min = @max(hi.u32_min, lo.u32_min +| delta);
+    lo.* = lo.normalize(.i32);
+    hi.* = hi.normalize(.i32);
+}
+
 fn refine(locals: []Fact, cond: Value, yes: bool) void {
     const p = cond.pred orelse return;
     if (p.local >= locals.len) return;
     const r = if (yes) p.rel else p.rel.inverse();
     const f = &locals[p.local];
+    if (p.other) |other| {
+        if (p.ty != .i32 or other == p.local) return;
+        const g = &locals[other];
+        if (r == .lt_s or r == .le_s) g.nonneg = g.nonneg or f.nonneg;
+        if (r == .gt_s or r == .ge_s) f.nonneg = f.nonneg or g.nonneg;
+        switch (r) {
+            .lt_u, .le_u => refinePair(f, g, r == .lt_u),
+            .gt_u, .ge_u => refinePair(g, f, r == .gt_u),
+            .lt_s, .le_s => if (f.nonneg and g.nonneg) refinePair(f, g, r == .lt_s),
+            .gt_s, .ge_s => if (f.nonneg and g.nonneg) refinePair(g, f, r == .gt_s),
+            .eq => {
+                const lower = @max(f.u32_min, g.u32_min);
+                const upper = @min(f.u32_max, g.u32_max);
+                f.u32_min = lower;
+                g.u32_min = lower;
+                f.u32_max = upper;
+                g.u32_max = upper;
+                f.* = f.normalize(.i32);
+                g.* = g.normalize(.i32);
+            },
+            .ne => {},
+        }
+        return;
+    }
     if (r == .eq) {
         f.* = Fact.constant(p.ty, p.c);
         return;
@@ -131,6 +169,14 @@ fn refine(locals: []Fact, cond: Value, yes: bool) void {
             .le_s => if (f.nonneg and c >= 0) n else max32,
             else => max32,
         };
+        const lower: u32 = switch (r) {
+            .gt_u => n +| 1,
+            .ge_u => n,
+            .gt_s => if (c >= 0) n +| 1 else 0,
+            .ge_s => if (c >= 0) n else 0,
+            else => 0,
+        };
+        f.u32_min = @max(f.u32_min, lower);
         f.u32_max = @min(f.u32_max, limit);
     } else if ((r == .lt_u or r == .le_u) and p.c <= signed_max) {
         f.nonneg = true;
@@ -154,6 +200,7 @@ fn merge(dst: []Fact, incoming: []const Fact, widen: bool) bool {
     for (dst, incoming) |*old, new| {
         var joined = old.meet(new);
         if (widen and joined.u32_max > old.u32_max) joined.u32_max = if (joined.nonneg) signed_max else max32;
+        if (widen and joined.u32_min < old.u32_min) joined.u32_min = 0;
         changed = changed or !std.meta.eql(old.*, joined);
         old.* = joined;
     }
@@ -298,9 +345,12 @@ const Pass = struct {
                     const c = pop(stack);
                     if (c.fact.const_val == null or c.fact.const_val.? != 0) {
                         const saved = if (c.pred) |q| locals[q.local] else Fact{};
+                        const other = if (c.pred) |q| q.other else null;
+                        const saved_other = if (other) |i| locals[i] else Fact{};
                         refine(locals, c, true);
                         try p.branch(d, locals, stack.*);
                         if (c.pred) |q| locals[q.local] = saved;
+                        if (other) |i| locals[i] = saved_other;
                     }
                     if (c.fact.const_val != null and c.fact.const_val.? != 0) return false;
                     refine(locals, c, false);
@@ -324,7 +374,7 @@ const Pass = struct {
                     if (i < locals.len) locals[i] = v.fact;
                     for (stack.items) |*old| {
                         if (old.local == i) old.local = null;
-                        if (old.pred != null and old.pred.?.local == i) old.pred = null;
+                        if (old.pred != null and (old.pred.?.local == i or old.pred.?.other == i)) old.pred = null;
                     }
                     if (ins == .local_set) continue;
                     break :blk .{ .fact = v.fact, .local = if (i < locals.len) i else null };
@@ -484,7 +534,15 @@ fn binary(comptime ty: Ty, comptime op: Op, a: Fact, b: Fact) Fact {
             const bound: u64 = if (op == .add) @as(u64, a.u32_max) + b.u32_max else @as(u64, a.u32_max) * b.u32_max;
             if (bound <= signed_max) f.u32_max = @intCast(bound);
         },
+        .sub => if (ty == .i32 and a.u32_min >= b.u32_max) {
+            f.u32_min = a.u32_min - b.u32_max;
+            f.u32_max = a.u32_max - b.u32_min;
+        },
         .shl => if (k) |s| {
+            if (ty == .i32 and a.u32_max <= max32 >> s) {
+                f.u32_max = a.u32_max << s;
+                f.u32_min = a.u32_min << s;
+            }
             f.known_zero = ~(~zeros << s);
         },
         .shr_u => {
@@ -558,6 +616,8 @@ fn numeric(comptime name: []const u8, stack: *Stack) Value {
             pred = .{ .local = a.local.?, .ty = ty, .rel = r, .c = b.fact.const_val.? };
         } else if (b.local != null and a.fact.const_val != null) {
             pred = .{ .local = b.local.?, .ty = ty, .rel = r.swap(), .c = a.fact.const_val.? };
+        } else if (a.local != null and b.local != null) {
+            pred = .{ .local = a.local.?, .ty = ty, .rel = r, .other = b.local };
         }
         return .{ .fact = Fact.bound(1), .pred = pred };
     }
