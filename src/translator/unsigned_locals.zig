@@ -107,7 +107,7 @@ fn Walk(comptime P: type) type {
         const Self = @This();
         const V = P.Value;
         const Stack = std.ArrayList(V);
-        t: *const tr.Translator,
+        t: *tr.Translator,
         pass: *P,
         max_weight: i64 = 4096,
         labels: std.ArrayList([]V) = .empty,
@@ -138,7 +138,7 @@ fn Walk(comptime P: type) type {
                 if (P == Model) p.site = site;
                 const value: V = switch (op) {
                     .nop, .data_drop => continue,
-                    .unreachable_ => return,
+                    .throw_, .throw_ref, .rethrow, .unreachable_ => return,
                     .br, .br_if => |d| {
                         if (op == .br_if) _ = pop(&s);
                         try m.branch(d, &s, w);
@@ -155,10 +155,11 @@ fn Walk(comptime P: type) type {
                         try m.carry(m.labels.items[0], &s, w);
                         return;
                     },
-                    .block, .loop, .if_ => {
+                    .block, .loop, .if_, .try_, .try_table => {
                         const bt = switch (op) {
                             .block, .loop => |b| b.bt,
                             .if_ => |b| b.bt,
+                            .try_, .try_table => |b| b.bt,
                             else => unreachable,
                         };
                         const n = switch (bt) {
@@ -184,6 +185,22 @@ fn Walk(comptime P: type) type {
                                 try m.scan(b.else_body orelse &.{}, params, outs, w, false);
                             },
                             .block => |b| try m.scan(b.body, params, outs, w, false),
+                            .try_, .try_table => |b| {
+                                try m.scan(b.body, params, outs, w, false);
+                                for (b.catches) |c| {
+                                    const payload = if (c.tag) |tag| try m.t.tagParams(tag) else &.{};
+                                    const values = try a.alloc(V, payload.len + @intFromBool(c.with_ref));
+                                    defer a.free(values);
+                                    @memset(values, if (P == HandleFlow) true else P.unknown);
+                                    switch (c.target) {
+                                        .body => |handler| try m.scan(handler, values, outs, w, false),
+                                        .label => |d| if (d < m.labels.items.len) {
+                                            const dst = m.labels.items[m.labels.items.len - 1 - d];
+                                            if (dst.len == values.len) for (dst, values) |*to, v| try p.join(to, v, w);
+                                        },
+                                    }
+                                }
+                            },
                             .loop => |b| {
                                 if (P == Model) try p.enterLoop(b.body, w);
                                 defer {

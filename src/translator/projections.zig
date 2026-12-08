@@ -17,6 +17,10 @@ const Local = struct {
 
 fn count(body: []const I, ls: []Local, weight: u64) void {
     for (body, 0..) |ins, i| switch (ins) {
+        .try_, .try_table => |b| {
+            count(b.body, ls, weight);
+            for (b.catches) |c| if (c.target == .body) count(c.target.body, ls, weight);
+        },
         .block => |b| count(b.body, ls, weight),
         .loop => |b| count(b.body, ls, @min(256, weight * 4)),
         .if_ => |b| {
@@ -41,6 +45,14 @@ fn rewrite(a: A, body: []const I, ls: []const Local) A.Error![]const I {
     while (i < body.len) : (i += 1) {
         var op = body[i];
         switch (op) {
+            .try_, .try_table => |*b| {
+                b.body = try rewrite(a, b.body, ls);
+                const catches = try a.dupe(wasm.instruction.Catch, b.catches);
+                for (catches) |*c| if (c.target == .body) {
+                    c.target.body = try rewrite(a, c.target.body, ls);
+                };
+                b.catches = catches;
+            },
             .block, .loop => |*b| b.body = try rewrite(a, b.body, ls),
             .if_ => |*b| {
                 b.then_body = try rewrite(a, b.then_body, ls);

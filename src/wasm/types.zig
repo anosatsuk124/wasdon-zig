@@ -27,8 +27,16 @@ pub const ValType = enum(u8) {
     funcref = 0x70,
     externref = 0x6F,
 
+    exnref = 0x69,
+    /// (ref exn), encoded as 0x64 followed by the exn heap type.
+    exnref_nonnull = 0x64,
+
+    pub fn accepts(expected: ValType, actual: ValType) bool {
+        return expected == actual or (expected == .exnref and actual == .exnref_nonnull);
+    }
+
     pub fn isRef(self: ValType) bool {
-        return self == .funcref or self == .externref;
+        return self == .funcref or self == .externref or self == .exnref or self == .exnref_nonnull;
     }
 
     pub fn isNum(self: ValType) bool {
@@ -46,6 +54,11 @@ pub fn decodeValType(r: *Reader) errors.ParseError!ValType {
         0x7B => .v128,
         0x70 => .funcref,
         0x6F => .externref,
+        0x69 => .exnref,
+        0x63, 0x64 => if (try r.readByte() == 0x69)
+            (if (b == 0x63) ValType.exnref else ValType.exnref_nonnull)
+        else
+            error.InvalidValType,
         else => error.InvalidValType,
     };
 }
@@ -99,6 +112,7 @@ pub fn decodeMemType(r: *Reader) errors.ParseError!MemType {
 pub const RefType = enum(u8) {
     funcref = 0x70,
     externref = 0x6F,
+    exnref = 0x69,
 
     pub fn valType(self: RefType) ValType {
         return @enumFromInt(@intFromEnum(self));
@@ -109,6 +123,7 @@ pub const ElemType = RefType;
 
 pub fn decodeRefType(r: *Reader) errors.ParseError!RefType {
     return switch (try r.readByte()) {
+        0x69 => .exnref,
         0x70 => .funcref,
         0x6F => .externref,
         else => error.InvalidElemType,
@@ -175,7 +190,7 @@ pub fn decodeBlockType(r: *Reader) errors.ParseError!BlockType {
         return .empty;
     }
     switch (first) {
-        0x7F, 0x7E, 0x7D, 0x7C, 0x7B, 0x70, 0x6F => {
+        0x7F, 0x7E, 0x7D, 0x7C, 0x7B, 0x69, 0x63, 0x64, 0x70, 0x6F => {
             const vt = try decodeValType(r);
             return .{ .value = vt };
         },

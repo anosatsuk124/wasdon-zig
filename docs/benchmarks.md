@@ -1759,6 +1759,22 @@ The SIMD loop makes four iterations. Unpacking the lanes and checking the
 vector memory ranges account for the higher instruction count. The
 [SIMD specification](spec_simd.md) describes the lowering and conformance cases.
 
+## Exception handling
+
+Compared with `7c49c37`, all 13 default examples and all 14 standard benchmarks
+had identical Udon heap slots, code bytes, static instructions and externs,
+and executed instructions and externs. Both revisions used Zig 0.16.0 and
+`zig build stats -Doptimize=ReleaseFast -- --suite all` with default optimizations.
+
+| Example | Heap slots before / after | Code bytes before / after | Executed instructions before / after | Executed externs before / after |
+|---|---:|---:|---:|---:|
+| `bench-zig` | 945 / 945 | 98,056 / 98,056 | 1,109,314 / 1,109,314 | 148,750 / 148,750 |
+| `wasi-hello` | 1,552 / 1,552 | 261,500 / 261,500 | 41,421 / 41,421 | 7,541 / 7,541 |
+
+A normally returning call to a potentially throwing function executes two
+additional instructions and zero additional externs for the exception check.
+The caller performs the check after restoring its recursion frame.
+
 ## How the numbers are produced
 
 ```sh

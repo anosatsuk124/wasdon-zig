@@ -37,6 +37,10 @@ pub const Census = struct {
     /// Deepest nesting of blocks in any function.
     max_block_depth: u32 = 0,
     calls: u64 = 0,
+    tags: usize = 0,
+    try_blocks: u64 = 0,
+    try_tables: u64 = 0,
+    throws: u64 = 0,
     indirect_calls: u64 = 0,
     memory_accesses: u64 = 0,
     simd_instructions: u64 = 0,
@@ -101,7 +105,7 @@ pub fn boundByMetaField(fields: []const wasm.udon_meta.Field, imp: wasm.module.I
 }
 
 pub fn census(arena: std.mem.Allocator, mod: wasm.Module, meta: ?wasm.UdonMeta) !Census {
-    var c: Census = .{ .functions = mod.codes.len, .globals = mod.globals.len, .exports = mod.exports.len };
+    var c: Census = .{ .functions = mod.codes.len, .globals = mod.globals.len, .exports = mod.exports.len, .tags = mod.tags.len };
 
     var func_types: std.ArrayList(u32) = .empty;
     for (mod.imports) |imp| switch (imp.desc) {
@@ -146,6 +150,10 @@ pub fn census(arena: std.mem.Allocator, mod: wasm.Module, meta: ?wasm.UdonMeta) 
             c.table_size += t.limits.min;
             try c.imports.append(arena, .{ .module = imp.module, .name = imp.name, .kind = "table", .status = .non_func });
         },
+        .tag => {
+            c.tags += 1;
+            try c.imports.append(arena, .{ .module = imp.module, .name = imp.name, .kind = "tag", .status = .non_func });
+        },
         .global => {
             try c.imports.append(arena, .{ .module = imp.module, .name = imp.name, .kind = "global", .status = .non_func });
         },
@@ -185,6 +193,12 @@ fn walk(c: *Census, mod: wasm.Module, body: []const Instruction, depth: u32) voi
                 multiValue(c, mod, b.bt);
                 walk(c, mod, b.body, depth + 1);
             },
+            .try_, .try_table => |b| {
+                multiValue(c, mod, b.bt);
+                if (ins == .try_) c.try_blocks += 1 else c.try_tables += 1;
+                walk(c, mod, b.body, depth + 1);
+                for (b.catches) |handler| if (handler.target == .body) walk(c, mod, handler.target.body, depth + 1);
+            },
             .if_ => |b| {
                 multiValue(c, mod, b.bt);
                 walk(c, mod, b.then_body, depth + 1);
@@ -194,6 +208,7 @@ fn walk(c: *Census, mod: wasm.Module, body: []const Instruction, depth: u32) voi
             .call_indirect, .return_call_indirect => c.indirect_calls += 1,
             .ref_func, .ref_is_null, .ref_null => c.reference_operations += 1,
             .table_get, .table_set, .table_fill, .table_copy, .table_init, .table_grow, .table_size, .elem_drop => c.table_operations += 1,
+            .throw_, .rethrow, .throw_ref => c.throws += 1,
             .memory_init => c.memory_init += 1,
             .data_drop => c.data_drop += 1,
             .simd => |s| {
@@ -208,8 +223,7 @@ fn walk(c: *Census, mod: wasm.Module, body: []const Instruction, depth: u32) voi
     }
 }
 
-/// A block type that names a function type takes parameters or returns
-/// several values.
+/// Count block signatures with parameters or multiple results.
 fn multiValue(c: *Census, mod: wasm.Module, bt: wasm.types.BlockType) void {
     switch (bt) {
         .type_index => |i| if (i < mod.types_.len) {
@@ -254,6 +268,14 @@ pub fn reportJson(c: *const Census, w: *std.Io.Writer) !void {
     try json.write(c.instructions);
     try json.objectField("maxBlockDepth");
     try json.write(c.max_block_depth);
+    try json.objectField("exceptionTags");
+    try json.write(c.tags);
+    try json.objectField("legacyTryBlocks");
+    try json.write(c.try_blocks);
+    try json.objectField("tryTables");
+    try json.write(c.try_tables);
+    try json.objectField("throwInstructions");
+    try json.write(c.throws);
     try json.objectField("calls");
     try json.write(c.calls);
     try json.objectField("indirectCalls");
@@ -348,6 +370,8 @@ pub fn report(c: *const Census, w: *std.Io.Writer) !void {
     try w.print("calls                {d} direct, {d} indirect\n", .{ c.calls, c.indirect_calls });
     try w.print("tables               {d} ({d} initial slots, {d} table operations)\n", .{ c.tables, c.table_size, c.table_operations });
     if (c.simd_instructions > 0) try w.print("SIMD instructions    {d}\n", .{c.simd_instructions});
+    if (c.tags != 0 or c.try_blocks != 0 or c.try_tables != 0 or c.throws != 0)
+        try w.print("exceptions           {d} tags, {d} legacy try blocks, {d} try tables, {d} throws\n", .{ c.tags, c.try_blocks, c.try_tables, c.throws });
     try w.print("memory accesses      {d}\n", .{c.memory_accesses});
     if (c.memory) |m| {
         try w.print("memory               {d} pages initially", .{m.min});

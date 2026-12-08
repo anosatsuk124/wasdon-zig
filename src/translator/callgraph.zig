@@ -45,6 +45,8 @@ pub const Info = struct {
     /// SCC id of canonical signature `s`'s hub node, or `no_scc` when the
     /// hub is not on a cycle with any function.
     sig_scc: []u32,
+    /// Throw reachability per graph node: functions followed by signature hubs.
+    can_throw: []bool,
 
     pub fn deinit(self: *Info, gpa: std.mem.Allocator) void {
         gpa.free(self.scc);
@@ -57,6 +59,7 @@ pub const Info = struct {
         gpa.free(self.sig_funcs);
         gpa.free(self.canonical_type);
         gpa.free(self.sig_scc);
+        gpa.free(self.can_throw);
     }
 
     pub fn directCallees(self: *const Info, f: u32) []const u32 {
@@ -69,6 +72,10 @@ pub const Info = struct {
 
     pub fn sigFuncs(self: *const Info, sig: u32) []const u32 {
         return self.sig_funcs[self.sig_first[sig]..self.sig_first[sig + 1]];
+    }
+
+    pub fn indirectCanThrow(self: *const Info, type_index: u32) bool {
+        return type_index < self.canonical_type.len and self.can_throw[self.scc.len + self.canonical_type[type_index]];
     }
 
     /// A direct call from `caller` to `callee` can re-enter `caller` before
@@ -109,11 +116,20 @@ const Builder = struct {
     sig_has_funcs: []const bool,
     seen_sig_gen: []u32,
     gen: u32 = 0,
+    throws: bool = false,
     direct_edges: std.ArrayList(u32) = .empty,
     indirect_sigs: std.ArrayList(u32) = .empty,
 
     fn collect(self: *Builder, body: []const Instruction) !void {
         for (body) |ins| switch (ins) {
+            .throw_, .rethrow, .throw_ref => {
+                self.throws = true;
+                break;
+            },
+            .try_, .try_table => |b| {
+                try self.collect(b.body);
+                for (b.catches) |c| if (c.target == .body) try self.collect(c.target.body);
+            },
             .unreachable_, .return_, .br, .br_table => break,
             .call, .return_call => |f| {
                 try self.direct_edges.append(self.gpa, f);
@@ -236,9 +252,15 @@ pub fn analyze(gpa: std.mem.Allocator, mod: wasm.Module, num_imported: u32, tabl
     const indirect_first = try gpa.alloc(u32, n + 1);
     errdefer gpa.free(indirect_first);
     @memset(indirect_first[0 .. num_imported + 1], 0);
+    const total = n + n_sigs;
+    const can_throw = try gpa.alloc(bool, total);
+    errdefer gpa.free(can_throw);
+    @memset(can_throw, false);
     for (mod.codes, 0..) |code, i| {
         b.gen += 1;
+        b.throws = false;
         try b.collect(code.body);
+        can_throw[num_imported + i] = b.throws;
         direct_first[num_imported + i + 1] = @intCast(b.direct_edges.items.len);
         indirect_first[num_imported + i + 1] = @intCast(b.indirect_sigs.items.len);
     }
@@ -268,6 +290,7 @@ pub fn analyze(gpa: std.mem.Allocator, mod: wasm.Module, num_imported: u32, tabl
         .sig_funcs = sig_funcs,
         .canonical_type = canonical_type,
         .sig_scc = sig_scc,
+        .can_throw = can_throw,
     };
 
     for (0..n) |f| {
@@ -279,7 +302,6 @@ pub fn analyze(gpa: std.mem.Allocator, mod: wasm.Module, num_imported: u32, tabl
 
     // Tarjan's algorithm over n function nodes + n_sigs hub nodes with an
     // explicit work stack.
-    const total: u32 = n + n_sigs;
     const unvisited = std.math.maxInt(u32);
     const index = try gpa.alloc(u32, total);
     defer gpa.free(index);
@@ -307,6 +329,8 @@ pub fn analyze(gpa: std.mem.Allocator, mod: wasm.Module, num_imported: u32, tabl
         const rv: u32 = @intCast(root);
         const start_pos = if (rv < n) direct_first[rv] else sig_first[rv - n];
         try work.append(gpa, .{ .v = rv, .pos = start_pos, .phase = 0 });
+        // Tarjan finishes callees before their callers. Fold throws up the
+        // DFS tree and publish one answer to every member of a cycle.
         while (work.items.len != 0) {
             const top = &work.items[work.items.len - 1];
             const v = top.v;
@@ -344,6 +368,8 @@ pub fn analyze(gpa: std.mem.Allocator, mod: wasm.Module, num_imported: u32, tabl
                 }
             }
             if (next_neighbor) |w| {
+                if (w >= total) continue;
+                can_throw[v] = can_throw[v] or can_throw[w];
                 if (index[w] == unvisited) {
                     const w_start = if (w < n) direct_first[w] else sig_first[w - n];
                     try work.append(gpa, .{ .v = w, .pos = w_start, .phase = 0 });
@@ -362,6 +388,7 @@ pub fn analyze(gpa: std.mem.Allocator, mod: wasm.Module, num_imported: u32, tabl
                 while (true) {
                     const w = stack.pop().?;
                     on_stack[w] = false;
+                    can_throw[w] = can_throw[v];
                     if (w < n) {
                         info.scc[w] = comp_id;
                         if (cyclic) info.recursive[w] = true;
@@ -375,6 +402,7 @@ pub fn analyze(gpa: std.mem.Allocator, mod: wasm.Module, num_imported: u32, tabl
             _ = work.pop();
             if (work.items.len != 0) {
                 const parent = work.items[work.items.len - 1].v;
+                can_throw[parent] = can_throw[parent] or can_throw[v];
                 low[parent] = @min(low[parent], low[v]);
             }
         }

@@ -103,6 +103,12 @@ fn count(body: []const I) u32 {
     var n: u32 = @intCast(body.len);
     for (body) |ins| switch (ins) {
         .block, .loop => |b| n += count(b.body),
+        .try_, .try_table => |b| {
+            n += count(b.body);
+            for (b.catches) |c| if (c.target == .body) {
+                n += count(c.target.body);
+            };
+        },
         .if_ => |b| n += count(b.then_body) + if (b.else_body) |e| count(e) else 0,
         else => {},
     };

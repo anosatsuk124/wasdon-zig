@@ -32,7 +32,7 @@ fn signatures(comptime scalar: []const u8) ArrayOps {
 pub fn ops(ty: Ref) ArrayOps {
     return switch (ty) {
         .funcref => signatures("SystemUInt32"),
-        .externref => signatures("SystemObject"),
+        .exnref, .externref => signatures("SystemObject"),
     };
 }
 
@@ -92,7 +92,7 @@ pub fn segment(t: *T, i: u32) E!Sym {
 }
 
 pub fn empty(t: *T, ty: Ref) E!Sym {
-    const slot = &t.empty_elems[@intFromBool(ty == .externref)];
+    const slot = t.empty_elems.getPtr(ty);
     if (slot.* == null) slot.* = try t.a.declare(.{ .name = try t.name("__empty_{t}", .{ty}), .type_name = ops(ty).array });
     return slot.*.?;
 }
@@ -187,9 +187,9 @@ pub fn initialize(t: *T) E!void {
     }
     // One typed empty array per kind can clear all active segment scratch
     // and back every dropped segment of that kind.
-    for ([_]Ref{ .funcref, .externref }) |ty| {
+    for ([_]Ref{ .funcref, .externref, .exnref }) |ty| {
         if (scratch.get(ty) != null) _ = try empty(t, ty);
-        if (t.empty_elems[@intFromBool(ty == .externref)]) |s| {
+        if (t.empty_elems.get(ty)) |s| {
             try t.a.call(ops(ty).ctor, &.{ zero, s });
             if (scratch.get(ty)) |tmp| try t.a.copy(s, tmp);
         }
