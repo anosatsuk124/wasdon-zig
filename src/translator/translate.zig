@@ -99,6 +99,8 @@ pub const Disable = struct {
     frame_constants: bool = false,
     /// Keep every re-entrant spill column as an object array.
     typed_frames: bool = false,
+    /// Spill overlapping slots independently at consecutive calls.
+    frame_coalescing: bool = false,
     /// Keep constant-index calls through private function tables indirect.
     direct_table_calls: bool = false,
     /// Retain full-width producers and sign-extension around wrapped values.
@@ -234,13 +236,16 @@ pub const Func = struct {
     bool_locals: []bool = &.{},
     byte_locals: []bool = &.{},
     unsigned: []bool = &.{},
+    parameter_facts: ?[]@import("dataflow.zig").Fact = null,
+    unsigned_return: ?Sym = null,
+    unsigned_ops: std.AutoHashMapUnmanaged(*const Instruction, bool) = .empty,
     shadow_start: usize = 0,
     shadow_end: usize = 0,
     trampoline: Label = 0,
     dispatch_id: ?u32 = null,
 };
 
-pub const Global = struct { sym: Sym, ty: ValType, constant: ?u64 = null };
+pub const Global = struct { sym: Sym, ty: ValType, constant: ?u64 = null, aligned_zero: u32 = 0 };
 
 /// An Udon variable WASM code reads or writes through function imports
 /// (`__udon_meta.fields[*].source.kind = "import"`).
@@ -498,6 +503,8 @@ pub const Translator = struct {
                 if (!disable.narrowing and before.ptr != code.body.ptr)
                     code.* = try @import("narrow.zig").optimize(a, code.*, params.len, true, false, false);
             }
+            if (!disable.unsigned_locals)
+                code.* = try @import("liveness.zig").splitWordRanges(a, self.gpa, code.*, params.len, f.shadow_start);
         }
     }
 
@@ -698,23 +705,8 @@ pub const Translator = struct {
             self.dispatch_expected = try self.a.declare(.{ .name = "__ind_type", .type_name = "SystemInt32", .init = .{ .int32 = 0 } });
     }
 
-    // A managed reference can travel untouched through a Wasm i32, a
-    // global, or another function. Reinterpreting it in a numeric array
-    // at a copy boundary would change the host ABI.
-    fn hasHandleResults(self: *const Translator) bool {
-        for (self.funcs[0..self.num_imported_funcs], 0..) |f, i| {
-            if (f.ty.results.len == 0 or f.ty.results[0] != .i32) continue;
-            if (self.field_access.get(@intCast(i))) |field| {
-                if (nodes.AbiType.of(field.type_name) == .handle) return true;
-            } else if (nodes.parseSignature(f.import.?.name)) |sig| {
-                if (sig.returnsValue() and nodes.AbiType.of(sig.ret) == .handle) return true;
-            }
-        }
-        return false;
-    }
-
     fn planFunctions(self: *Translator) Error!void {
-        const handles = self.hasHandleResults();
+        const unsigned = @import("unsigned_locals.zig");
         const a = self.arena();
         for (self.funcs, 0..) |*f, i| {
             if (f.import != null or !f.reachable) continue;
@@ -733,11 +725,12 @@ pub const Translator = struct {
             if (self.options.disable.bool_locals) @memset(f.bool_locals, false);
             f.byte_locals = try @import("liveness.zig").byteLocals(a, f.ty.params.len, f.local_types, code.body);
             if (self.options.disable.byte_operators or self.options.disable.pending_loads) @memset(f.byte_locals, false);
-            f.unsigned = if (self.options.disable.unsigned_locals) blk: {
-                const disabled = try a.alloc(bool, n_locals);
-                @memset(disabled, false);
-                break :blk disabled;
-            } else try @import("unsigned_locals.zig").select(a, f.ty.params.len, f.local_types, code.body, handles, f.bool_locals, f.byte_locals);
+            f.unsigned = try a.alloc(bool, n_locals);
+            @memset(f.unsigned, false);
+        }
+        if (!self.options.disable.unsigned_locals or !self.options.disable.dataflow) try unsigned.select(self);
+        for (self.funcs, 0..) |*f, i| {
+            if (f.import != null or !f.reachable) continue;
             for (f.locals, f.local_types, f.bool_locals, f.byte_locals, 0..) |*s, ty, is_bool, is_byte, li| {
                 const repr = if (is_bool) "SystemBoolean" else if (is_byte) "SystemByte" else if (f.unsigned[li]) uintType(ty) else udonType(ty);
                 s.* = try self.a.declare(.{

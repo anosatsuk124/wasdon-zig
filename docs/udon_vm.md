@@ -177,7 +177,7 @@ on. Three facilities narrow it down:
 - **Switching optimizations off.** `wasdon-zig translate in.wasm --without
   derived,pending_loads` disables the named lowering optimizations
   (`translate.Disable`: `unsigned_locals`, `dataflow`, `direct_jump_tables`,
-  `extern_fusions`, `store_coalescing`, `shared_temps`, `frame_constants`, `typed_frames`,
+  `extern_fusions`, `store_coalescing`, `shared_temps`, `frame_constants`, `frame_coalescing`, `typed_frames`,
   `direct_table_calls`, `inlining`, `tail_rec`, `iv_strength_reduction`,
   `loop_unroll`, `narrowing`, `local_projections`, `projection_cse`,
   `boolean_ops`, `address_cse`, `scalar_addressing`, `induction`,
@@ -269,6 +269,10 @@ any exported event, and an opaque extern can re-enter a handler that reads a
 value before assigning it. Module globals, synchronized fields, exports and
 shared runtime state remain observable. The lowering marks slots from the
 shared temporary pool and the jumps used for guest calls and returns.
+The lowerer uses a dedicated address slot for indirect dispatch so a
+numeric `UInt32` temporary cannot feed a computed jump. Parked recursive
+frame values live in their array columns across a call. Two consecutive
+calls can reuse a column at the same depth when the caller preserves its value.
 Shared temporary values die at these transfers. A computed branch inside
 a function can still read its incoming temporary values. This distinction
 also applies to functions with several callers that park return addresses

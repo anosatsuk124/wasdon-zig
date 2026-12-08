@@ -15,6 +15,188 @@ const wasm = @import("wasm");
 const Instruction = wasm.Instruction;
 const Bits = std.DynamicBitSetUnmanaged;
 
+const ast = @import("wasm_pass.zig");
+
+// A single Wasm local can carry an address on one path and loaded word
+// data on another. Find disconnected live ranges of the loaded word so its
+// unsigned arithmetic can use a different slot from the address.
+const WordRanges = struct {
+    const none = std.math.maxInt(u32);
+    const Node = struct { parent: u32, sources: u2, unsigned_use: bool };
+    a: std.mem.Allocator,
+    local: u32,
+    nodes: std.ArrayList(Node) = .empty,
+    sites: std.AutoHashMapUnmanaged(*const Instruction, u32) = .empty,
+    labels: std.ArrayList(u32) = .empty,
+    headers: std.AutoHashMapUnmanaged(*const Instruction, u32) = .empty,
+
+    fn root(p: *WordRanges, start: u32) u32 {
+        var i = start;
+        while (p.nodes.items[i].parent != i) {
+            p.nodes.items[i].parent = p.nodes.items[p.nodes.items[i].parent].parent;
+            i = p.nodes.items[i].parent;
+        }
+        return i;
+    }
+    fn merge(p: *WordRanges, x: u32, y: u32) u32 {
+        if (x == none) return y;
+        if (y == none) return x;
+        const a = p.root(x);
+        const b = p.root(y);
+        if (a != b) {
+            p.nodes.items[b].parent = a;
+            p.nodes.items[a].sources |= p.nodes.items[b].sources;
+            p.nodes.items[a].unsigned_use = p.nodes.items[a].unsigned_use or p.nodes.items[b].unsigned_use;
+        }
+        return a;
+    }
+    fn target(p: *WordRanges, depth: u32) u32 {
+        return if (depth < p.labels.items.len) p.labels.items[p.labels.items.len - 1 - depth] else none;
+    }
+    fn loaded(body: []const Instruction, i: usize) bool {
+        return i > 0 and switch (body[i - 1]) {
+            .i32_load, .i64_load, .i32_load16_u, .i64_load16_u, .i64_load32_u => true,
+            else => false,
+        };
+    }
+    fn unsignedUse(body: []const Instruction, i: usize) bool {
+        if (i + 1 >= body.len) return false;
+        switch (body[i + 1]) {
+            .i32_lt_u, .i32_le_u, .i32_gt_u, .i32_ge_u, .i64_lt_u, .i64_le_u, .i64_gt_u, .i64_ge_u => return true,
+            else => {},
+        }
+        if (i + 2 >= body.len) return false;
+        switch (body[i + 1]) {
+            .i32_const, .i64_const, .local_get => {},
+            else => return false,
+        }
+        return switch (body[i + 2]) {
+            .i32_shr_u, .i64_shr_u, .i32_rotr, .i64_rotr, .i32_rotl, .i64_rotl, .i32_div_u, .i64_div_u, .i32_rem_u, .i64_rem_u, .i32_lt_u, .i32_le_u, .i32_gt_u, .i32_ge_u, .i64_lt_u, .i64_le_u, .i64_gt_u, .i64_ge_u => true,
+            else => false,
+        };
+    }
+    fn scan(p: *WordRanges, body: []const Instruction, out: u32) std.mem.Allocator.Error!u32 {
+        var live = out;
+        var i = body.len;
+        while (i > 0) {
+            i -= 1;
+            const site = &body[i];
+            switch (site.*) {
+                .local_get, .local_set, .local_tee => |l| if (l == p.local) {
+                    const id = try p.sites.getOrPut(p.a, site);
+                    if (!id.found_existing) {
+                        id.value_ptr.* = @intCast(p.nodes.items.len);
+                        try p.nodes.append(p.a, .{ .parent = id.value_ptr.*, .sources = if (site.* == .local_get) 0 else if (loaded(body, i)) 1 else 2, .unsigned_use = unsignedUse(body, i) });
+                    }
+                    live = p.merge(id.value_ptr.*, live);
+                    if (site.* != .local_get) live = none;
+                },
+                .br => |d| live = p.target(d),
+                .br_if => |d| live = p.merge(live, p.target(d)),
+                .br_table => |table| {
+                    live = p.target(table.default);
+                    for (table.labels) |d| live = p.merge(live, p.target(d));
+                },
+                .return_, .unreachable_ => live = none,
+                .if_ => |b| {
+                    try p.labels.append(p.a, live);
+                    const yes = try p.scan(b.then_body, live);
+                    const no = if (b.else_body) |e| try p.scan(e, live) else live;
+                    live = p.merge(yes, no);
+                    _ = p.labels.pop();
+                },
+                .block => |b| {
+                    try p.labels.append(p.a, live);
+                    live = try p.scan(b.body, live);
+                    _ = p.labels.pop();
+                },
+                .loop => |b| {
+                    const prev = p.headers.get(site) orelse none;
+                    try p.labels.append(p.a, prev);
+                    const entry = p.merge(prev, try p.scan(b.body, live));
+                    if (prev == none and entry != none) {
+                        try p.headers.put(p.a, site, entry);
+                        p.labels.items[p.labels.items.len - 1] = entry;
+                        _ = p.merge(entry, try p.scan(b.body, live));
+                    }
+                    _ = p.labels.pop();
+                    live = entry;
+                },
+                else => {},
+            }
+        }
+        return live;
+    }
+    fn candidates(body: []const Instruction, flags: []u3) void {
+        for (body, 0..) |op, i| switch (op) {
+            .local_get, .local_set, .local_tee => |l| if (l < flags.len) {
+                if (op != .local_get) flags[l] |= if (loaded(body, i)) @as(u3, 1) else 2;
+                if (unsignedUse(body, i)) flags[l] |= 4;
+            },
+            .block, .loop => |b| candidates(b.body, flags),
+            .if_ => |b| {
+                candidates(b.then_body, flags);
+                if (b.else_body) |e| candidates(e, flags);
+            },
+            else => {},
+        };
+    }
+};
+
+pub fn splitWordRanges(a: std.mem.Allocator, scratch: std.mem.Allocator, code: ast.Code, params: usize, original: usize) !ast.Code {
+    var arena = std.heap.ArenaAllocator.init(scratch);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const flags = try tmp.alloc(u3, original);
+    @memset(flags, 0);
+    WordRanges.candidates(code.body, flags);
+    const Rename = struct {
+        sites: std.AutoHashMapUnmanaged(*const Instruction, u32) = .empty,
+        pub fn visit(r: *@This(), alloc: std.mem.Allocator, site: ast.Site, op: Instruction, out: *ast.List) !bool {
+            const l = r.sites.get(&site.body[site.index]) orelse return false;
+            try out.append(alloc, switch (op) {
+                .local_get => .{ .local_get = l },
+                .local_set => .{ .local_set = l },
+                .local_tee => .{ .local_tee = l },
+                else => unreachable,
+            });
+            return true;
+        }
+    };
+    var rename: Rename = .{};
+    var locals: std.ArrayList(wasm.module.LocalGroup) = .empty;
+    var next: u32 = @intCast(ast.localCount(code, params));
+    var l: usize = params;
+    for (code.locals) |g| {
+        for (l..l + g.count) |k| {
+            if (k >= flags.len or flags[k] != 7 or (g.ty != .i32 and g.ty != .i64)) continue;
+            var p = WordRanges{ .a = tmp, .local = @intCast(k) };
+            const entry = try p.scan(code.body, WordRanges.none);
+            if (entry != WordRanges.none) p.nodes.items[p.root(entry)].sources |= 2;
+            const separate = for (p.nodes.items, 0..) |node, id| {
+                if (node.parent == id and (node.sources & 1 == 0 or !node.unsigned_use)) break true;
+            } else false;
+            if (!separate) continue;
+            var used = false;
+            var it = p.sites.iterator();
+            while (it.next()) |item| {
+                const node = p.nodes.items[p.root(item.value_ptr.*)];
+                if (node.sources & 1 != 0 and node.unsigned_use) {
+                    try rename.sites.put(tmp, item.key_ptr.*, next);
+                    used = true;
+                }
+            }
+            if (used) {
+                if (locals.items.len == 0) try locals.appendSlice(a, code.locals);
+                try locals.append(a, .{ .ty = g.ty, .count = 1 });
+                next += 1;
+            }
+        }
+        l += g.count;
+    }
+    return if (rename.sites.count() == 0) code else .{ .locals = locals.items, .body = try ast.rewrite(a, &rename, code.body, null) };
+}
+
 pub const Liveness = struct {
     /// Locals whose incoming value can be observed before their first write.
     entry: Bits = .{},
