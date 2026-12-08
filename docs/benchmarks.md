@@ -1429,6 +1429,131 @@ took a median **0.629 s** across seven runs after one warm-up on CPU 0 of an
 Intel Core i7-1270P (range 0.624–0.665 s). A separate seven-run sample on
 CPU 2 during concurrent builds had a median of 1.540 s.
 
+## Shadow-stack slots, loop expansion and recursive call sites
+
+Wave 5B adds scalar replacement for fixed shadow-stack slots, derived pointers for
+ordered and multi-exit loops, counter substitution across unrolled copies, and
+one level of self-recursion inlining. The reference builds use Zig 0.16.0,
+Rust 1.94.0 and the portable Int64 contract. The table divides the reference
+count by the Wave 5B count and weights each workload equally.
+
+| Reference | Workloads | Instructions | EXTERNs | Weighted cost | Code bytes | Heap slots |
+|---|---:|---:|---:|---:|---:|---:|
+| v0.3.2 | 27 | 1.1222× | 1.1194× | 1.1115× | 0.8414× | 1.0749× |
+| Wave 4 | 27 | 1.0196× | 1.0211× | 1.0189× | 0.9526× | 0.9666× |
+| v0.3.2 extended | 35 | 1.1019× | 1.0971× | 1.0917× | 0.8711× | 1.1036× |
+| Wave 4 extended | 35 | 1.0174× | 1.0177× | 1.0166× | 0.9500× | 0.9677× |
+
+The 35 rows use the archived Wasm guests and the UdonSharp assembly control.
+Running the Wave 4 translator at `f83f850` reproduced all 35 snapshot rows exactly.
+Against Wave 4, the geometric mean code size grew 5.3% and heap slots grew 3.3%.
+Instructions and EXTERNs below count the same events as [Combined Waves 1–4](#combined-waves-14).
+
+| Workload | v0.3.2 EXTERNs | Wave 4 EXTERNs | Wave 5B EXTERNs | Wave 4 → 5B instructions | Wave 4 → 5B weighted cost |
+|---|---:|---:|---:|---:|---:|
+| `wasm-bench` | 7,669 | 7,305 | 7,307 | 38,491 → 38,442 | 93,234 → 93,201 |
+| `udon-orbit` | 1,926 | 1,926 | 1,926 | 8,122 → 8,122 | 22,535 → 22,535 |
+| `pi` | 65,317 | 65,257 | 65,257 | 315,800 → 315,800 | 807,120 → 807,120 |
+| `mandelbrot` | 866,657 | 866,589 | 776,624 | 4,173,450 → 3,620,207 | 9,711,680 → 8,554,186 |
+| `image-codec` | 381,514 | 365,511 | 365,511 | 1,658,892 → 1,658,892 | 4,167,068 → 4,167,068 |
+| `ragdoll` | 2,471,337 | 2,331,359 | 2,319,371 | 10,047,080 → 9,999,128 | 28,229,880 → 28,110,000 |
+| `blockfall` | 122,347 | 107,385 | 98,783 | 511,454 → 475,686 | 1,331,546 → 1,243,210 |
+| `sort-bench-zig` | 652 | 652 | 652 | 3,472 → 3,472 | 8,267 → 8,267 |
+| `grid-bench` | 125,555 | 125,560 | 125,560 | 543,838 → 543,838 | 1,326,166 → 1,326,166 |
+| `julia-reference` | 620,767 | 584,463 | 550,167 | 2,517,341 → 2,372,873 | 6,169,132 → 5,806,179 |
+| `wasi-hello` | 9,618 | 9,618 | 9,618 | 50,207 → 49,830 | 114,257 → 113,880 |
+| `bench-usharp` | 686,199 | 686,199 | 686,199 | 3,656,398 → 3,656,398 | 8,863,942 → 8,863,942 |
+| `bench-zig` | 153,673 | 153,561 | 148,749 | 1,165,623 → 1,109,312 | 2,289,341 → 2,193,146 |
+| `wasm-bench-rs` | 7,826 | 7,623 | 7,587 | 39,049 → 39,423 | 99,329 → 99,701 |
+| `wasm-bench-alloc-rs` | 121,996 | 114,840 | 114,868 | 569,192 → 569,844 | 1,462,086 → 1,463,094 |
+| `udon-orbit-rs` | 1,628 | 1,626 | 1,626 | 6,916 → 6,916 | 18,626 → 18,626 |
+| `bench-rs` | 149,492 | 149,380 | 144,568 | 1,086,889 → 1,034,759 | 2,167,282 → 2,075,268 |
+| `sort-bench-rs` | 665 | 665 | 665 | 3,503 → 3,503 | 8,376 → 8,376 |
+| `grid-bench-rs` | 122,265 | 122,267 | 122,267 | 545,050 → 545,050 | 1,314,245 → 1,314,245 |
+| `bench-wasi-rs` | 94,575 | 94,273 | 92,941 | 560,702 → 537,198 | 1,196,175 → 1,161,471 |
+| `rhai-bench-rs` | 118,927,412 | 112,612,797 | 112,612,797 | 620,074,722 → 620,074,718 | 1,543,408,358 → 1,543,408,354 |
+| `bench-poly-matmul` | 64,609 | 53,601 | 53,585 | 235,071 → 222,770 | 618,953 → 602,477 |
+| `bench-poly-stencil` | 86,098 | 70,962 | 70,962 | 308,844 → 308,844 | 848,912 → 848,912 |
+| `bench-embench-crc32` | 165,895 | 112,647 | 112,647 | 452,655 → 452,655 | 1,138,808 → 1,138,808 |
+| `bench-embench-sha256` | 46,391 | 45,364 | 45,364 | 184,008 → 184,008 | 474,239 → 474,239 |
+| `bench-embench-fsm` | 119,239 | 101,410 | 101,410 | 534,614 → 534,614 | 1,256,541 → 1,256,541 |
+| `bench-coremark-list` | 24,084 | 22,406 | 22,595 | 118,953 → 119,595 | 289,318 → 291,157 |
+| `bench-algo-sort` | 152,390 | 107,602 | 106,717 | 518,876 → 518,489 | 1,411,664 → 1,407,018 |
+| `bench-algo-dijkstra` | 107,627 | 97,768 | 97,764 | 442,576 → 442,575 | 1,143,551 → 1,143,531 |
+| `bench-clbg-nbody` | 161,911 | 158,906 | 151,664 | 696,733 → 663,949 | 1,956,895 → 1,879,253 |
+| `bench-clbg-bintree` | 66,025 | 64,730 | 64,730 | 355,354 → 356,634 | 929,344 → 931,264 |
+| `bench-int64-mont` | 90,123 | 77,323 | 77,323 | 341,504 → 341,504 | 816,740 → 816,740 |
+| `bench-vm-dispatch` | 36,121 | 29,233 | 29,233 | 151,023 → 151,023 | 364,609 → 364,609 |
+| `bench-lz-codec` | 178,381 | 177,765 | 141,934 | 871,695 → 794,509 | 2,112,265 → 1,842,139 |
+| `bench-kmp-search` | 140,200 | 107,356 | 107,332 | 510,118 → 510,034 | 1,248,412 → 1,248,188 |
+
+The freshly compiled Rhai guest ran 620,078,416 instructions and 112,613,887 EXTERNs
+for a weighted cost of 1,543,417,194. Its Wasm code contains different hash constants.
+The archived Rhai guest used 10,034,588 code bytes and 47,677 heap slots
+after translation, up from 9,990,448 bytes and 47,577 slots at Wave 4.
+
+The SROA toggle gave identical executed counts on all 35 freshly built
+workloads. A 16-iteration read/increment/write loop over one i32 frame
+slot used 570 instructions and 128 EXTERNs with SROA disabled. Enabling
+SROA reduced those counts to 302 and 63, respectively, with loop unrolling
+disabled in both runs. In the benchmark guests, escapes, indexed accesses
+and possible alias writes restrict those savings.
+
+With the other passes enabled, recursion peeling alone changed the
+Zig `Fib` event from 507,715 to 486,433 instructions. For `Ack`,
+EXTERNs fell from 38,000 to 34,520 and indirect jumps from
+1,830 to 650. The `Tak` event kept the same executed counts.
+
+## Four-copy loop endpoints and disjoint memory windows
+
+The Wave 6B and Wave 5B (`cb45426`) measurements use the same archived
+Wasm guests and UdonSharp control. Across all 35 workloads, the geometric mean
+speedups were 1.0070× for executed instructions, 1.0038× for EXTERNs and
+1.0056× for weighted cost. Geometric mean code size and heap use increased
+by 1.2% and 1.3%, respectively. Counts below use the same events as the
+Wave 5B table.
+
+| Workload | Wave 4 instructions | Wave 5B instructions | Wave 6B instructions | Wave 5B EXTERNs | Wave 6B EXTERNs |
+|---|---:|---:|---:|---:|---:|
+| `bench-poly-stencil` | 308,844 | 308,844 | 275,404 | 70,962 | 65,154 |
+| `bench-poly-matmul` | 235,071 | 222,770 | 220,210 | 53,585 | 53,329 |
+| `mandelbrot` | 4,173,450 | 3,620,207 | 3,516,117 | 776,624 | 770,842 |
+| `julia-reference` | 2,517,341 | 2,372,873 | 2,322,116 | 550,167 | 539,587 |
+| `bench-lz-codec` | 871,695 | 794,509 | 794,509 | 141,934 | 141,934 |
+| `bench-coremark-list` | 118,953 | 119,595 | 118,316 | 22,595 | 22,336 |
+| `bench-clbg-bintree` | 355,354 | 356,634 | 355,354 | 64,730 | 64,730 |
+| `wasm-bench-rs` | 39,049 | 39,423 | 38,936 | 7,587 | 7,624 |
+| `wasm-bench-alloc-rs` | 569,192 | 569,844 | 569,030 | 114,868 | 114,828 |
+
+The stencil's four adjacent cells request 20 double loads in scalar order.
+Their disjoint version reads 14 distinct doubles. The second loop body and
+its range checks increase Udon code size from 5,880 to 8,812 bytes and
+heap use from 89 to 132 slots. In the three-load sliding-window test,
+eight iterations read 12 words with disjoint spans and 24 with overlap.
+Both out-of-bounds reads and writes preserve the scalar prefix in memory.
+
+The CoreMark list regression came from grouping a loop with an outward
+exit and repeatedly testing its remaining distance. The new group backedge
+uses one integer comparison. The binary-tree regression came from peeling
+a recursive body that reads several node fields. Charging for those loads
+restores the Wave 4 instruction and EXTERN counts. In both Rust benchmarks,
+two derived pointers each saved one addition and introduced one update.
+The allocator also traverses unknown-length chains in which each load
+supplies the next address. Keeping these traversals scalar brings its
+instruction and EXTERN counts below Wave 4. The Rust `wasm-bench-rs`
+scenario saves 487 instructions relative to Wave 5B and uses 37 more
+EXTERNs. The only matched workload with a higher instruction count is
+the Zig `wasm-bench` scenario, up eight instructions and two EXTERNs.
+
+Dijkstra's 3,104-byte shadow-stack frame has six fixed access shapes and
+ten other frame references, including a call that receives the frame
+address. Wave 5B left at least one frame reference unclassified in all
+nine recognized Rust allocator frames, 46 of 47 WASI frames, and 2,174 of
+2,178 Rhai frames. Bounded subscript analysis lets a scalar slot survive a
+disjoint indexed store. The SROA toggle gave the same executed counts on
+Dijkstra, `wasm-bench-alloc-rs`, `bench-wasi-rs` and the archived Rhai
+guest. On Rhai, enabling SROA added 356 code bytes and seven heap slots.
+
 ## How the numbers are produced
 
 ```sh

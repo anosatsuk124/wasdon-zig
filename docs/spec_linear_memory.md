@@ -158,6 +158,62 @@ with a dynamic base can guard the bulk operation and execute the original
 stores outside the proven range. Use `--without store_coalescing` to
 measure the individual stores.
 
+### Fixed shadow-stack slots
+
+The Wasm pass controlled by `--without sroa` recognizes a frame of 1 to
+65,536 bytes subtracted from a stack-pointer global and saved in a local.
+The local must keep that address through the function, and restoration must
+add the frame size back. The pass checks every use of the frame address.
+A full-width i32, i64, f32 or f64 slot qualifies when all accesses to its
+bytes agree on the address calculation, width and type. Overlapping slots
+and fixed ranges passed to `memory.fill` stay in memory. If the frame
+address escapes or participates in unclassified arithmetic, stores write
+through to memory. A matching read can still use a known local value until
+a possible alias writes to memory.
+
+A masked index or an unsigned 8- or 16-bit load can bound an array
+subscript. Constant additions and shifts can extend that bound when the
+index arithmetic fits in 32 bits. The pass includes the memory immediate
+and access width in the resulting byte range. For example, a byte store
+at `frame + (i & 7)` can touch offsets 0 through 7, so a four-byte slot at
+offset 12 can retain its cached value across the store. A mask of 15 makes
+that slot overlap and keeps it in memory.
+
+A successful access establishes the bounds of exactly that slot and
+initializes its Wasm local. The first read therefore sees bytes left by
+earlier calls. An unavoidable first access in a loop can establish the slot
+at loop entry. Conditional accesses keep their original execution path.
+Explicit address additions wrap at 32 bits, while the memory immediate
+retains its unsigned, nonwrapping addition.
+
+Subsequent reads use the local. Stores can update it through internal
+branches and backedges. Before a possible trap, an access through an
+unknown address, a call, or a return can observe those bytes, pending
+writes reach linear memory. An unknown write invalidates cached values.
+This also preserves accesses by callees that obtain the frame address from
+the stack-pointer global. A trap exposes the stack-pointer value at the
+faulting instruction.
+
+### Repeated loads in a four-copy loop
+
+A straight-line loop over private linear memory can read overlapping
+windows through one advancing pointer and store through another.
+The translator traces explicit i32 displacements, local assignments,
+memory immediates and access widths. It emits two loop bodies when the
+four copies have at least two redundant loads and at most 32 distinct
+typed loads. Different load types and signed extensions retain separate
+values.
+
+The preheader computes half-open byte intervals for the entire grouped
+run, including all four copies of its last group. It checks the lower
+bound of the explicit i32 address before the memory immediate is added.
+Both high endpoints must fit within `memory.size * 65536`, and one
+interval must end at or before the other begins. Widened arithmetic represents a 4 GiB exclusive endpoint
+exactly. In the disjoint version, each unique load runs once per group
+before its stores. Overlapping or out-of-bounds spans execute the copies
+in scalar memory order. A trap therefore exposes the stores completed
+before the faulting access. Shared memories keep the original loads.
+
 ## 5. Effective address
 
 `a = base + memarg.offset` in unsigned 33-bit arithmetic, as WebAssembly

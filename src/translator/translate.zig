@@ -89,6 +89,10 @@ pub const Disable = struct {
     inlining: bool = false,
     /// Keep direct self calls in tail position.
     tail_rec: bool = false,
+    /// Keep direct recursive calls at each level.
+    recursion_peel: bool = false,
+    /// Keep fixed shadow-stack slots in linear memory.
+    sroa: bool = false,
     /// Keep affine expressions in their original induction variable.
     iv_strength_reduction: bool = false,
     /// Test the counted-loop latch on every iteration.
@@ -448,17 +452,25 @@ pub const Translator = struct {
         const inliner = @import("inline.zig");
         var codes = try a.dupe(wasm.module.Code, self.mod.codes);
         self.mod.codes = codes;
+        if (!disable.sroa) for (codes, self.funcs[self.num_imported_funcs..]) |*code, f| {
+            if (f.reachable) code.* = try @import("sroa.zig").optimize(a, code.*, f.ty.params.len);
+        };
+        const tail_converted = try a.alloc(bool, codes.len);
+        @memset(tail_converted, false);
         if (!disable.tail_rec) {
             var changed = false;
             for (codes, self.num_imported_funcs..) |*code, i| {
                 if (!self.funcs[i].reachable or !self.cg.recursive[i]) continue;
                 const optimized = try inliner.tailRecToLoop(a, code.*, @intCast(i), self.funcs[i].ty);
+                tail_converted[i - self.num_imported_funcs] = optimized.body.ptr != code.body.ptr;
                 changed = changed or optimized.body.ptr != code.body.ptr;
                 code.* = optimized;
             }
             if (changed) try self.analyzeCalls();
         }
         if (!disable.inlining and try inliner.inlineFunctions(self, codes)) try self.analyzeCalls();
+
+        if (!disable.recursion_peel and try inliner.peelRecursion(self, codes, tail_converted)) try self.analyzeCalls();
 
         const recursion = if (self.meta) |m| m.options.recursion else .stack;
         if (!disable.unroll and recursion == .stack) {
@@ -488,6 +500,8 @@ pub const Translator = struct {
                 code.* = try @import("iv_sr.zig").optimize(a, code.*, params, self.mod, !disable.loop_unroll);
             if (!disable.loop_unroll)
                 code.* = try @import("loop_unroll.zig").optimize(a, code.*);
+            if (!disable.loop_unroll and !disable.iv_strength_reduction)
+                code.* = try @import("iv_sr.zig").afterUnroll(a, code.*, params.len, self.mod);
             f.shadow_start = @import("wasm_pass.zig").localCount(code.*, params.len);
             if (!disable.narrowing or !disable.projection_cse or !disable.address_cse)
                 code.* = try @import("narrow.zig").optimize(a, code.*, params.len, !disable.narrowing, !disable.projection_cse, !disable.address_cse);
