@@ -1238,6 +1238,83 @@ above controls for input differences.
 
 </details>
 
+## Combined Waves 1–4
+
+Across all 35 workloads, the geometric mean reduction factor for weighted
+emulator cost was 1.0739×. CRC32 had the largest reduction
+(1.5341×). Weighted cost increased for
+WASI hello and both grid benchmarks. The largest increase was
+0.21% for WASI hello. Across the suite, bytecode grew
+by 9.1% and heap slots fell by 12.3% on a geometric-mean basis.
+
+The comparison runs from `c3d5aa0` to `e172f8d` and includes the
+intervening translator fixes. Both translators used the same compiled guests,
+catalog, portable Int64 contract and event sequences, with Zig 0.16.0 and
+Rust 1.94.0. The original snapshot contains the 27 default workloads.
+Running the baseline translator on the extended inputs reproduced every
+field of those 27 rows and supplied the other eight. The UdonSharp assembly
+is the control. Standard kernels measure `Run`. Examples measure their
+fixture scenarios, including `_start` for Rhai.
+
+Each ratio divides the baseline by the integrated result. Geometric means
+give each workload equal weight. Instruction and EXTERN counts represent
+executed operations. Weighted cost uses the emulator opcode cost model.
+
+| Workload group | Count | Instructions | EXTERNs | Weighted cost | Code bytes | Heap slots |
+|---|---:|---:|---:|---:|---:|---:|
+| All workloads | 35 | 1.0831× | 1.0780× | 1.0739× | 0.9170× | 1.1405× |
+| Default suite | 27 | 1.1007× | 1.0964× | 1.0908× | 0.8833× | 1.1120× |
+| Standard kernels | 14 | 1.1656× | 1.1653× | 1.1525× | 0.8249× | 1.1215× |
+| Examples, including Rust and Rhai | 21 | 1.0313× | 1.0235× | 1.0245× | 0.9840× | 1.1532× |
+| Default examples | 13 | 1.0348× | 1.0267× | 1.0280× | 0.9509× | 1.1019× |
+| Additional Rust examples | 7 | 1.0220× | 1.0132× | 1.0153× | 1.0413× | 1.2169× |
+| Rhai interpreter | 1 | 1.0514× | 1.0561× | 1.0442× | 1.0330× | 1.4320× |
+| `dense_numeric` | 3 | 1.1211× | 1.1422× | 1.1162× | 0.5247× | 1.0397× |
+| `bit_manipulation` | 3 | 1.2616× | 1.2063× | 1.2349× | 0.6649× | 0.9779× |
+| `control_flow` | 2 | 1.1941× | 1.2053× | 1.1848× | 0.9032× | 1.0672× |
+| `data_structures` | 4 | 1.1476× | 1.1434× | 1.1267× | 1.2220× | 1.4276× |
+| `bytes` | 2 | 1.1048× | 1.1448× | 1.1098× | 0.9349× | 1.0009× |
+
+Each cell below gives the baseline and integrated counts.
+
+| Workload | Instructions | EXTERNs | Weighted cost | Code bytes | Heap slots |
+|---|---:|---:|---:|---:|---:|
+| `wasm-bench` | 41,949 → 38,491 | 7,669 → 7,305 | 98,939 → 93,234 | 94,280 → 87,716 | 998 → 770 |
+| `udon-orbit` | 8,123 → 8,122 | 1,926 → 1,926 | 22,536 → 22,535 | 1,484 → 1,484 | 68 → 65 |
+| `pi` | 316,043 → 315,800 | 65,317 → 65,257 | 807,724 → 807,120 | 4,908 → 4,804 | 106 → 106 |
+| `mandelbrot` | 4,173,722 → 4,173,450 | 866,657 → 866,589 | 9,712,358 → 9,711,680 | 7,704 → 7,596 | 208 → 201 |
+| `image-codec` | 1,776,984 → 1,658,892 | 381,514 → 365,511 | 4,388,274 → 4,167,068 | 24,504 → 25,072 | 295 → 272 |
+| `ragdoll` | 10,590,085 → 10,047,080 | 2,471,337 → 2,331,359 | 29,538,386 → 28,229,880 | 21,660 → 29,432 | 306 → 294 |
+| `blockfall` | 592,125 → 511,454 | 122,347 → 107,385 | 1,507,976 → 1,331,546 | 24,724 → 36,832 | 376 → 360 |
+| `sort-bench-zig` | 3,473 → 3,472 | 652 → 652 | 8,268 → 8,267 | 16,124 → 16,124 | 127 → 119 |
+| `grid-bench` | 543,844 → 543,838 | 125,555 → 125,560 | 1,326,081 → 1,326,166 | 36,988 → 41,896 | 260 → 280 |
+| `julia-reference` | 2,662,611 → 2,517,341 | 620,767 → 584,463 | 6,532,247 → 6,169,132 | 10,056 → 9,888 | 175 → 162 |
+| `wasi-hello` | 50,257 → 50,207 | 9,618 → 9,618 | 114,021 → 114,257 | 291,340 → 284,672 | 2,331 → 1,682 |
+| `bench-usharp` | 3,656,398 → 3,656,398 | 686,199 → 686,199 | 8,863,942 → 8,863,942 | 8,396 → 8,396 | 171 → 171 |
+| `bench-zig` | 1,204,697 → 1,165,623 | 153,673 → 153,561 | 2,341,962 → 2,289,341 | 90,216 → 85,732 | 1,297 → 902 |
+| `wasm-bench-rs` | 39,723 → 39,049 | 7,826 → 7,623 | 100,108 → 99,329 | 37,148 → 35,888 | 660 → 487 |
+| `wasm-bench-alloc-rs` | 626,326 → 569,192 | 121,996 → 114,840 | 1,568,046 → 1,462,086 | 76,340 → 81,080 | 713 → 607 |
+| `udon-orbit-rs` | 6,928 → 6,916 | 1,628 → 1,626 | 18,661 → 18,626 | 1,320 → 1,232 | 66 → 64 |
+| `bench-rs` | 1,125,963 → 1,086,889 | 149,492 → 149,380 | 2,219,903 → 2,167,282 | 93,028 → 89,040 | 1,357 → 944 |
+| `sort-bench-rs` | 3,504 → 3,503 | 665 → 665 | 8,377 → 8,376 | 16,180 → 16,180 | 130 → 122 |
+| `grid-bench-rs` | 545,067 → 545,050 | 122,265 → 122,267 | 1,314,234 → 1,314,245 | 45,072 → 41,948 | 294 → 268 |
+| `bench-wasi-rs` | 561,915 → 560,702 | 94,575 → 94,273 | 1,198,871 → 1,196,175 | 553,648 → 488,908 | 3,306 → 2,308 |
+| `rhai-bench-rs` | 651,958,367 → 620,074,722 | 118,927,412 → 112,612,797 | 1,611,670,382 → 1,543,408,358 | 10,319,992 → 9,990,448 | 68,128 → 47,577 |
+| `bench-poly-matmul` | 276,031 → 235,071 | 64,609 → 53,601 | 724,937 → 618,953 | 2,844 → 6,856 | 90 → 89 |
+| `bench-poly-stencil` | 365,340 → 308,844 | 86,098 → 70,962 | 994,816 → 848,912 | 2,284 → 5,880 | 82 → 83 |
+| `bench-embench-crc32` | 722,991 → 452,655 | 165,895 → 112,647 | 1,747,064 → 1,138,808 | 1,856 → 3,572 | 70 → 78 |
+| `bench-embench-sha256` | 189,324 → 184,008 | 46,391 → 45,364 | 486,106 → 474,239 | 97,764 → 106,592 | 373 → 382 |
+| `bench-embench-fsm` | 605,378 → 534,614 | 119,239 → 101,410 | 1,427,773 → 1,256,541 | 4,948 → 5,120 | 123 → 108 |
+| `bench-coremark-list` | 125,959 → 118,953 | 24,084 → 22,406 | 306,490 → 289,318 | 3,920 → 5,096 | 77 → 79 |
+| `bench-algo-sort` | 767,452 → 518,876 | 152,390 → 107,602 | 1,951,147 → 1,411,664 | 30,488 → 7,220 | 386 → 121 |
+| `bench-algo-dijkstra` | 479,708 → 442,576 | 107,627 → 97,768 | 1,238,351 → 1,143,551 | 6,988 → 10,668 | 130 → 137 |
+| `bench-clbg-nbody` | 706,753 → 696,733 | 161,911 → 158,906 | 1,982,945 → 1,956,895 | 7,844 → 8,748 | 171 → 152 |
+| `bench-clbg-bintree` | 363,065 → 355,354 | 66,025 → 64,730 | 944,376 → 929,344 | 67,572 → 64,480 | 1,001 → 711 |
+| `bench-int64-mont` | 417,280 → 341,504 | 90,123 → 77,323 | 978,020 → 816,740 | 3,948 → 6,400 | 127 → 119 |
+| `bench-vm-dispatch` | 190,164 → 151,023 | 36,121 → 29,233 | 450,429 → 364,609 | 2,188 → 2,592 | 83 → 83 |
+| `bench-lz-codec` | 879,877 → 871,695 | 178,381 → 177,765 | 2,126,281 → 2,112,265 | 6,152 → 5,848 | 116 → 117 |
+| `bench-kmp-search` | 616,854 → 510,118 | 140,200 → 107,356 | 1,527,580 → 1,248,412 | 4,144 → 4,988 | 97 → 96 |
+
 ## How the numbers are produced
 
 ```sh
