@@ -95,6 +95,7 @@ Rule of thumb: if a file appears only because of *your* tool / editor / OS, it's
 - `docs/spec_call_return_conversion.md` — frames, the translation-time operand stack, calls/returns, control flow, recursion, events and initialization.
 - `docs/spec_reference_types.md` — reference values, indexed tables, element segment lifetimes, runtime signature checks and table bounds. `src/translator/tables.zig` emits their storage and runtime routines.
 - `docs/spec_numeric_conversion.md` — numeric instructions → externs, unsigned operations in the signed domain, conversions, constants and the constant pool.
+- `docs/spec_simd.md` — fixed-width SIMD opcodes, the two-word vector ABI, memory bounds and shared lane helpers.
 - `docs/spec_linear_memory.md` — linear memory as a `byte[]`: loads, stores, bulk operations, growth, data segments.
 - `docs/spec_host_import_conversion.md` — imports as Udon externs: receivers, argument/result type mapping, strings, handles, Udon variables as imports.
 - `docs/spec_udonmeta_conversion.md` — the `__udon_meta` JSON: fields (`global` / `import` / `symbol`), event bindings, options.

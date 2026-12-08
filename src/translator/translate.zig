@@ -174,7 +174,7 @@ pub fn translate(
 pub fn udonType(vt: ValType) []const u8 {
     return switch (vt) {
         .i32 => "SystemInt32",
-        .i64 => "SystemInt64",
+        .i64, .v128 => "SystemInt64",
         .f32 => "SystemSingle",
         .f64 => "SystemDouble",
         .funcref => "SystemUInt32",
@@ -195,6 +195,7 @@ pub fn typeIndex(vt: ValType) usize {
         .f64 => 3,
         .funcref => 4,
         .externref => 5,
+        .v128 => unreachable,
     };
 }
 
@@ -292,6 +293,7 @@ pub const Translator = struct {
     symbol_fields: std.ArrayList(SymbolField) = .empty,
 
     // ---- constants ----
+    vectors: std.AutoHashMapUnmanaged([16]u8, Sym) = .empty,
     consts: std.AutoHashMapUnmanaged(TypedConst, Sym) = .empty,
     shared_temp_slots: std.StringHashMapUnmanaged(std.ArrayList(Sym)) = .empty,
     unsigned_consts: std.AutoHashMapUnmanaged(TypedConst, Sym) = .empty,
@@ -370,6 +372,7 @@ pub const Translator = struct {
 
     /// Link host shims before computing call targets and reachability.
     fn link(self: *Translator) Error!void {
+        self.mod = try @import("simd.zig").expand(self.arena(), self.mod);
         const threads = @import("threads.zig");
         if (threads.used(self.mod)) self.mod = try threads.singleThread(self.arena(), self.mod);
 
@@ -797,7 +800,7 @@ pub const Translator = struct {
             if (f.import != null or !f.reachable) continue;
             for (f.locals, f.local_types, f.bool_locals, f.byte_locals, 0..) |*s, ty, is_bool, is_byte, li| {
                 const repr = if (is_bool) "SystemBoolean" else if (is_byte) "SystemByte" else if (f.unsigned[li]) uintType(ty) else udonType(ty);
-                s.* = try self.a.declare(.{
+                s.* = try self.declareValue(ty, .{
                     .name = try self.name("__{s}_{c}{d}__", .{ f.name, @as(u8, if (li < f.ty.params.len) 'P' else 'L'), li }),
                     .type_name = repr,
                     .init = zeroOf(repr),
@@ -826,7 +829,7 @@ pub const Translator = struct {
             .i32 => .{ .int32 = 0 },
             .f32 => .{ .single = 0 },
             // Int64 and Double accept no literal; null gives default(T).
-            .i64, .f64, .externref => .null_,
+            .i64, .f64, .v128, .externref => .null_,
             .funcref => .{ .uint32 = 0 },
         };
     }
@@ -957,7 +960,7 @@ pub const Translator = struct {
                     if (!std.mem.eql(u8, v.type_name, udonType(gt.valtype))) v.init = .null_;
                     try self.applyFieldAttributes(&v, f);
                 }
-                self.globals[i] = .{ .sym = try self.declareUnique(v), .ty = gt.valtype };
+                self.globals[i] = .{ .sym = try self.declareValue(gt.valtype, v), .ty = gt.valtype };
                 i += 1;
             },
             else => {},
@@ -991,7 +994,7 @@ pub const Translator = struct {
                     return self.fail(error.Invalid, "field '{s}': global '{s}' is {s}, not {s}", .{ f.key, en, v.type_name, want });
                 try self.applyFieldAttributes(&v, f);
             };
-            self.globals[idx] = .{ .sym = try self.declareUnique(v), .ty = g.ty.valtype };
+            self.globals[idx] = .{ .sym = try self.declareValue(g.ty.valtype, v), .ty = g.ty.valtype };
         }
     }
 
@@ -1017,6 +1020,47 @@ pub const Translator = struct {
         while (fields.next()) |field| for (self.globals[first..]) |*g| {
             if (field.sym == g.sym) g.constant = null;
         };
+    }
+
+    /// A vector symbol names its low Int64. Its high Int64 immediately follows.
+    pub fn declareValue(self: *Translator, ty: ValType, v: udon.asm_.Var) Error!Sym {
+        if (ty == .v128 and !std.mem.eql(u8, v.type_name, "SystemInt64"))
+            return self.fail(error.Invalid, "vector field '{s}' requires two SystemInt64 slots", .{v.name});
+        const lo = try self.declareUnique(v);
+        if (ty == .v128) {
+            var high = v;
+            // Angle brackets are valid Udon symbol characters and cannot
+            // occur in a sanitized Wasm export name.
+            high.name = try self.name("{s}<hi>", .{v.name});
+            _ = try self.declareUnique(high);
+        }
+        return lo;
+    }
+
+    pub fn copyValue(self: *Translator, ty: ValType, src: Sym, dst: Sym) Error!void {
+        if (src == dst) return;
+        try self.a.copy(src, dst);
+        if (ty == .v128) try self.a.copy(src + 1, dst + 1);
+    }
+
+    pub fn vectorConst(self: *Translator, bytes: [16]u8) Error!Sym {
+        const gop = try self.vectors.getOrPut(self.arena(), bytes);
+        if (!gop.found_existing) {
+            const sym = try self.declareValue(.v128, .{
+                .name = try self.name("__c_v128_{d}", .{self.vectors.count()}),
+                .type_name = "SystemInt64",
+            });
+            for (0..2) |i| {
+                const bits = std.mem.readInt(u64, bytes[i * 8 ..][0..8], .little);
+                if (bits != 0) try self.pooled.append(self.arena(), .{
+                    .sym = sym + @as(u32, @intCast(i)),
+                    .ty = .i64,
+                    .offset = try self.poolOffset(8, bits),
+                });
+            }
+            gop.value_ptr.* = sym;
+        }
+        return gop.value_ptr.*;
     }
 
     fn declareUnique(self: *Translator, v: udon.asm_.Var) Error!Sym {
@@ -1137,6 +1181,10 @@ pub const Translator = struct {
     /// remaining Single values cannot be written as literals and are read
     /// out of the constant pool by the init routine.
     pub fn constSym(self: *Translator, ty: ValType, bits: u64) Error!Sym {
+        if (ty == .v128) {
+            std.debug.assert(bits == 0);
+            return self.vectorConst(@splat(0));
+        }
         const gop = try self.consts.getOrPut(self.arena(), .{ .ty = ty, .bits = bits });
         if (gop.found_existing) return gop.value_ptr.*;
         var v: udon.asm_.Var = .{ .name = "", .type_name = udonType(ty), .init = zeroInit(ty) };
@@ -1146,6 +1194,7 @@ pub const Translator = struct {
                 std.debug.assert(bits == 0);
                 v.name = try self.name("__null_{t}", .{ty});
             },
+            .v128 => unreachable,
             .i32 => {
                 const x: i32 = @bitCast(@as(u32, @truncate(bits)));
                 v.name = if (x < 0) try self.name("__c_i32_n{d}", .{-@as(i64, x)}) else try self.name("__c_i32_{d}", .{x});
@@ -1198,6 +1247,7 @@ pub const Translator = struct {
             .i32, .f32 => 4,
             .i64, .f64 => 8,
             .funcref, .externref => unreachable,
+            .v128 => 16,
         };
     }
 
@@ -1244,7 +1294,7 @@ pub const Translator = struct {
     /// Register a function leaves its `index`-th result in.
     pub fn retSym(self: *Translator, index: u32, ty: ValType) Error!Sym {
         const gop = try self.rets.getOrPut(self.arena(), .{ index, ty });
-        if (!gop.found_existing) gop.value_ptr.* = try self.a.declare(.{
+        if (!gop.found_existing) gop.value_ptr.* = try self.declareValue(ty, .{
             .name = try self.name("__ret{d}_{t}", .{ index, ty }),
             .type_name = udonType(ty),
             .init = zeroInit(ty),
@@ -1255,7 +1305,7 @@ pub const Translator = struct {
     /// Slot an indirect caller leaves its `index`-th argument in.
     pub fn indArg(self: *Translator, index: u32, ty: ValType) Error!Sym {
         const gop = try self.ind_args.getOrPut(self.arena(), .{ index, ty });
-        if (!gop.found_existing) gop.value_ptr.* = try self.a.declare(.{
+        if (!gop.found_existing) gop.value_ptr.* = try self.declareValue(ty, .{
             .name = try self.name("__ia{d}_{t}", .{ index, ty }),
             .type_name = udonType(ty),
             .init = zeroInit(ty),
@@ -1343,6 +1393,7 @@ pub const Translator = struct {
         if (slot.* == null) slot.* = try self.a.declare(.{
             .name = try self.name("__st_{t}", .{ty}),
             .type_name = switch (ty) {
+                .v128 => unreachable,
                 .i32 => "SystemInt32Array",
                 .i64 => "SystemInt64Array",
                 .f32 => "SystemSingleArray",
@@ -1438,7 +1489,7 @@ pub const Translator = struct {
                 try self.a.jumpIfFalse(ok.?, try self.trapLabel());
             }
             std.debug.assert(f.import == null);
-            for (f.ty.params, 0..) |ty, k| try self.a.copy(try self.indArg(@intCast(k), ty), f.locals[k]);
+            for (f.ty.params, 0..) |ty, k| try self.copyValue(ty, try self.indArg(@intCast(k), ty), f.locals[k]);
             try self.a.copy(try self.indRa(), f.ra);
             try self.a.functionJump(.jump, f.entry);
         }
@@ -1530,7 +1581,7 @@ pub const Translator = struct {
             const src = try a.declare(.{ .name = "__kpool_b64", .type_name = "SystemString", .init = .{ .string = text } });
             try a.call(from_b64, &.{ src, pool });
             for (self.pooled.items) |k| try a.call(if (k.unsigned) "SystemBitConverter.__ToUInt64__SystemByteArray_SystemInt32__SystemUInt64" else switch (k.ty) {
-                .i32, .externref, .funcref => unreachable,
+                .v128, .i32, .externref, .funcref => unreachable,
                 .i64 => "SystemBitConverter.__ToInt64__SystemByteArray_SystemInt32__SystemInt64",
                 .f32 => "SystemBitConverter.__ToSingle__SystemByteArray_SystemInt32__SystemSingle",
                 .f64 => "SystemBitConverter.__ToDouble__SystemByteArray_SystemInt32__SystemDouble",
@@ -1625,6 +1676,7 @@ pub const Translator = struct {
             if (g.init.len != 1) return self.fail(error.Unsupported, "global {d} has a non-constant initializer", .{def});
             const src: ?Sym = switch (g.init[0]) {
                 .ref_null, .ref_func => try tables.refValue(self, g.ty.valtype, g.init[0]),
+                .simd => |v| if (v.op == .v128_const and dst.ty == .v128) try self.vectorConst(v.bytes) else return error.Invalid,
                 .i32_const => null,
                 .f32_const => |x| if (exactSingle(x)) null else try self.constSym(.f32, @as(u32, @bitCast(x))),
                 .i64_const => |x| if (x == 0) null else try self.constSym(.i64, @bitCast(x)),
@@ -1635,7 +1687,10 @@ pub const Translator = struct {
                     return self.fail(error.Invalid, "global {d} initializer requires an earlier global of type {t}", .{ n_imp + def, dst.ty }),
                 else => return self.fail(error.Unsupported, "global {d} has a non-constant initializer", .{def}),
             };
-            if (src) |s| try copies.append(self.arena(), .{ .src = s, .dst = dst.sym });
+            if (src) |s| {
+                try copies.append(self.arena(), .{ .src = s, .dst = dst.sym });
+                if (dst.ty == .v128) try copies.append(self.arena(), .{ .src = s + 1, .dst = dst.sym + 1 });
+            }
         }
         return copies.items;
     }

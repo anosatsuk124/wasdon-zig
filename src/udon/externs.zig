@@ -175,11 +175,11 @@ fn Num(comptime T: type) type {
             return if (int) (if (a < 0) 0 -% a else a) else @abs(a);
         }
         fn min(a: T, b: T) T {
-            if (!int and (std.math.isNan(a) or std.math.isNan(b))) return std.math.nan(T);
+            if (!int and std.math.isNan(a)) return a;
             return if (a < b) a else b;
         }
         fn max(a: T, b: T) T {
-            if (!int and (std.math.isNan(a) or std.math.isNan(b))) return std.math.nan(T);
+            if (!int and std.math.isNan(a)) return a;
             return if (a > b) a else b;
         }
     };

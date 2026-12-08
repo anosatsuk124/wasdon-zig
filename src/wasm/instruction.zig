@@ -280,7 +280,52 @@ pub const Instruction = union(enum) {
     /// that a module using them can be parsed and reported on; they are
     /// not translated.
     atomic: Atomic,
+    simd: Simd,
+    /// Translator-internal: consume low and high i64 words and form a v128.
+    pack_words,
 };
+
+pub const Simd = struct {
+    op: opcode.SimdOp,
+    memarg: MemArg = .{ .@"align" = 0, .offset = 0 },
+    lane: u8 = 0,
+    bytes: [16]u8 = @splat(0),
+
+    pub fn hasMemArg(s: Simd) bool {
+        return switch (@intFromEnum(s.op)) {
+            0...11, 84...93 => true,
+            else => false,
+        };
+    }
+
+    pub fn laneCount(s: Simd) u8 {
+        return switch (@intFromEnum(s.op)) {
+            21...23, 84, 88 => 16,
+            24...26, 85, 89 => 8,
+            27...28, 31...32, 86, 90 => 4,
+            29...30, 33...34, 87, 91 => 2,
+            else => 0,
+        };
+    }
+};
+
+fn readSimd(r: *Reader) errors.ParseError!Simd {
+    const sub = try leb128.readULEB128(u32, r);
+    const op = std.enums.fromInt(opcode.SimdOp, sub) orelse return error.UnknownOpcode;
+    var s: Simd = .{ .op = op };
+    if (s.hasMemArg()) s.memarg = try readMemArg(r);
+    if (s.laneCount() > 0) {
+        s.lane = try r.readByte();
+        if (s.lane >= s.laneCount()) return error.InvalidSimdLane;
+    }
+    if (op == .v128_const or op == .i8x16_shuffle) {
+        @memcpy(&s.bytes, try r.readBytes(16));
+        if (op == .i8x16_shuffle) for (s.bytes) |lane| {
+            if (lane >= 32) return error.InvalidSimdLane;
+        };
+    }
+    return s;
+}
 
 pub const Atomic = struct {
     /// Sub-opcode after the 0xFE prefix.
@@ -308,8 +353,8 @@ pub const Atomic = struct {
 comptime {
     @setEvalBranchQuota(100_000);
     const union_fields = @typeInfo(Instruction).@"union".fields;
-    // `atomic` stands for the whole 0xFE prefix and has no entry in `spec`.
-    if (union_fields.len != opcode.spec.len + 1) {
+    // The vector and atomic prefixes and the internal pack have their own tags.
+    if (union_fields.len != opcode.spec.len + 3) {
         @compileError("Instruction union field count does not match opcode.spec length");
     }
     for (opcode.spec) |s| {
@@ -429,6 +474,8 @@ fn decodeAtDepth(allocator: std.mem.Allocator, r: *Reader, depth: usize) errors.
     // standalone instructions at this layer.
     if (op == 0x0B) return error.UnexpectedEndOpcode;
     if (op == 0x05) return error.UnexpectedElseOpcode;
+
+    if (op == opcode.prefix_fd) return .{ .simd = try readSimd(r) };
 
     if (op == opcode.prefix_fe) {
         const atomic: Atomic = .{ .op = try leb128.readULEB128(u32, r) };
@@ -583,8 +630,8 @@ fn mk(bytes: []const u8) Reader {
 
 test "Instruction union matches opcode.spec length" {
     const union_fields = @typeInfo(Instruction).@"union".fields;
-    // Plus `atomic`, which covers the whole 0xFE prefix.
-    try std.testing.expectEqual(opcode.spec.len + 1, union_fields.len);
+    // Two prefix tags and the internal two-word packing instruction.
+    try std.testing.expectEqual(opcode.spec.len + 3, union_fields.len);
 }
 
 test "atomic instructions decode with their memarg; fence has none" {
@@ -842,4 +889,84 @@ test "decode nested loop inside block" {
     try std.testing.expect(inst.block.body[0] == .loop);
     try std.testing.expectEqual(@as(usize, 1), inst.block.body[0].loop.body.len);
     try std.testing.expectEqual(@as(u32, 1), inst.block.body[0].loop.body[0].br);
+}
+
+test "fixed-width SIMD opcodes, immediates and reserved subopcodes" {
+    var count: usize = 0;
+    for (0..257) |code| {
+        // Use two LEB bytes even for the low subopcodes.
+        var buf: [22]u8 = @splat(0);
+        buf[0] = 0xfd;
+        buf[1] = @as(u8, @truncate(code)) | 0x80;
+        buf[2] = @intCast(code >> 7);
+        const op = std.enums.fromInt(opcode.SimdOp, code) orelse {
+            var r = Reader.init(buf[0..3]);
+            try std.testing.expectError(error.UnknownOpcode, decodeInstruction(std.testing.allocator, &r));
+            continue;
+        };
+        count += 1;
+        var end: usize = 3;
+        if (code <= 11 or (code >= 84 and code <= 93)) {
+            @memcpy(buf[end..][0..3], &[_]u8{ 1, 0x81, 1 });
+            end += 3;
+        }
+        const lanes: u8 = switch (code) {
+            21...23, 84, 88 => 16,
+            24...26, 85, 89 => 8,
+            27, 28, 31, 32, 86, 90 => 4,
+            29, 30, 33, 34, 87, 91 => 2,
+            else => 0,
+        };
+        if (lanes > 0) {
+            buf[end] = lanes - 1;
+            end += 1;
+        }
+        if (code == 12 or code == 13) {
+            for (buf[end..][0..16], 0..) |*x, i| x.* = @intCast(i + 16);
+            end += 16;
+        }
+        var r = Reader.init(buf[0..end]);
+        const s = (try decodeInstruction(std.testing.allocator, &r)).simd;
+        try std.testing.expect(r.eof());
+        try std.testing.expectEqual(op, s.op);
+        if (s.hasMemArg()) try std.testing.expectEqual(MemArg{ .@"align" = 1, .offset = 129 }, s.memarg);
+        if (lanes > 0 or code == 13) {
+            if (lanes > 0) try std.testing.expectEqual(lanes - 1, s.lane);
+            buf[end - 1] = if (code == 13) 32 else lanes;
+            var invalid = Reader.init(buf[0..end]);
+            try std.testing.expectError(error.InvalidSimdLane, decodeInstruction(std.testing.allocator, &invalid));
+        }
+        if (end > 3) {
+            var short = Reader.init(buf[0 .. end - 1]);
+            try std.testing.expectError(error.UnexpectedEof, decodeInstruction(std.testing.allocator, &short));
+        }
+    }
+    try std.testing.expectEqual(236, count);
+}
+
+test "SIMD immediates survive nested instruction visitors and call rewriting" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const bytes = [_]u8{ 0x02, 0x7b, 0xfd, 12 } ++ [_]u8{0x95} ** 16 ++ [_]u8{ 0x10, 7, 0xb };
+    var reader = Reader.init(&bytes);
+    const block = try decodeInstruction(arena.allocator(), &reader);
+    try std.testing.expectEqual(types.ValType.v128, block.block.bt.value);
+    const body = try mapCalls(arena.allocator(), &.{block}, {}, struct {
+        fn next(_: void, f: u32) u32 {
+            return f + 1;
+        }
+    }.next);
+    const Visitor = struct {
+        fn matches(_: void, ins: Instruction) bool {
+            return ins == .simd and ins.simd.op == .v128_const and std.mem.allEqual(u8, &ins.simd.bytes, 0x95);
+        }
+        fn count(result: *u32, ins: Instruction) void {
+            if (matches({}, ins)) result.* += 1;
+        }
+    };
+    try std.testing.expect(any(body, {}, Visitor.matches));
+    var count: u32 = 0;
+    forEach(body, &count, Visitor.count);
+    try std.testing.expectEqual(1, count);
+    try std.testing.expectEqual(8, body[0].block.body[1].call);
 }

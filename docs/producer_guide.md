@@ -18,8 +18,9 @@ The translator accepts WebAssembly Core 1 (MVP) plus:
 | sign-extension operators | two instructions each |
 | non-trapping float-to-int | supported |
 | mutable-global import/export | supported |
-| multi-value | Functions, blocks, loops and ifs can take and return tuples of numeric and reference values. A loop backedge supplies the loop parameters. |
+| multi-value | Functions, blocks, loops and ifs can take and return tuples of numeric, vector and reference values. A loop backedge supplies the loop parameters. |
 | tail calls | `return_call` and `return_call_indirect` reuse the caller's continuation, including across mutual recursion. |
+| fixed-width SIMD (`simd128`) | All 236 operations on 128-bit vectors, including unaligned lane memory accesses |
 
 Passive data segments support `memory.init` and `data.drop`. Reference types
 support `funcref`, `externref`, typed `select`, multiple tables and all table
@@ -28,13 +29,20 @@ Use a passive element segment to initialize entries on demand and
 `elem.drop` when the segment is no longer needed. After a drop, only a
 zero-length read from source offset zero is valid. [Reference types and tables](spec_reference_types.md)
 
+Enable fixed-width SIMD with `-msimd128` in Clang or
+`-C target-feature=+simd128` in Rust. A vector can cross Wasm function
+boundaries, including indirect calls. At an Udon extern boundary, pass
+two `i64` words or an address into linear memory. Udon executes the lane
+operations through scalar externs, so profile the translated event when
+choosing between vector and scalar kernels. [SIMD representation and costs](spec_simd.md)
+
 A module built with threads — shared memory, atomic instructions — is
 translated as the one thread the Udon VM has executes it: atomics become
 ordinary accesses, and a wait that nothing could end is a trap
 (`docs/spec_linear_memory.md` §12). There is no reason to build for
 threads on purpose; this is for modules that already are.
 
-SIMD, exception handling and memory64 remain outside the supported feature set.
+Relaxed SIMD, exception handling and memory64 remain outside the supported feature set.
 `wasdon_zig inspect` lists what a given module uses.
 
 | Toolchain | Setup |

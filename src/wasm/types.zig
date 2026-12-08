@@ -23,6 +23,7 @@ pub const ValType = enum(u8) {
     i64 = 0x7E,
     f32 = 0x7D,
     f64 = 0x7C,
+    v128 = 0x7B,
     funcref = 0x70,
     externref = 0x6F,
 
@@ -31,7 +32,7 @@ pub const ValType = enum(u8) {
     }
 
     pub fn isNum(self: ValType) bool {
-        return !self.isRef();
+        return self != .v128 and !self.isRef();
     }
 };
 
@@ -42,6 +43,7 @@ pub fn decodeValType(r: *Reader) errors.ParseError!ValType {
         0x7E => .i64,
         0x7D => .f32,
         0x7C => .f64,
+        0x7B => .v128,
         0x70 => .funcref,
         0x6F => .externref,
         else => error.InvalidValType,
@@ -173,7 +175,7 @@ pub fn decodeBlockType(r: *Reader) errors.ParseError!BlockType {
         return .empty;
     }
     switch (first) {
-        0x7F, 0x7E, 0x7D, 0x7C, 0x70, 0x6F => {
+        0x7F, 0x7E, 0x7D, 0x7C, 0x7B, 0x70, 0x6F => {
             const vt = try decodeValType(r);
             return .{ .value = vt };
         },
@@ -218,6 +220,7 @@ test "reference types in value, block and table positions" {
         try std.testing.expectEqual(ty, (try decodeTableType(&r)).elem);
     }
     try std.testing.expect(ValType.i32.isNum());
+    try std.testing.expect(!ValType.v128.isNum() and !ValType.v128.isRef());
 }
 
 test "decodeFuncType empty signature" {

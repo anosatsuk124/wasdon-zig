@@ -195,7 +195,7 @@ const Ctrl = struct {
     height: usize,
 };
 
-const Pool = struct { type_name: []const u8, free: std.ArrayList(Sym) = .empty, count: usize = 0 };
+const Pool = struct { vector: bool = false, type_name: []const u8, free: std.ArrayList(Sym) = .empty, count: usize = 0 };
 
 /// A value the translator itself derives from an i32 local and a constant:
 /// the address `local + offset` of a memory access, or the sign-flipped
@@ -310,7 +310,7 @@ const Lowerer = struct {
         for (needs_init, 0..) |need, i| {
             if (!need) continue;
             const zero = if (self.f.bool_locals[i]) try self.t.constBool(false) else if (self.f.byte_locals[i]) try self.t.constByte(0) else if (self.f.unsigned[i]) try self.t.unsignedConst(self.f.local_types[i], 0) else try self.t.constSym(self.f.local_types[i], 0);
-            try self.a.copy(zero, self.f.locals[i]);
+            try self.t.copyValue(self.f.local_types[i], zero, self.f.locals[i]);
         }
         // Only recursive functions can ever save a frame across a call.
         const recursion_enabled = self.t.meta == null or self.t.meta.?.options.recursion != .disabled;
@@ -384,18 +384,25 @@ const Lowerer = struct {
     // ------------------------------------------------------------------
 
     fn poolFor(self: *Lowerer, type_name: []const u8) Error!u8 {
-        for (self.pools.items, 0..) |p, i| if (std.mem.eql(u8, p.type_name, type_name)) return @intCast(i);
+        for (self.pools.items, 0..) |p, i| if (!p.vector and std.mem.eql(u8, p.type_name, type_name)) return @intCast(i);
         try self.pools.append(self.t.gpa, .{ .type_name = type_name });
         return @intCast(self.pools.items.len - 1);
     }
 
     fn valPool(self: *Lowerer, ty: ValType) Error!u8 {
-        return self.poolFor(tr.udonType(ty));
+        if (ty != .v128) return self.poolFor(tr.udonType(ty));
+        for (self.pools.items, 0..) |p, i| if (p.vector) return @intCast(i);
+        try self.pools.append(self.t.gpa, .{ .type_name = "SystemInt64", .vector = true });
+        return @intCast(self.pools.items.len - 1);
     }
 
     fn newTemp(self: *Lowerer, pool: u8) Error!Sym {
         const p = &self.pools.items[pool];
         if (p.free.pop()) |s| return s;
+        if (p.vector) {
+            self.temp_count += 1;
+            return self.t.declareValue(.v128, .{ .name = try self.t.name("__{s}_T{d}__", .{ self.f.name, self.temp_count }), .type_name = p.type_name });
+        }
         if (self.t.options.disable.shared_temps) return self.freshTemp(p.type_name);
         const sym = try self.t.sharedTemp(p.type_name, p.count);
         p.count += 1;
@@ -793,14 +800,14 @@ const Lowerer = struct {
         switch (e.kind) {
             .temp => if (e.def != no_def and e.def_end == self.a.here()) {
                 self.a.code.items[e.def].arg = dst;
-            } else if (e.sym != dst) try self.a.copy(e.sym, dst),
+            } else try self.t.copyValue(e.ty, e.sym, dst),
             .cond => {
                 const b = try self.condBool(&e, true);
                 try self.a.call("SystemConvert.__ToInt32__SystemBoolean__SystemInt32", &.{ b, dst });
             },
             else => {
                 const s = try self.operand(&e);
-                if (s != dst) try self.a.copy(s, dst);
+                try self.t.copyValue(e.ty, s, dst);
             },
         }
         try self.release(e);
@@ -838,7 +845,7 @@ const Lowerer = struct {
         }
         const pool = try self.valPool(e.ty);
         const d = try self.newTemp(pool);
-        try self.a.copy(e.sym, d);
+        try self.t.copyValue(e.ty, e.sym, d);
         e.* = .{ .ty = e.ty, .kind = .temp, .sym = d, .owned = true, .pool = pool, .nonneg = e.nonneg, .fits_i32 = e.fits_i32 };
     }
 
@@ -978,6 +985,7 @@ const Lowerer = struct {
                 .i64 => &one.i64_,
                 .f32 => &one.f32_,
                 .f64 => &one.f64_,
+                .v128 => &.{.v128},
                 .funcref => &.{.funcref},
                 .externref => &.{.externref},
             } },
@@ -1014,7 +1022,7 @@ const Lowerer = struct {
         const base = try self.operandBase(c.types);
         for (c.slots, 0..) |dst, k| {
             const s = try self.operand(&self.stack.items[base + k]);
-            if (s != dst) try self.a.copy(s, dst);
+            try self.t.copyValue(c.types[k], s, dst);
         }
     }
 
@@ -1871,14 +1879,14 @@ const Lowerer = struct {
             if (entry.kind == .shared and move.src != move.dst) {
                 for (moves[0..k]) |earlier| if (earlier.dst == move.src) {
                     move.src = try self.tempOf(ty);
-                    try self.a.copy(entry.sym, move.src);
+                    try self.t.copyValue(ty, entry.sym, move.src);
                     move.staged = true;
                     break;
                 };
             }
         }
         for (moves, types) |move, ty| {
-            if (move.src != move.dst) try self.a.copy(move.src, move.dst);
+            try self.t.copyValue(ty, move.src, move.dst);
             if (move.staged) try self.freeTemp(try self.valPool(ty), move.src);
         }
         try self.jumpBack();
@@ -2119,6 +2127,17 @@ const Lowerer = struct {
                 if (segment >= self.t.mod.datas.len) return self.t.fail(error.Invalid, "data.drop refers to missing segment {d}", .{segment});
                 if (self.t.mod.datas[segment].passive) try self.a.copy(try self.t.emptySegment(), try self.t.segmentSym(segment));
             },
+            .pack_words => {
+                const high = try self.pop();
+                const low = try self.pop();
+                if (low.ty != .i64 or high.ty != .i64) return error.Invalid;
+                const pool = try self.valPool(.v128);
+                const dst = try self.newTemp(pool);
+                try self.store(high, dst + 1);
+                try self.store(low, dst);
+                try self.push(.{ .ty = .v128, .kind = .temp, .owned = true, .pool = pool, .sym = dst });
+            },
+            .simd => |v| try self.lowerSimd(v),
             .atomic => return self.t.fail(error.Unsupported, "function {s} uses atomic instructions (threads proposal); the Udon VM runs one thread. `wasdon-zig inspect` lists everything a module needs", .{self.f.name}),
 
             .i32_eqz => try self.eqz(.i32),
@@ -2244,6 +2263,54 @@ const Lowerer = struct {
             inline else => |_, tag| return self.lowerBody(&@field(snippets, @tagName(tag))),
         }
         return true;
+    }
+
+    fn lowerSimd(self: *Lowerer, v: wasm.instruction.Simd) Error!void {
+        switch (v.op) {
+            .v128_const => try self.push(.{ .ty = .v128, .kind = .alias, .sym = try self.t.vectorConst(v.bytes) }),
+            .i64x2_extract_lane => {
+                var vec = try self.pop();
+                if (vec.ty != .v128 or v.lane >= 2) return error.Invalid;
+                const word = (try self.operand(&vec)) + v.lane;
+                if (vec.kind == .local or vec.kind == .alias) {
+                    vec.sym = word;
+                    vec.ty = .i64;
+                    vec.nonneg = false;
+                    vec.fits_i32 = false;
+                    try self.push(vec);
+                } else {
+                    const pool = try self.valPool(.i64);
+                    const dst = try self.newTemp(pool);
+                    try self.a.copy(word, dst);
+                    try self.release(vec);
+                    try self.push(.{ .ty = .i64, .kind = .temp, .owned = true, .pool = pool, .sym = dst });
+                }
+            },
+            .v128_and, .v128_or, .v128_xor, .i64x2_add, .i64x2_sub => {
+                var right = try self.pop();
+                var left = try self.pop();
+                if (left.ty != .v128 or right.ty != .v128) return error.Invalid;
+                const lhs = try self.operand(&left);
+                const rhs = try self.operand(&right);
+                const pool = try self.valPool(.v128);
+                const dst = try self.newTemp(pool);
+                const op: Bin = switch (v.op) {
+                    .v128_and => .and_,
+                    .v128_or => .or_,
+                    .v128_xor => .xor,
+                    .i64x2_add => .add,
+                    .i64x2_sub => .sub,
+                    else => unreachable,
+                };
+                const sig = binSig(.i64, op);
+                try self.a.call(sig, &.{ lhs, rhs, dst });
+                try self.a.call(sig, &.{ lhs + 1, rhs + 1, dst + 1 });
+                try self.release(left);
+                try self.release(right);
+                try self.push(.{ .ty = .v128, .kind = .temp, .owned = true, .pool = pool, .sym = dst });
+            },
+            else => return error.Invalid,
+        }
     }
 
     fn global(self: *Lowerer, i: u32) Error!tr.Global {
@@ -2995,7 +3062,7 @@ const Lowerer = struct {
             // Skip the copy when the kept operand is the selected one.
             try self.branchIf(&c, keep_first, end);
             try self.release(c);
-            try self.a.copy(so, kept.sym);
+            try self.t.copyValue(ty, so, kept.sym);
             self.a.bind(end);
             try self.release(other);
             kept.def = no_def;
@@ -3010,10 +3077,10 @@ const Lowerer = struct {
         const second = try self.a.newLabel();
         try self.branchIf(&c, false, second);
         try self.release(c);
-        try self.a.copy(first, d);
+        try self.t.copyValue(ty, first, d);
         try self.a.jump(end);
         self.a.bind(second);
-        try self.a.copy(second_sym, d);
+        try self.t.copyValue(ty, second_sym, d);
         self.a.bind(end);
         try self.release(v1);
         try self.release(v2);
@@ -3222,6 +3289,7 @@ const Lowerer = struct {
         } else {
             const set = switch (ty) {
                 .funcref, .externref => unreachable,
+                .v128 => unreachable,
                 .i32 => "SystemInt32Array.__Set__SystemInt32_SystemInt32__SystemVoid",
                 .i64 => "SystemInt64Array.__Set__SystemInt32_SystemInt64__SystemVoid",
                 .f32 => "SystemSingleArray.__Set__SystemInt32_SystemSingle__SystemVoid",
@@ -3502,15 +3570,19 @@ const Lowerer = struct {
                 if ((e.kind == .local or e.kind == .byte_local) and e.local == i) break true;
             } else false;
             if (!pending and !self.t.options.disable.liveness and !self.live.liveAfter(call, i)) continue;
-            if (!self.t.options.disable.frame_constants) {
+            if (self.f.local_types[i] != .v128 and !self.t.options.disable.frame_constants) {
                 if (self.local_constants[i]) |bits| {
                     try constants.append(a, .{ .src = if (self.f.unsigned[i]) try self.t.unsignedConst(self.f.local_types[i], bits) else try self.t.constSym(self.f.local_types[i], bits), .dst = sym });
                     continue;
                 }
             }
             try list.append(a, sym);
+            if (self.f.local_types[i] == .v128) try list.append(a, sym + 1);
         }
-        for (self.stack.items[0..below]) |e| if (e.owned) try list.append(a, e.sym);
+        for (self.stack.items[0..below]) |e| if (e.owned) {
+            try list.append(a, e.sym);
+            if (e.ty == .v128) try list.append(a, e.sym + 1);
+        };
         if (self.f.ret == .indirect) try list.append(a, self.f.ra);
         return .{ .slots = list.items, .constants = constants.items };
     }
@@ -3553,7 +3625,7 @@ const Lowerer = struct {
                 try self.store(e, dsts[k]);
             } else {
                 const s = try self.operand(&e);
-                if (s != dsts[k]) try self.a.copy(s, dsts[k]);
+                try self.t.copyValue(e.ty, s, dsts[k]);
                 try self.release(e);
             }
         }
@@ -3673,6 +3745,8 @@ const Lowerer = struct {
     fn lowerImportCall(self: *Lowerer, idx: u32) Error!void {
         const imp = self.t.funcs[idx].import.?;
         const ty = self.t.funcs[idx].ty;
+        if (std.mem.indexOfScalar(ValType, ty.params, .v128) != null or std.mem.indexOfScalar(ValType, ty.results, .v128) != null)
+            return self.t.fail(error.Unsupported, "Udon host import '{s}' requires scalar arguments and results", .{imp.name});
         if (self.t.field_access.get(idx)) |fa| return self.lowerFieldAccess(fa, imp, ty);
         const wasi = @import("wasi.zig");
         if (std.mem.eql(u8, imp.module, wasi.halt_module) and std.mem.eql(u8, imp.name, wasi.halt_name)) {
@@ -3807,6 +3881,7 @@ const Lowerer = struct {
                 const addr = try self.operand(e);
                 try self.push(.{ .ty = .i32, .kind = .alias, .sym = addr });
                 _ = try self.lowerInstr(switch (vt) {
+                    .v128 => unreachable,
                     .i32 => .{ .i32_load = .{ .@"align" = 0, .offset = 0 } },
                     .i64 => .{ .i64_load = .{ .@"align" = 0, .offset = 0 } },
                     .f32 => .{ .f32_load = .{ .@"align" = 0, .offset = 0 } },

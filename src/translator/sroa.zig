@@ -31,7 +31,7 @@ const Slot = struct {
     fn memOp(s: Slot, store: bool) I {
         const m = wasm.instruction.MemArg{ .@"align" = 0, .offset = s.offset };
         return switch (s.ty) {
-            .funcref, .externref => unreachable, // Linear memory slots only hold numbers.
+            .v128, .funcref, .externref => unreachable, // Linear memory slots only hold numbers.
             .i32 => if (store) .{ .i32_store = m } else .{ .i32_load = m },
             .i64 => if (store) .{ .i64_store = m } else .{ .i64_load = m },
             .f32 => if (store) .{ .f32_store = m } else .{ .f32_load = m },

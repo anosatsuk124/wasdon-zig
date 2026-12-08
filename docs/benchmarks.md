@@ -1740,6 +1740,25 @@ tail calls forward one continuation across all 512 transfers, keeping
 stack use constant. They execute 256 more instructions in this scenario
 and make the same number of extern calls.
 
+## Fixed-width SIMD dot product
+
+Both kernels reduce 32 signed 16-bit products from the same two 64-byte
+arrays to an `i32` result global. The scalar loop reads two signed
+halfwords per iteration. The SIMD loop reads two vectors, uses
+`i32x4.dot_i16x8_s` and accumulates four lanes before reducing them.
+These figures cover one `dot` event after initialization, with default
+translator options, in standalone modules containing just the kernel,
+memory, result global and an empty initialization event.
+
+| Kernel | Heap slots | Code bytes | Executed Udon instructions | Executed externs |
+|---|---:|---:|---:|---:|
+| Scalar | 38 | 1,660 | 1,021 | 263 |
+| Fixed-width SIMD | 65 | 3,988 | 1,665 | 385 |
+
+The SIMD loop makes four iterations. Unpacking the lanes and checking the
+vector memory ranges account for the higher instruction count. The
+[SIMD specification](spec_simd.md) describes the lowering and conformance cases.
+
 ## How the numbers are produced
 
 ```sh
