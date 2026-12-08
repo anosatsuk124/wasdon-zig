@@ -1315,6 +1315,74 @@ Each cell below gives the baseline and integrated counts.
 | `bench-lz-codec` | 879,877 → 871,695 | 178,381 → 177,765 | 2,126,281 → 2,112,265 | 6,152 → 5,848 | 116 → 117 |
 | `bench-kmp-search` | 616,854 → 510,118 | 140,200 → 107,356 | 1,527,580 → 1,248,412 | 4,144 → 4,988 | 97 → 96 |
 
+## Assembly constants, memory ranges and dominator value numbering
+
+The two stored snapshots cover 27 workloads. Counts are summed across those workloads. Each ratio is the geometric mean of the per-workload earlier count divided by the new count. A ratio above one means the metric decreased.
+
+| Metric | v0.3.2 | After Wave 4 | After Wave 5A | v0.3.2 / 5A | Wave 4 / 5A |
+|---|---:|---:|---:|---:|---:|
+| Executed instructions | 32,326,487 | 30,412,192 | 30,286,711 | 1.1063× | 1.0051× |
+| Executed EXTERNs | 6,952,325 | 6,532,458 | 6,498,135 | 1.0988× | 1.0022× |
+| Weighted cost | 82,149,029 | 77,744,419 | 77,416,723 | 1.0946× | 1.0035× |
+| Code bytes | 875,324 | 883,704 | 876,072 | 0.8895× | 1.0070× |
+| Heap slots | 9,644 | 7,739 | 7,686 | 1.1131× | 1.0010× |
+
+The extended comparison uses the same 35 guest inputs as the integrated Wave 4 table, including the original 1,162,332-byte Rhai binary. With seven alternating ReleaseFast CLI measurements per revision after a warm-up, median Rhai translation and rendering to `/dev/null` took **0.569 s at `f83f850` and 0.679 s with Wave 5A**. Both processes loaded the same node catalog and ran on the same performance core.
+
+| Rhai, identical guest | v0.3.2 | After Wave 4 | After Wave 5A |
+|---|---:|---:|---:|
+| Executed instructions | 651,958,367 | 620,074,722 | 613,315,828 |
+| Executed EXTERNs | 118,927,412 | 112,612,797 | 111,629,771 |
+| Weighted cost | 1,611,670,382 | 1,543,408,358 | 1,529,900,699 |
+| Code bytes | 10,319,992 | 9,990,448 | 9,890,324 |
+| Heap slots | 68,128 | 47,577 | 47,246 |
+| Static instructions | 1,334,129 | 1,288,071 | 1,274,222 |
+| Static EXTERNs | 239,205 | 231,714 | 230,264 |
+
+The clean Zig 0.16.0 and Rust 1.94.0 build produced a 1,162,357-byte Rhai guest with different Wasm code bytes. Its scenario executed 612,854,348 instructions and 111,534,017 EXTERNs at a weighted cost of 1,528,605,009. Its assembled size and heap requirement matched the pinned guest.
+
+Ragdoll saves 32,720 executed EXTERNs and stencil saves 1,232. N-body has the same dynamic counts and uses three additional heap slots. Weighted cost falls or holds steady on all 35 matched workloads.
+
+Changes below are Wave 5A minus Wave 4 on the matched inputs. Negative values indicate reductions. Standard kernels count the `Run` event.
+
+| Workload | Executed instructions Δ | Executed EXTERNs Δ | Weighted cost Δ | Code bytes Δ | Heap slots Δ |
+|---|---:|---:|---:|---:|---:|
+| `wasm-bench` | -428 | -106 | -1,069 | -572 | -2 |
+| `udon-orbit` | -1 | 0 | -2 | -8 | 0 |
+| `pi` | -8 | 0 | -11 | -56 | +2 |
+| `mandelbrot` | -1 | 0 | -2 | -8 | 0 |
+| `image-codec` | -25,758 | 0 | -34,314 | -340 | -4 |
+| `ragdoll` | -59,367 | -32,720 | -231,862 | -232 | -2 |
+| `blockfall` | -5,849 | -189 | -8,898 | -604 | -7 |
+| `sort-bench-zig` | -51 | -6 | -94 | -120 | 0 |
+| `grid-bench` | -1 | 0 | -2 | -208 | 0 |
+| `julia-reference` | -4 | 0 | -6 | -28 | +2 |
+| `wasi-hello` | -115 | -5 | -181 | -4,544 | -38 |
+| `bench-usharp` | 0 | 0 | 0 | 0 | 0 |
+| `bench-zig` | -1 | 0 | -2 | -8 | +1 |
+| `wasm-bench-rs` | -271 | -39 | -544 | -144 | -4 |
+| `wasm-bench-alloc-rs` | -10,652 | -986 | -19,894 | -1,356 | -22 |
+| `udon-orbit-rs` | -1 | 0 | -2 | -8 | 0 |
+| `bench-rs` | -1 | 0 | -2 | -8 | +1 |
+| `sort-bench-rs` | -55 | -7 | -107 | -152 | 0 |
+| `grid-bench-rs` | -1 | 0 | -2 | -592 | +1 |
+| `bench-wasi-rs` | -270 | -4 | -381 | -3,476 | -17 |
+| `rhai-bench-rs` | -6,758,894 | -983,026 | -13,507,659 | -100,124 | -331 |
+| `bench-poly-matmul` | -768 | 0 | -1,024 | -48 | 0 |
+| `bench-poly-stencil` | -4,928 | -1,232 | -12,320 | -104 | +4 |
+| `bench-embench-crc32` | 0 | 0 | 0 | -8 | 0 |
+| `bench-embench-sha256` | -283 | -64 | -676 | -284 | -7 |
+| `bench-embench-fsm` | -12,081 | 0 | -16,108 | -48 | 0 |
+| `bench-coremark-list` | 0 | 0 | 0 | -8 | +1 |
+| `bench-algo-sort` | -13,326 | -1 | -17,773 | -156 | -4 |
+| `bench-algo-dijkstra` | -2,496 | 0 | -3,332 | -160 | -4 |
+| `bench-clbg-nbody` | 0 | 0 | 0 | -8 | +3 |
+| `bench-clbg-bintree` | 0 | 0 | 0 | -8 | +1 |
+| `bench-int64-mont` | 0 | 0 | 0 | -8 | 0 |
+| `bench-vm-dispatch` | 0 | 0 | 0 | -8 | 0 |
+| `bench-lz-codec` | 0 | 0 | 0 | -8 | +1 |
+| `bench-kmp-search` | -15 | 0 | -20 | -48 | 0 |
+
 ## How the numbers are produced
 
 ```sh

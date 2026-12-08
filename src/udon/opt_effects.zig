@@ -11,7 +11,66 @@ fn one(name: []const u8, names: []const []const u8) bool {
 const numbers = &.{ "SystemInt32", "SystemUInt32", "SystemInt64", "SystemUInt64", "SystemSingle", "SystemDouble", "SystemBoolean", "SystemByte" };
 const floats = &.{ "SystemSingle", "SystemDouble" };
 
-pub const Effect = enum { unknown, pure, guard, div_rem, read, get, set, write_array, block_copy };
+pub const Effect = enum { unknown, pure, checked, guard, div_rem, read, get, set, write_array, block_copy };
+
+pub const IntOp = enum {
+    add,
+    sub,
+    mul,
+    and_,
+    or_,
+    xor,
+    shl,
+    shr,
+    eq_,
+    ne,
+    lt,
+    le,
+    gt,
+    ge,
+
+    fn of(s: *const nodes.Signature) ?IntOp {
+        const t = s.type_name;
+        if (!one(t, &.{ "SystemInt32", "SystemUInt32" }) or s.args_len != 2 or !eq(u8, s.args()[0].type_name, t)) return null;
+        const ops = std.StaticStringMap(IntOp).initComptime(.{
+            .{ "op_Addition", .add },    .{ "op_Subtraction", .sub },       .{ "op_Multiplication", .mul },
+            .{ "op_LogicalAnd", .and_ }, .{ "op_LogicalOr", .or_ },         .{ "op_LogicalXor", .xor },
+            .{ "op_LeftShift", .shl },   .{ "op_RightShift", .shr },        .{ "op_Equality", .eq_ },
+            .{ "op_Inequality", .ne },   .{ "op_LessThan", .lt },           .{ "op_LessThanOrEqual", .le },
+            .{ "op_GreaterThan", .gt },  .{ "op_GreaterThanOrEqual", .ge },
+        });
+        const op = ops.get(s.method) orelse return null;
+        if (!eq(u8, s.args()[1].type_name, if (op == .shl or op == .shr) "SystemInt32" else t) or
+            !eq(u8, s.ret, if (op.comparison()) "SystemBoolean" else t)) return null;
+        return op;
+    }
+
+    pub fn comparison(op: IntOp) bool {
+        return @intFromEnum(op) >= @intFromEnum(IntOp.eq_);
+    }
+
+    pub fn eval(op: IntOp, a: u32, b: u32, signed: bool) u32 {
+        const x: i32 = @bitCast(a);
+        const y: i32 = @bitCast(b);
+        const n: u5 = @truncate(b);
+        return switch (op) {
+            .add => a +% b,
+            .sub => a -% b,
+            .mul => a *% b,
+            .and_ => a & b,
+            .or_ => a | b,
+            .xor => a ^ b,
+            .shl => a << n,
+            .shr => if (signed) @bitCast(x >> n) else a >> n,
+            .eq_ => @intFromBool(a == b),
+            .ne => @intFromBool(a != b),
+            .lt => @intFromBool(if (signed) x < y else a < b),
+            .le => @intFromBool(if (signed) x <= y else a <= b),
+            .gt => @intFromBool(if (signed) x > y else a > b),
+            .ge => @intFromBool(if (signed) x >= y else a >= b),
+        };
+    }
+};
 
 pub const Family = enum {
     unknown,
@@ -47,6 +106,13 @@ pub const Info = struct {
     commutes: bool = false,
     inverse: ?[]const u8 = null,
     reflects_heap: bool = false,
+    int_op: ?IntOp = null,
+    converts_u32: bool = false,
+    bool_to_int: bool = false,
+    allocates: bool = false,
+    from_base64: bool = false,
+    clear: bool = false,
+    width: u8 = 0,
 
     pub fn init(name: []const u8) Info {
         const sig = nodes.parseSignature(name) orelse return .{};
@@ -61,6 +127,16 @@ pub const Info = struct {
             info.argc += 1;
         }
         info.effect = classify(&sig, &info);
+        info.int_op = IntOp.of(&sig);
+        info.converts_u32 = eq(u8, name, "SystemConvert.__ToUInt32__SystemInt32__SystemUInt32");
+        info.bool_to_int = eq(u8, name, "SystemConvert.__ToInt32__SystemBoolean__SystemInt32");
+        info.clear = eq(u8, name, "SystemArray.__Clear__SystemArray_SystemInt32_SystemInt32__SystemVoid");
+        info.allocates = eq(u8, sig.method, "ctor") and Family.of(sig.ret) != .unknown and eq(u8, sig.ret, sig.type_name) and sig.args_len == 1 and eq(u8, sig.args()[0].type_name, "SystemInt32");
+        info.from_base64 = eq(u8, name, "SystemConvert.__FromBase64String__SystemString__SystemByteArray");
+        if (info.effect == .read or info.effect == .get or info.effect == .set) {
+            const t = info.types[info.argc - 1];
+            info.width = if (one(t, &.{ "SystemByte", "SystemBoolean" })) 1 else if (one(t, &.{ "SystemUInt16", "SystemInt16" })) 2 else if (one(t, &.{ "SystemInt32", "SystemUInt32", "SystemSingle" })) 4 else if (one(t, &.{ "SystemInt64", "SystemUInt64", "SystemDouble" })) 8 else 0;
+        }
         if (info.effect != .unknown) {
             const writers: u32 = switch (info.effect) {
                 .set, .write_array, .block_copy => 0,

@@ -233,7 +233,7 @@ including when the callee immediately follows the call. A one-operand
 `COPY` still consumes the caller's parked address. Assembly with an
 unrecognized stack layout passes through in its original form.
 
-**Values and traps.** Within a block, a copy between identical declared types
+**Values and traps.** A copy between identical declared types
 can supply a later input directly. A private result used only by a later
 copy can be written to the copy's destination when intervening operations
 cannot observe that write. Arithmetic on known primitive types can share an
@@ -242,8 +242,8 @@ addition and multiplication can share results with reversed operands.
 Floating-point arithmetic retains operand order to preserve signed zero and
 observable NaN bits.
 
-The first checked conversion or array read still executes when its result is
-dead. Its successful completion allows a duplicate guard or read on the same
+The first checked conversion or array read that can still trap executes even
+when its result is dead. Successful completion allows a duplicate on the same
 values to reuse the earlier result. A successful element store can likewise
 supply a later read. Writes invalidate cached reads of arrays that could
 alias the destination. For example, copying an integer scratch buffer into
@@ -259,6 +259,45 @@ and UInt64 array accesses track writes to their respective array types.
 `Math.DivRem` can trap and writes both the quotient and the reference
 remainder. The optimizer retains the call and invalidates both values.
 
+Integer literal slots and their copies supply constants for signed and
+unsigned 32-bit arithmetic, bit operations, shifts and comparisons. Shift
+counts use their low five bits. Additions of constant displacements wrap at
+32 bits and can share the original base until that slot changes. A known
+nonnegative `Int32` converts directly to a `UInt32` literal. Host fields
+can change between events, so their initial values alone cannot establish
+a constant. The assembler represents Boolean false with a default slot.
+When a comparison yields true, a conditional branch can use that truth directly.
+A Boolean value needed on the heap can use `Convert.ToBoolean(1)`. New
+literal slots count toward the VM heap limit together with the distinct
+EXTERN signatures. If the optimized layout exceeds that limit, the
+assembler keeps the original layout.
+
+**Byte ranges.** A successful load establishes both its value and the
+validity of the range it read. A store at a disjoint constant address, or
+at a disjoint offset of the same unchanged base, preserves the value.
+Both successful indices lie between zero and `Int32.MaxValue`, so their
+signed difference is strictly within ±2³¹. For offsets of magnitude below
+one million, that difference equals the difference of the offsets even if
+the address additions wrapped. The pass uses this proof for ranges of
+1–1,024 bytes.
+
+A full-width copy from element zero of a typed store buffer can supply a
+later `BitConverter` read of the same bytes and primitive type. This also
+preserves the bit pattern of floating-point stores. A byte element store
+can supply `ByteArray.Get` directly. Changing the stored value's slot,
+replacing the array, or writing a possibly overlapping range invalidates
+the corresponding reuse.
+
+Within one block an exact overwrite can remove an earlier store when the
+intervening operations preserve its fault behavior and cannot observe its
+bytes. Adjacent clears and copies can combine in either address order.
+The second operation must be in bounds whenever the first succeeds.
+A fresh allocation, its known length, or successful accesses can supply
+this proof. Copies also require distinct arrays or disjoint complete
+source and destination ranges. For example, copying bytes 0→1 and then
+1→2 in the same array propagates byte 0 twice. Both copies must execute.
+Similarly, a fault in the second clear leaves the first clear visible.
+
 **Control flow and heap lifetime.** Reachability starts at exported events
 and includes labels whose addresses are used by reachable code or retained
 heap initializers. Direct jumps, return-address constants and address-table
@@ -273,6 +312,14 @@ Shared temporary values die at these transfers. A computed branch inside
 a function can still read its incoming temporary values. This distinction
 also applies to functions with several callers that park return addresses
 on the operand stack.
+
+A Cooper–Harvey–Kennedy dominator tree scopes value numbering. A block
+inherits constants, addresses, pure results, successful guards and loads
+from its immediate dominator. At a join the pass walks the intervening
+predecessors, including back edges. It invalidates changed slots before
+using the surviving addresses to identify possibly overlapping writes.
+Returning from a dominator subtree restores its parent's facts.
+Independent event entries and indirect targets start with a fresh scope.
 
 The optimizer computes backward liveness with bitsets of private slots.
 When the three block-by-slot matrices would exceed 24 MiB, a slot read

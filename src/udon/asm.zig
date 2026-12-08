@@ -78,12 +78,16 @@ pub const Asm = struct {
     extern_ids: std.StringHashMapUnmanaged(u32) = .empty,
     // Optimized copies of otherwise borrowed address-table initializers.
     owned_tables: std.ArrayList([]Label) = .empty,
+    // Literal slots introduced after lowering own their generated names.
+    owned_names: std.ArrayList([]const u8) = .empty,
 
     pub fn init(gpa: std.mem.Allocator) Asm {
         return .{ .gpa = gpa };
     }
 
     pub fn deinit(self: *Asm) void {
+        for (self.owned_names.items) |name| self.gpa.free(name);
+        self.owned_names.deinit(self.gpa);
         for (self.owned_tables.items) |table| self.gpa.free(table);
         self.owned_tables.deinit(self.gpa);
         self.vars.deinit(self.gpa);
