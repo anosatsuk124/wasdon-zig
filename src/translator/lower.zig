@@ -242,6 +242,8 @@ pub fn lowerFunction(t: *Translator, func_index: u32) Error!void {
     try l.run(code);
 }
 
+const table_ops = @import("tables.zig");
+
 const Lowerer = struct {
     t: *Translator,
     a: *Asm,
@@ -976,6 +978,8 @@ const Lowerer = struct {
                 .i64 => &one.i64_,
                 .f32 => &one.f32_,
                 .f64 => &one.f64_,
+                .funcref => &.{.funcref},
+                .externref => &.{.externref},
             } },
             .type_index => |i| blk: {
                 if (i >= self.t.mod.types_.len) return self.t.fail(error.Invalid, "block type index {d} out of range", .{i});
@@ -1363,7 +1367,7 @@ const Lowerer = struct {
                     try self.pushI32(body[pc + 1].i32_const);
                     try self.pushI32(0);
                     try self.push(condition);
-                    try self.lowerSelect();
+                    try self.lowerSelect(null);
                     pc += 2;
                     continue;
                 }
@@ -1963,7 +1967,7 @@ const Lowerer = struct {
             },
             .call_indirect, .return_call_indirect => |ty| {
                 try self.flushLoads();
-                try self.lowerCallIndirect(ty, ins == .return_call_indirect);
+                try self.lowerCallIndirect(ty.type_index, ty.table, ins == .return_call_indirect);
                 if (ins == .return_call_indirect) return false;
                 self.forgetDerived();
             },
@@ -1973,7 +1977,21 @@ const Lowerer = struct {
                 if (e.kind == .mem) try self.loadNow(&e);
                 try self.release(e);
             },
-            .select => try self.lowerSelect(),
+            .select => try self.lowerSelect(null),
+            .select_t => |types_| {
+                if (types_.len != 1) return self.t.fail(error.Invalid, "typed select requires one result type", .{});
+                try self.lowerSelect(types_[0]);
+            },
+            .ref_func => |f| try self.push(.{ .ty = .funcref, .kind = .alias, .sym = try self.t.funcRef(f) }),
+            .ref_null => |ty| try self.pushConst(ty.valType(), 0),
+            .ref_is_null => {
+                var v = try self.pop();
+                if (!v.ty.isRef()) return self.t.fail(error.Invalid, "ref.is_null expects a reference", .{});
+                const eq = if (v.ty == .funcref) "SystemUInt32.__op_Equality__SystemUInt32_SystemUInt32__SystemBoolean" else table_ops.object_eq;
+                try self.resultCond(eq, null, &.{ try self.operand(&v), try self.t.constSym(v.ty, 0) });
+                try self.release(v);
+            },
+            .table_get, .table_set, .table_fill, .table_size, .table_grow, .table_copy, .table_init, .elem_drop => try self.lowerTable(ins),
 
             .local_get => |i| if (self.invariant_shadows.get(i)) |v| {
                 try self.push(v);
@@ -2922,10 +2940,12 @@ const Lowerer = struct {
         try self.simple(.i32, 1, "SystemConvert.__ToInt32__SystemInt64__SystemInt32");
     }
 
-    fn lowerSelect(self: *Lowerer) Error!void {
+    fn lowerSelect(self: *Lowerer, annotated: ?ValType) Error!void {
         var c = try self.pop();
         var v2 = try self.pop();
         var v1 = try self.pop();
+        if (c.ty != .i32 or v1.ty != v2.ty or (if (annotated) |ty| ty != v1.ty else v1.ty.isRef()))
+            return self.t.fail(error.Invalid, "select operands do not match its type", .{});
         if (c.kind == .konst) {
             // Both operands of a select evaluate, including trapping loads.
             const discarded = if (c.bits != 0) &v2 else &v1;
@@ -2961,7 +2981,7 @@ const Lowerer = struct {
             return self.push(.{ .ty = .i32, .kind = .cond, .sym = dst, .pool = pool, .owned = true, .nonneg = true });
         }
         // Materialize both arms before branching, including trapping loads.
-        const prefer_unsigned = if (self.current) |site| site.* == .select and (self.f.unsigned_ops.get(site) orelse false) else false;
+        const prefer_unsigned = if (self.current) |site| (site.* == .select or site.* == .select_t) and (self.f.unsigned_ops.get(site) orelse false) else false;
         const unsigned = (v1.uint or v2.uint or prefer_unsigned) and (v1.uint or v1.kind == .konst or uintLoad(v1)) and (v2.uint or v2.kind == .konst or uintLoad(v2));
         const first = if (unsigned) try self.uintOperand(&v1) else try self.operand(&v1);
         const second_sym = if (unsigned) try self.uintOperand(&v2) else try self.operand(&v2);
@@ -3201,6 +3221,7 @@ const Lowerer = struct {
             try self.a.call(block_copy, &.{ arr, c0, mem.sym, sa, n });
         } else {
             const set = switch (ty) {
+                .funcref, .externref => unreachable,
                 .i32 => "SystemInt32Array.__Set__SystemInt32_SystemInt32__SystemVoid",
                 .i64 => "SystemInt64Array.__Set__SystemInt32_SystemInt64__SystemVoid",
                 .f32 => "SystemSingleArray.__Set__SystemInt32_SystemSingle__SystemVoid",
@@ -3233,6 +3254,76 @@ const Lowerer = struct {
         try self.flushShared(null, self.stack.items.len - 1);
         try self.callRoutine(try self.t.growRoutine(), 1);
         try self.push(.{ .ty = .i32, .kind = .shared, .sym = try self.t.retSym(0, .i32) });
+    }
+
+    fn lowerTable(self: *Lowerer, ins: Instruction) Error!void {
+        try self.flushLoads();
+        if (ins == .elem_drop) {
+            const dst = try table_ops.segment(self.t, ins.elem_drop);
+            return self.a.copy(try table_ops.empty(self.t, self.t.mod.elements[ins.elem_drop].ty), dst);
+        }
+        const idx = switch (ins) {
+            .table_get, .table_set, .table_fill, .table_size, .table_grow => |i| i,
+            .table_copy => |op| op.dst,
+            .table_init => |op| op.table,
+            else => unreachable,
+        };
+        const tbl = try table_ops.get(self.t, idx);
+        const ty = tbl.ty.elem.valType();
+        const args: []const ValType = switch (ins) {
+            .table_size => &.{},
+            .table_get => &.{.i32},
+            .table_set => &.{ .i32, ty },
+            .table_grow => &.{ ty, .i32 },
+            .table_fill => &.{ .i32, ty, .i32 },
+            .table_copy, .table_init => &.{ .i32, .i32, .i32 },
+            else => unreachable,
+        };
+        if (self.stack.items.len < args.len) return self.t.fail(error.Invalid, "table operand stack underflow", .{});
+        const base = self.stack.items.len - args.len;
+        for (self.stack.items[base..], args) |v, want| if (v.ty != want)
+            return self.t.fail(error.Invalid, "expected {t} for {t} operand", .{ want, std.meta.activeTag(ins) });
+        switch (ins) {
+            .table_size => try self.push(.{ .ty = .i32, .kind = .shared, .sym = tbl.size }),
+            .table_get => {
+                var i = try self.pop();
+                try self.result(ty, table_ops.ops(tbl.ty.elem).get, &.{ tbl.array, try self.operand(&i) });
+                try self.release(i);
+            },
+            .table_set => {
+                var v = try self.pop();
+                var i = try self.pop();
+                try self.a.call(table_ops.ops(tbl.ty.elem).set, &.{ tbl.array, try self.operand(&i), try self.operand(&v) });
+                try self.release(v);
+                try self.release(i);
+            },
+            .table_fill, .table_grow => {
+                const grow = ins == .table_grow;
+                if (grow) try self.flushShared(null, base);
+                try self.callRoutine(try table_ops.routine(self.t, tbl, grow), args.len);
+                if (grow) try self.push(.{ .ty = .i32, .kind = .shared, .sym = try self.t.retSym(0, .i32) });
+            },
+            .table_copy, .table_init => {
+                const src = if (ins == .table_copy) blk: {
+                    const other = try table_ops.get(self.t, ins.table_copy.src);
+                    if (other.ty.elem != tbl.ty.elem) return self.t.fail(error.Invalid, "table.copy element type mismatch", .{});
+                    break :blk other.array;
+                } else blk: {
+                    const elem = ins.table_init.elem;
+                    const arr = try table_ops.segment(self.t, elem);
+                    if (self.t.mod.elements[elem].ty != tbl.ty.elem) return self.t.fail(error.Invalid, "table.init element type mismatch", .{});
+                    break :blk arr;
+                };
+                var n = try self.pop();
+                var s = try self.pop();
+                var d = try self.pop();
+                try self.a.call(table_ops.copy, &.{ src, try self.operand(&s), tbl.array, try self.operand(&d), try self.operand(&n) });
+                try self.release(n);
+                try self.release(s);
+                try self.release(d);
+            },
+            else => unreachable,
+        }
     }
 
     fn memoryCopy(self: *Lowerer) Error!void {
@@ -3531,11 +3622,14 @@ const Lowerer = struct {
         } else try self.pushResultsOf(callee.ty);
     }
 
-    fn lowerCallIndirect(self: *Lowerer, type_index: u32, tail: bool) Error!void {
+    fn lowerCallIndirect(self: *Lowerer, type_index: u32, table_index: u32, tail: bool) Error!void {
+        const tbl = try table_ops.get(self.t, table_index);
+        if (tbl.ty.elem != .funcref) return self.t.fail(error.Invalid, "call_indirect requires a funcref table", .{});
         if (type_index >= self.t.mod.types_.len) return self.t.fail(error.Invalid, "call_indirect type index {d} out of range", .{type_index});
         const ty = self.t.mod.types_[type_index];
         if (tail) try self.checkTailResults(ty);
         var index = try self.pop();
+        if (index.ty != .i32) return self.t.fail(error.Invalid, "indirect call table index must be an i32", .{});
         const n = ty.params.len;
         const below = try self.operandBase(ty.params);
         if (!tail) {
@@ -3554,10 +3648,10 @@ const Lowerer = struct {
         // Look the target up last, so the final argument's computation can
         // still be retargeted above.
         const target = try self.t.returnSlot();
-        try self.a.call("SystemUInt32Array.__Get__SystemInt32__SystemUInt32", &.{ try self.t.tableSym(), try self.operand(&index), target });
+        try self.a.call("SystemUInt32Array.__Get__SystemInt32__SystemUInt32", &.{ tbl.array, try self.operand(&index), target });
         try self.release(index);
         if (self.t.dispatch_expected) |expected|
-            try self.a.copy(try self.t.constI32(@intCast(self.t.dispatch_ids[type_index].?)), expected);
+            try self.a.copy(try self.t.constI32(@intCast(self.t.cg.canonical_type[type_index])), expected);
         if (tail) {
             try self.forwardReturn(try self.t.indRa());
             return self.a.functionJump(.jump_indirect, target);
@@ -3657,7 +3751,16 @@ const Lowerer = struct {
             if (s.marshal and n_str == 0) continue;
             if (sdk and s.marshal) continue;
             const expect = args.len + @intFromBool(s.inst) + (if (s.marshal) n_str else 0);
-            if (w == expect or (!sdk and sig.isGeneric() and w > expect)) break s;
+            if (w != expect and (sdk or !sig.isGeneric() or w < expect)) continue;
+            if (s.marshal) {
+                var pos: usize = @intFromBool(s.inst);
+                for (args) |arg| {
+                    if (!arg.is_ref and std.mem.eql(u8, arg.type_name, "SystemString")) {
+                        if (ty.params[pos] != .i32 or ty.params[pos + 1] != .i32) break;
+                        pos += 2;
+                    } else pos += 1;
+                } else break s;
+            } else break s;
         } else return self.t.fail(error.Invalid, "import '{s}': {d} WASM parameters do not fit the signature's {d} arguments", .{ imp.name, w, args.len });
         if (self.stack.items.len < w) return self.t.fail(error.Invalid, "operand stack underflow in function {s}", .{self.f.name});
 
@@ -3708,6 +3811,7 @@ const Lowerer = struct {
                     .i64 => .{ .i64_load = .{ .@"align" = 0, .offset = 0 } },
                     .f32 => .{ .f32_load = .{ .@"align" = 0, .offset = 0 } },
                     .f64 => .{ .f64_load = .{ .@"align" = 0, .offset = 0 } },
+                    .funcref, .externref => unreachable,
                 });
                 try self.store(try self.pop(), tmp);
                 try write_backs.append(a, .{ .addr = addr, .tmp = tmp, .ty = vt });
@@ -3782,9 +3886,10 @@ const Lowerer = struct {
                 try self.freeTemp(bytes_pool, bytes);
                 try self.result(if (wide) .i64 else .i32, if (wide) "SystemBitConverter.__ToInt64__SystemByteArray_SystemInt32__SystemInt64" else "SystemBitConverter.__ToInt32__SystemByteArray_SystemInt32__SystemInt32", &.{ bytes, try self.t.constI32(0) });
             } else {
-                // Any other type is an opaque handle carried in an i32.
-                if (want != .i32) return self.t.fail(error.Invalid, "import '{s}' returns {s}; declare its WASM result as i32 (an opaque handle)", .{ imp.name, ret });
-                try self.push(try self.computeWithOrigin(.i32, try self.poolFor(handleType(ret)), name, ops.items, .host_import));
+                // References use Object slots. Legacy i32 handles keep the
+                // concrete host type of their result temporary.
+                if (want != .i32 and want != .externref) return self.t.fail(error.Invalid, "import '{s}' returns {s}; expected externref or an i32 handle", .{ imp.name, ret });
+                try self.push(try self.computeWithOrigin(want, try self.poolFor(if (want == .externref) "SystemObject" else handleType(ret)), name, ops.items, .host_import));
             }
         }
         for (cells.items) |cell| try self.a.call("SystemArray.__SetValue__SystemObject_SystemInt32__SystemVoid", &.{ cell.array, cell.value, try self.t.constI32(0) });
@@ -3809,6 +3914,7 @@ const Lowerer = struct {
             if (e.ty != vt) return self.t.fail(error.Invalid, "import '{s}': a {s} argument must be WASM {t}", .{ imp.name, type_name, vt });
             return self.operand(e);
         }
+        if (e.ty == .externref and nodes.AbiType.of(type_name) == .handle) return self.operand(e);
         const wide = std.mem.eql(u8, type_name, "SystemUInt64");
         if (e.ty != (if (wide) ValType.i64 else ValType.i32))
             return self.t.fail(error.Invalid, "import '{s}': a {s} argument must be WASM {s}", .{ imp.name, type_name, if (wide) "i64" else "i32 (an opaque handle for object types)" });

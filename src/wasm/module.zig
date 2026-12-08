@@ -44,12 +44,12 @@ pub const Export = struct {
 };
 
 pub const Element = struct {
-    table_index: u32,
-    /// Empty for passive and declarative segments, which place nothing in
-    /// the table at instantiation.
-    offset: []const Instruction,
-    init: []const u32, // funcidx sequence
-    active: bool = true,
+    mode: enum { active, passive, declarative } = .active,
+    table_index: u32 = 0,
+    offset: []const Instruction = &.{},
+    ty: types.RefType = .funcref,
+    /// One constant instruction per entry. Legacy function indices normalize to ref.func.
+    init: []const Instruction,
 };
 
 pub const LocalGroup = struct {
@@ -230,19 +230,38 @@ pub fn parseStartSection(payload: []const u8) errors.ParseError!u32 {
     return idx;
 }
 
-/// Element segments in the function-index forms (flags 0–3). The
-/// expression forms (flags 4–7) belong to the reference-types proposal and
-/// are rejected.
+fn decodeFuncRef(_: std.mem.Allocator, r: *Reader) errors.ParseError!Instruction {
+    return .{ .ref_func = try leb128.readULEB128(u32, r) };
+}
+
+fn decodeRefExpr(allocator: std.mem.Allocator, r: *Reader) errors.ParseError!Instruction {
+    const ins = try instruction.decodeInstruction(allocator, r);
+    switch (ins) {
+        .ref_func, .ref_null, .global_get => {},
+        else => return error.MalformedElementSegment,
+    }
+    if (try r.readByte() != 0x0b) return error.MalformedElementSegment;
+    return ins;
+}
+
 fn decodeElementEntry(allocator: std.mem.Allocator, r: *Reader) errors.ParseError!Element {
     const flags = try leb128.readULEB128(u32, r);
-    if (flags > 3) return error.MalformedElementSegment;
-    const active = flags & 1 == 0;
-    const table_index: u32 = if (flags == 2) try leb128.readULEB128(u32, r) else 0;
-    const offset: []const Instruction = if (active) try instruction.decodeExpr(allocator, r) else &.{};
-    // Flags 1–3 carry an element kind byte; 0x00 (funcref) is the only one.
-    if (flags != 0 and try r.readByte() != 0x00) return error.MalformedElementSegment;
-    const init = try readVec(u32, allocator, r, decodeTypeIdx);
-    return .{ .table_index = table_index, .offset = offset, .init = init, .active = active };
+    if (flags > 7) return error.MalformedElementSegment;
+    var e: Element = .{ .init = &.{}, .mode = switch (flags & 3) {
+        0, 2 => .active,
+        1 => .passive,
+        else => .declarative,
+    } };
+    if (flags & 3 == 2) e.table_index = try leb128.readULEB128(u32, r);
+    if (e.mode == .active) e.offset = try instruction.decodeExpr(allocator, r);
+    if (flags >= 4) {
+        if (flags != 4) e.ty = try types.decodeRefType(r);
+        e.init = try readVec(Instruction, allocator, r, decodeRefExpr);
+    } else {
+        if (flags != 0 and try r.readByte() != 0) return error.MalformedElementSegment;
+        e.init = try readVec(Instruction, allocator, r, decodeFuncRef);
+    }
+    return e;
 }
 
 pub fn parseElementSection(allocator: std.mem.Allocator, payload: []const u8) errors.ParseError![]Element {
@@ -507,5 +526,33 @@ test "parseElementSection single segment" {
         std.testing.allocator.free(es);
     }
     try std.testing.expectEqual(@as(usize, 1), es.len);
-    try std.testing.expectEqualSlices(u32, &[_]u32{ 1, 2 }, es[0].init);
+    try std.testing.expectEqual(@as(u32, 1), es[0].init[0].ref_func);
+    try std.testing.expectEqual(@as(u32, 2), es[0].init[1].ref_func);
+}
+
+test "decode all element segment flags, indices and reference expressions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const es = try parseElementSection(arena.allocator(), &(.{8} ++
+        .{ 0, 0x41, 0, 11, 1, 3 } ++
+        .{ 1, 0, 1, 4 } ++
+        .{ 2, 2, 0x41, 1, 11, 0, 1, 5 } ++
+        .{ 3, 0, 1, 6 } ++
+        .{ 4, 0x41, 0, 11, 1, 0xd2, 7, 11 } ++
+        .{ 5, 0x6f, 1, 0xd0, 0x6f, 11 } ++
+        .{ 6, 3, 0x23, 1, 11, 0x6f, 1, 0x23, 2, 11 } ++
+        .{ 7, 0x70, 1, 0xd2, 8, 11 }));
+    for (es, 0..) |e, flags| {
+        try std.testing.expectEqual(switch (flags % 4) {
+            0, 2 => @as(@FieldType(Element, "mode"), .active),
+            1 => .passive,
+            else => .declarative,
+        }, e.mode);
+        try std.testing.expectEqual(@as(usize, 1), e.init.len);
+    }
+    try std.testing.expectEqual(@as(u32, 2), es[2].table_index);
+    try std.testing.expectEqual(@as(u32, 3), es[6].table_index);
+    try std.testing.expectEqual(types.RefType.externref, es[5].init[0].ref_null);
+    try std.testing.expectEqual(@as(u32, 2), es[6].init[0].global_get);
+    try std.testing.expectEqual(@as(u32, 8), es[7].init[0].ref_func);
 }

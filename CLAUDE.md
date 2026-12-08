@@ -93,6 +93,7 @@ Rule of thumb: if a file appears only because of *your* tool / editor / OS, it's
 - `docs/udon_vm.md` — how the Udon VM, heap and assembler actually behave (from the SDK), and the emulator and checker built on that.
 - `Library/Wasdon/udon_nodes.txt` — every extern, type and event Udon exposes. The ground truth for what can be called.
 - `docs/spec_call_return_conversion.md` — frames, the translation-time operand stack, calls/returns, control flow, recursion, events and initialization.
+- `docs/spec_reference_types.md` — reference values, indexed tables, element segment lifetimes, runtime signature checks and table bounds. `src/translator/tables.zig` emits their storage and runtime routines.
 - `docs/spec_numeric_conversion.md` — numeric instructions → externs, unsigned operations in the signed domain, conversions, constants and the constant pool.
 - `docs/spec_linear_memory.md` — linear memory as a `byte[]`: loads, stores, bulk operations, growth, data segments.
 - `docs/spec_host_import_conversion.md` — imports as Udon externs: receivers, argument/result type mapping, strings, handles, Udon variables as imports.

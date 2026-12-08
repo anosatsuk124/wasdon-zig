@@ -217,6 +217,8 @@ each program, beyond the stock asset's 512 slots.
 - [x] Multi-value parameters and results for blocks, loops and ifs. Direct and indirect calls,
       recursion, constant-space tail calls (`return_call` and `return_call_indirect`) and module start functions.
       [Calls and returns](docs/spec_call_return_conversion.md)
+- [x] `funcref` and `externref` values, typed select, multiple tables, bulk table operations
+      and signature-checked indirect calls. [Reference types and tables](docs/spec_reference_types.md)
 - [x] All load/store widths and alignments, memory growth, bulk copy/fill and passive data segments.
       Shared memory and atomic instructions lower to single-threaded execution.
       [Linear memory](docs/spec_linear_memory.md)
@@ -228,7 +230,7 @@ each program, beyond the stock asset's 512 slots.
       redirected to Unity's console. [WASI calls and limits](docs/spec_wasi_preview_1.md)
 - [x] Assembly checker, VM emulator, Unity editor integration and ready-made example assets.
       [VM behaviour](docs/udon_vm.md) · [Unity examples](unity/Wasdon/README.md#examples)
-- [ ] Reference-typed values and table manipulation, SIMD, multiple threads, exceptions and memory64.
+- [ ] SIMD, multiple threads, exceptions and memory64.
       [Target features](docs/producer_guide.md#1-target-features)
 
 </details>

@@ -634,12 +634,11 @@ pub fn link(
     out.exports = exports;
 
     const elements = try arena.dupe(wasm.module.Element, mod.elements);
-    for (elements) |*e| {
-        const init = try arena.dupe(u32, e.init);
-        for (init) |*f| f.* = remap[f.*];
-        e.init = init;
-    }
+    for (elements) |*e| e.init = try renumber(arena, e.init, remap);
     out.elements = elements;
+    const globals = try arena.dupe(wasm.module.Global, out.globals);
+    for (globals) |*g| g.init = try renumber(arena, g.init, remap);
+    out.globals = globals;
     // The name section indexes the old function space; drop it rather than
     // mislabel functions.
     const customs = try arena.alloc(wasm.module.CustomSection, mod.customs.len);
@@ -696,7 +695,7 @@ fn resolve(arena: std.mem.Allocator, body: []const I, dep_index: *const std.Enum
 
 /// A copy of a function body with its calls renumbered.
 fn renumber(arena: std.mem.Allocator, body: []const I, remap: []const u32) error{OutOfMemory}![]const I {
-    return wasm.instruction.mapCalls(arena, body, remap, struct {
+    return wasm.instruction.mapFunctionIndices(arena, body, remap, true, struct {
         fn target(map: []const u32, f: u32) u32 {
             return if (f < map.len) map[f] else f;
         }

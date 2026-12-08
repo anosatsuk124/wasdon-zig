@@ -23,6 +23,16 @@ pub const ValType = enum(u8) {
     i64 = 0x7E,
     f32 = 0x7D,
     f64 = 0x7C,
+    funcref = 0x70,
+    externref = 0x6F,
+
+    pub fn isRef(self: ValType) bool {
+        return self == .funcref or self == .externref;
+    }
+
+    pub fn isNum(self: ValType) bool {
+        return !self.isRef();
+    }
 };
 
 pub fn decodeValType(r: *Reader) errors.ParseError!ValType {
@@ -32,6 +42,8 @@ pub fn decodeValType(r: *Reader) errors.ParseError!ValType {
         0x7E => .i64,
         0x7D => .f32,
         0x7C => .f64,
+        0x70 => .funcref,
+        0x6F => .externref,
         else => error.InvalidValType,
     };
 }
@@ -82,9 +94,24 @@ pub fn decodeMemType(r: *Reader) errors.ParseError!MemType {
     return decodeLimits(r);
 }
 
-pub const ElemType = enum(u8) {
+pub const RefType = enum(u8) {
     funcref = 0x70,
+    externref = 0x6F,
+
+    pub fn valType(self: RefType) ValType {
+        return @enumFromInt(@intFromEnum(self));
+    }
 };
+
+pub const ElemType = RefType;
+
+pub fn decodeRefType(r: *Reader) errors.ParseError!RefType {
+    return switch (try r.readByte()) {
+        0x70 => .funcref,
+        0x6F => .externref,
+        else => error.InvalidElemType,
+    };
+}
 
 pub const TableType = struct {
     elem: ElemType,
@@ -92,10 +119,9 @@ pub const TableType = struct {
 };
 
 pub fn decodeTableType(r: *Reader) errors.ParseError!TableType {
-    const e = try r.readByte();
-    if (e != 0x70) return error.InvalidElemType;
+    const e = try decodeRefType(r);
     const limits = try decodeLimits(r);
-    return .{ .elem = .funcref, .limits = limits };
+    return .{ .elem = e, .limits = limits };
 }
 
 pub const Mutability = enum(u8) {
@@ -147,7 +173,7 @@ pub fn decodeBlockType(r: *Reader) errors.ParseError!BlockType {
         return .empty;
     }
     switch (first) {
-        0x7F, 0x7E, 0x7D, 0x7C => {
+        0x7F, 0x7E, 0x7D, 0x7C, 0x70, 0x6F => {
             const vt = try decodeValType(r);
             return .{ .value = vt };
         },
@@ -177,8 +203,21 @@ test "decodeValType all four" {
 }
 
 test "decodeValType rejects unknown byte" {
-    var r = mk(&[_]u8{0x6F});
+    var r = mk(&[_]u8{0x6E});
     try std.testing.expectError(error.InvalidValType, decodeValType(&r));
+}
+
+test "reference types in value, block and table positions" {
+    for ([_]RefType{ .funcref, .externref }) |ty| {
+        const byte = @intFromEnum(ty);
+        var r = mk(&.{ byte, byte, byte, 0, 1 });
+        const vt = try decodeValType(&r);
+        try std.testing.expect(vt.isRef() and !vt.isNum());
+        try std.testing.expectEqual(ty.valType(), vt);
+        try std.testing.expectEqual(vt, (try decodeBlockType(&r)).value);
+        try std.testing.expectEqual(ty, (try decodeTableType(&r)).elem);
+    }
+    try std.testing.expect(ValType.i32.isNum());
 }
 
 test "decodeFuncType empty signature" {
@@ -240,8 +279,8 @@ test "decodeTableType funcref" {
     try std.testing.expectEqual(@as(u32, 1), t.limits.min);
 }
 
-test "decodeTableType rejects non-funcref" {
-    var r = mk(&[_]u8{ 0x6F, 0x00, 0x01 });
+test "decodeTableType rejects unknown reference type" {
+    var r = mk(&[_]u8{ 0x6E, 0x00, 0x01 });
     try std.testing.expectError(error.InvalidElemType, decodeTableType(&r));
 }
 

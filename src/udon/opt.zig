@@ -540,7 +540,7 @@ const Pass = struct {
                 }
                 path.clearRetainingCapacity();
             }
-            redirect[l] = target;
+            redirect[l] = if (p.a.labels.items[l].preserve_address) @intCast(l) else target;
         }
         for (p.groups.items) |*g| if ((g.ins.op == .jump or g.ins.op == .jump_if_false) and g.ins.arg != none) {
             g.ins.arg = redirect[g.ins.arg];
@@ -596,6 +596,7 @@ const Pass = struct {
         for (p.a.labels.items, 0..) |l, i| if (l.export_name.len != 0) {
             try p.markLabel(&queue, @intCast(i));
         };
+        if (p.a.zero_entry) |l| try p.markLabel(&queue, l);
         if (queue.items.len == 0) try p.mark(&queue, 0);
         for (p.a.vars.items, 0..) |v, s| if (p.reflects_heap or persistent(v)) {
             try p.markVar(&queue, @intCast(s), seen);
@@ -1731,6 +1732,7 @@ const Graph = struct {
             },
             else => {},
         };
+        if (p.a.zero_entry) |l| target[p.label_block[l]] = true;
         for (target, 0..) |t, b| if (t) {
             try edges.append(p.mem, .{ .from = indirect, .to = @intCast(b) });
         };
@@ -2160,6 +2162,10 @@ fn loopPreservesLoad(p: *const Pass, load: Group, region: []const Group) bool {
 }
 
 fn emit(p: *Pass) !void {
+    const distinct = try filled(p.mem, bool, p.blocks.items.len + 1, false);
+    for (p.a.labels.items, p.label_block) |l, b| if (l.preserve_address and b < distinct.len) {
+        distinct[b] = true;
+    };
     var next: u32 = none;
     const first = try p.mem.alloc(u32, p.blocks.items.len + 1);
     first[p.blocks.items.len] = none;
@@ -2176,7 +2182,7 @@ fn emit(p: *Pass) !void {
                 // A parked PUSH needs a real JUMP even for fall-through.
                 if (g.ins.op == .jump and g.count == 0 and g.ins.arg != none) {
                     const dst = p.label_block[g.ins.arg];
-                    if (dst > b and first[dst] == next and next != none) {
+                    if (!distinct[b] and dst > b and first[dst] == next and next != none) {
                         g.deleted = true;
                         continue;
                     }

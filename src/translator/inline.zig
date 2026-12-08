@@ -29,6 +29,8 @@ fn enter(a: A, out: *List, ty: FuncType, code: Code, base: u32, live: *?Bits) !v
     var l = base + @as(u32, @intCast(ty.params.len));
     for (code.locals) |group| {
         const zero: I = switch (group.ty) {
+            .funcref => .{ .ref_null = .funcref },
+            .externref => .{ .ref_null = .externref },
             .i32 => ast.literal(0),
             .i64 => .{ .i64_const = 0 },
             .f32 => .{ .f32_const = 0 },

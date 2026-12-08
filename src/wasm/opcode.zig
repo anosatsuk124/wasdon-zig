@@ -14,8 +14,14 @@ const std = @import("std");
 pub const Immediate = enum {
     none,
     labelidx, // br, br_if
-    funcidx, // call and return_call
-    typeidx_reserved, // indirect calls: typeidx and LEB-encoded table index 0
+    funcidx, // call
+    type_table,
+    tableidx,
+    elemidx,
+    elem_table,
+    two_tables,
+    ref_type,
+    value_types,
     localidx,
     globalidx,
     br_table,
@@ -61,9 +67,9 @@ pub const spec = [_]OpSpec{
     .{ .opcode = 0x0E, .tag = "br_table", .mnemonic = "br_table", .imm = .br_table },
     .{ .opcode = 0x0F, .tag = "return_", .mnemonic = "return", .imm = .none },
     .{ .opcode = 0x10, .tag = "call", .mnemonic = "call", .imm = .funcidx },
-    .{ .opcode = 0x11, .tag = "call_indirect", .mnemonic = "call_indirect", .imm = .typeidx_reserved },
+    .{ .opcode = 0x11, .tag = "call_indirect", .mnemonic = "call_indirect", .imm = .type_table },
     .{ .opcode = 0x12, .tag = "return_call", .mnemonic = "return_call", .imm = .funcidx },
-    .{ .opcode = 0x13, .tag = "return_call_indirect", .mnemonic = "return_call_indirect", .imm = .typeidx_reserved },
+    .{ .opcode = 0x13, .tag = "return_call_indirect", .mnemonic = "return_call_indirect", .imm = .type_table },
 
     // --- parametric ---
     .{ .opcode = 0x1A, .tag = "drop", .mnemonic = "drop", .imm = .none },
@@ -272,6 +278,20 @@ pub const spec = [_]OpSpec{
     .{ .opcode = 0xFC, .ext = 9, .tag = "data_drop", .mnemonic = "data.drop", .imm = .dataidx },
     .{ .opcode = 0xFC, .ext = 10, .tag = "memory_copy", .mnemonic = "memory.copy", .imm = .two_reserved },
     .{ .opcode = 0xFC, .ext = 11, .tag = "memory_fill", .mnemonic = "memory.fill", .imm = .memory_op },
+
+    // Reference types and table instructions.
+    .{ .opcode = 0x1C, .tag = "select_t", .mnemonic = "select", .imm = .value_types },
+    .{ .opcode = 0x25, .tag = "table_get", .mnemonic = "table.get", .imm = .tableidx },
+    .{ .opcode = 0x26, .tag = "table_set", .mnemonic = "table.set", .imm = .tableidx },
+    .{ .opcode = 0xD0, .tag = "ref_null", .mnemonic = "ref.null", .imm = .ref_type },
+    .{ .opcode = 0xD1, .tag = "ref_is_null", .mnemonic = "ref.is_null", .imm = .none },
+    .{ .opcode = 0xD2, .tag = "ref_func", .mnemonic = "ref.func", .imm = .funcidx },
+    .{ .opcode = 0xFC, .ext = 12, .tag = "table_init", .mnemonic = "table.init", .imm = .elem_table },
+    .{ .opcode = 0xFC, .ext = 13, .tag = "elem_drop", .mnemonic = "elem.drop", .imm = .elemidx },
+    .{ .opcode = 0xFC, .ext = 14, .tag = "table_copy", .mnemonic = "table.copy", .imm = .two_tables },
+    .{ .opcode = 0xFC, .ext = 15, .tag = "table_grow", .mnemonic = "table.grow", .imm = .tableidx },
+    .{ .opcode = 0xFC, .ext = 16, .tag = "table_size", .mnemonic = "table.size", .imm = .tableidx },
+    .{ .opcode = 0xFC, .ext = 17, .tag = "table_fill", .mnemonic = "table.fill", .imm = .tableidx },
 };
 
 /// Find the spec entry for a single-byte opcode. Returns `null` if the byte
@@ -312,8 +332,8 @@ test "opcode table: expected count" {
     // Core 1: 11 control + 2 parametric + 5 variable + 25 memory + 4 const
     // + 11 i32 cmp + 11 i64 cmp + 6 f32 cmp + 6 f64 cmp
     // + 18 i32 arith + 18 i64 arith + 14 f32 arith + 14 f64 arith + 25 conv
-    // = 170; plus 5 sign-extension, 8 saturating truncation, 4 bulk memory and 2 tail calls.
-    try std.testing.expectEqual(@as(usize, 170 + 5 + 8 + 4 + 2), spec.len);
+    // = 170, plus sign-extension, saturating truncation, bulk memory and references/tables and tail calls.
+    try std.testing.expectEqual(@as(usize, 170 + 5 + 8 + 4 + 12 + 2), spec.len);
 }
 
 test "opcode table: critical entries present" {
@@ -321,7 +341,7 @@ test "opcode table: critical entries present" {
     try std.testing.expect(std.mem.eql(u8, find(0x00).?.tag, "unreachable_"));
     try std.testing.expect(std.mem.eql(u8, find(0x41).?.tag, "i32_const"));
     try std.testing.expect(std.mem.eql(u8, find(0x11).?.tag, "call_indirect"));
-    try std.testing.expect(find(0x11).?.imm == .typeidx_reserved);
+    try std.testing.expect(find(0x11).?.imm == .type_table);
     try std.testing.expect(find(0x3F).?.imm == .memory_op);
     try std.testing.expect(find(0xBF) != null);
     // Unknown

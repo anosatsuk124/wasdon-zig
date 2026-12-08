@@ -576,13 +576,18 @@ fn blockCopy(vm: *Vm, src: *Array, src_off: i32, dst: *Array, dst_off: i32, coun
         return vm.raise("ArgumentException: Buffer.BlockCopy({s}[{d}]+{d} -> {s}[{d}]+{d}, {d} bytes) is out of range", .{
             src.elemTypeName(), src.len, src_off, dst.elemTypeName(), dst.len, dst_off, count,
         });
-    const n: usize = @intCast(count);
-    const s = src.bytes[@intCast(src_off)..][0..n];
-    const d = dst.bytes[@intCast(dst_off)..][0..n];
+    return copyBytes(vm, src, @intCast(src_off), dst, @intCast(dst_off), @intCast(count));
+}
+
+/// Bounds have been checked in the caller's units (bytes or elements).
+fn copyBytes(vm: *Vm, src: *Array, src_off: usize, dst: *Array, dst_off: usize, count: usize) Error!void {
+    const s = src.bytes[src_off..][0..count];
+    const d = dst.bytes[dst_off..][0..count];
     if (@intFromPtr(d.ptr) <= @intFromPtr(s.ptr)) std.mem.copyForwards(u8, d, s) else std.mem.copyBackwards(u8, d, s);
     if (dst.bytes.len >= 65536) {
         var h = std.hash.Wyhash.init(vm.stores.hash);
-        h.update(std.mem.asBytes(&dst_off));
+        // Preserve the original 32-bit offset in regular memory store digests.
+        if (std.math.cast(u32, dst_off)) |off| h.update(std.mem.asBytes(&off)) else h.update(std.mem.asBytes(&dst_off));
         h.update(d);
         vm.stores = .{ .count = vm.stores.count + 1, .hash = h.final() };
         if (vm.stores.count == vm.options.stop_at_store)
@@ -604,8 +609,8 @@ fn arrayCopy5(vm: *Vm, src: *Array, si: i32, dst: *Array, di: i32, n: i32) Error
         const d = dst.values[@intCast(di)..][0..@intCast(n)];
         if (@intFromPtr(d.ptr) <= @intFromPtr(s.ptr)) std.mem.copyForwards(Value, d, s) else std.mem.copyBackwards(Value, d, s);
     } else {
-        const w: i32 = @intCast(src.kind.size());
-        try blockCopy(vm, src, si * w, dst, di * w, n * w);
+        const w = src.kind.size();
+        try copyBytes(vm, src, @as(usize, @intCast(si)) * w, dst, @as(usize, @intCast(di)) * w, @as(usize, @intCast(n)) * w);
     }
 }
 

@@ -171,7 +171,7 @@ pub const Mem = struct {
 pub fn pureInputs(op: I) ?usize {
     return switch (op) {
         .local_get, .global_get, .i32_const, .i64_const, .f32_const, .f64_const, .memory_size => 0,
-        .select => 3,
+        .select, .select_t => 3,
         .local_tee, .i32_eqz, .i64_eqz, .i32_wrap_i64, .i64_extend_i32_s, .i64_extend_i32_u => 1,
         .i32_clz, .i32_ctz, .i32_popcnt, .i64_clz, .i64_ctz, .i64_popcnt => 1,
         .i32_extend8_s, .i32_extend16_s, .i64_extend8_s, .i64_extend16_s, .i64_extend32_s => 1,

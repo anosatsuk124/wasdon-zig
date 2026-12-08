@@ -511,13 +511,14 @@ const Pass = struct {
                 .i64_const => |n| .{ .fact = Fact.constant(.i64, @bitCast(n)) },
                 .f32_const => |n| .{ .fact = Fact.constant(.f32, @as(u32, @bitCast(n))) },
                 .f64_const => |n| .{ .fact = Fact.constant(.f64, @bitCast(n)) },
-                .select => blk: {
+                .select, .select_t => blk: {
                     const c = pop(stack);
                     const b = pop(stack);
                     const a = pop(stack);
                     break :blk selectFact(a, b, condition(c), locals);
                 },
-                .call, .call_indirect => |i| {
+                .call, .call_indirect => {
+                    const i = if (ins == .call) ins.call else ins.call_indirect.type_index;
                     const ty = if (ins == .call) (if (i < p.t.funcs.len) p.t.funcs[i].ty else return false) else t: {
                         _ = pop(stack);
                         break :t if (i < p.t.mod.types_.len) p.t.mod.types_[i] else return false;
@@ -546,6 +547,28 @@ const Pass = struct {
                 .memory_grow => blk: {
                     _ = pop(stack);
                     break :blk .{};
+                },
+                .elem_drop => continue,
+                .ref_null, .ref_func, .table_size => .{},
+                .ref_is_null, .table_get => blk: {
+                    _ = pop(stack);
+                    break :blk .{};
+                },
+                .table_grow => blk: {
+                    _ = pop(stack);
+                    _ = pop(stack);
+                    break :blk .{};
+                },
+                .table_set => {
+                    _ = pop(stack);
+                    _ = pop(stack);
+                    continue;
+                },
+                .table_copy, .table_init, .table_fill => {
+                    _ = pop(stack);
+                    _ = pop(stack);
+                    _ = pop(stack);
+                    continue;
                 },
                 .memory_copy, .memory_fill, .memory_init => {
                     const size = pop(stack);
