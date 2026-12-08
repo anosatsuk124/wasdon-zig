@@ -372,6 +372,22 @@ operands and continuation intact. Recomputing reachability removes the code
 and heap slots of helpers whose last call disappeared. Use
 `--without inlining` to measure the effect independently.
 
+### One level of self-recursion inlining
+
+Before recursive function cloning, a reachable function that calls itself
+directly can inline one level at each self-call. A call that immediately
+reaches the base case then returns through a local block. Calls in the
+copied body still use the function entry. Each site has separate parameter
+and local slots, with the same initialization and return handling as
+ordinary direct-call inlining.
+
+The function must be the sole member of its recursive component, have at
+most one result, and have no event binding. Functions converted by the
+tail-recursion pass keep their existing loop. The limits are 40 Wasm
+instructions before expansion and 140 after expansion, including local
+initialization. The recursive cloning budget below applies to the expanded
+body. Use `--without recursion_peel` to measure this pass independently.
+
 ### The first levels save nothing
 
 Frames are saved because both activations of a function use the same

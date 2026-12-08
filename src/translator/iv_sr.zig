@@ -13,9 +13,10 @@ const lit = ast.literal;
 
 const Family = struct {
     base: ?I = null,
+    base2: ?I = null,
     scale: i32 = 1,
     fn same(x: Family, y: Family) bool {
-        return x.scale == y.scale and std.meta.eql(x.base, y.base);
+        return x.scale == y.scale and std.meta.eql(x.base, y.base) and std.meta.eql(x.base2, y.base2);
     }
 };
 const Use = struct {
@@ -41,14 +42,21 @@ const Group = struct {
     slot: ?u32 = null,
 };
 
-fn scaled(s: []const I, iv: u32) ?struct { n: usize, factor: i32 } {
+const Scaled = struct { n: usize, factor: i32, offset: i32 = 0 };
+
+fn scaled(s: []const I, iv: u32) ?Scaled {
     if (s.len == 0) return null;
     if (s[0] == .local_get and s[0].local_get == iv) {
-        if (s.len >= 3 and s[1] == .i32_const) switch (s[2]) {
-            .i32_mul => return .{ .n = 3, .factor = s[1].i32_const },
-            .i32_shl => return .{ .n = 3, .factor = @bitCast(@as(u32, 1) << @as(u5, @truncate(@as(u32, @bitCast(s[1].i32_const))))) },
-            else => {},
-        };
+        const shifted = s.len >= 5 and s[1] == .i32_const and s[2] == .i32_add;
+        const n: usize = if (shifted) 3 else 1;
+        if (s.len >= n + 2 and s[n] == .i32_const) {
+            const factor: i32 = switch (s[n + 1]) {
+                .i32_mul => s[n].i32_const,
+                .i32_shl => @bitCast(@as(u32, 1) << @as(u5, @truncate(@as(u32, @bitCast(s[n].i32_const))))),
+                else => return .{ .n = 1, .factor = 1 },
+            };
+            return .{ .n = n + 2, .factor = factor, .offset = if (shifted) s[1].i32_const *% factor else 0 };
+        }
         return .{ .n = 1, .factor = 1 };
     }
     if (s.len >= 3 and s[0] == .i32_const and s[1] == .local_get and s[1].local_get == iv and s[2] == .i32_mul)
@@ -74,25 +82,36 @@ const Pass = struct {
         return g < p.mod.globals.len and p.mod.globals[g].ty.mut == .immutable;
     }
 
-    fn use(p: *Pass, body: []const I, i: usize, iv: u32, capture_allowed: bool) ?Use {
+    fn use(p: *Pass, scope: []const I, body: []const I, i: usize, iv: u32, capture_allowed: bool) ?Use {
         const s = body[i..];
         var f: Family = .{};
         var n: usize = 0;
         var ops: u32 = 0;
+        var offset: i32 = 0;
         if (scaled(s, iv)) |x| {
             n = x.n;
+            offset = x.offset;
+            ops += @intFromBool(x.n == 5);
             f.scale = x.factor;
-            if (s.len >= n + 2 and s[n + 1] == .i32_add and p.invariant(body, s[n])) {
+            if (s.len >= n + 4 and p.invariant(scope, s[n]) and p.invariant(scope, s[n + 1]) and s[n + 2] == .i32_add and s[n + 3] == .i32_add) {
+                f.base = s[n];
+                f.base2 = s[n + 1];
+                n += 4;
+                ops += 2;
+            } else if (s.len >= n + 2 and s[n + 1] == .i32_add and p.invariant(scope, s[n])) {
                 f.base = s[n];
                 n += 2;
                 ops += 1;
             }
-        } else if (p.invariant(body, s[0])) {
-            const x = scaled(s[1..], iv) orelse return null;
-            if (s.len <= x.n + 1 or s[x.n + 1] != .i32_add) return null;
-            f = .{ .base = s[0], .scale = x.factor };
-            n = x.n + 2;
-            ops += 1;
+        } else if (p.invariant(scope, s[0])) {
+            n = if (s.len >= 3 and p.invariant(scope, s[1]) and s[2] == .i32_add) 3 else 1;
+            const x = scaled(s[n..], iv) orelse return null;
+            if (s.len <= n + x.n or s[n + x.n] != .i32_add) return null;
+            offset = x.offset;
+            ops += @intFromBool(x.n == 5);
+            f = .{ .base = s[0], .base2 = if (n == 3) s[1] else null, .scale = x.factor };
+            ops += if (n == 3) @as(u32, 2) else 1;
+            n += x.n + 1;
         } else if (s.len >= 3 and s[0] == .i32_const and s[1] == .local_get and s[1].local_get == iv and s[2] == .i32_add) {
             return .{ .at = i, .end = i + 3, .family = f, .offset = s[0].i32_const, .ops = 1 };
         } else return null;
@@ -101,7 +120,7 @@ const Pass = struct {
         // Keep the saved value in the same biased representation only if
         // this capture dominates every read throughout the entire function.
         var capture: ?u32 = null;
-        if (capture_allowed and ops != 0 and n < s.len and s[n] == .local_tee) {
+        if (capture_allowed and offset == 0 and ops != 0 and n < s.len and s[n] == .local_tee) {
             const l = s[n].local_tee;
             if (l < p.reads.len and l != iv and !ast.written(body[0 .. i + n], l) and !ast.written(s[n + 1 ..], l)) {
                 var dominated: usize = 0;
@@ -114,9 +133,8 @@ const Pass = struct {
                 }
             }
         }
-        var offset: i32 = 0;
         if (n + 2 <= s.len and s[n] == .i32_const and s[n + 1] == .i32_add) {
-            offset = s[n].i32_const;
+            offset +%= s[n].i32_const;
             n += 2;
             ops += 1;
         }
@@ -131,6 +149,15 @@ const Pass = struct {
         const limit = if (s[0] == .local_get and s[0].local_get == iv) s[1] else if (s[1] == .local_get and s[1].local_get == iv) s[0] else return null;
         if (limit != .i32_const and !p.invariant(body, limit)) return null;
         return .{ .at = i, .end = i + 3, .limit = limit, .op = s[2] };
+    }
+
+    fn baseOperand(p: *Pass, a: A, out: *List, family: Family) !?I {
+        if (family.base2) |b| {
+            const temp = p.fresh();
+            try out.appendSlice(a, &.{ family.base.?, b, .i32_add, set(temp) });
+            return get(temp);
+        }
+        return family.base;
     }
 
     fn fresh(p: *Pass) u32 {
@@ -159,22 +186,16 @@ const Pass = struct {
 
     fn reduce(p: *Pass, a: A, body: []const I, site: ast.Site, step: ast.Step, prefix: *List) !?[]const I {
         const iv = step.local;
-        var counted = loops.Counted.parse(body);
-        if (counted != null and (counted.?.step.local != iv or counted.?.test_ != .ne)) counted = null;
-        const region = if (counted) |c| c.work else body;
-        const at = for (region, 0..) |_, i| {
-            if (ast.stepAt(region[i..])) |s| if (s.local == iv) break i;
-        } else return null;
-        const offset = if (counted) |c| c.start else 0;
-        if (ast.written(body[0 .. offset + at], iv) or ast.written(body[offset + at + 4 ..], iv)) return null;
-        // The update and uses must occur in the same unconditional iteration.
-        // Nested blocks with private labels can fall through. External jumps
-        // before the update, indirect effects, and nested loops are excluded.
-        if (!linear(region, counted != null)) return null;
+        const counted = loops.Counted.parse(body) orelse return null;
+        if (counted.step.local != iv or counted.test_ != .ne or counted.stacked_bound or counted.header.len != 0 or
+            !ast.copyable(counted.work, 0, .closed)) return null;
+        const region = counted.work;
+        const at = counted.update;
+        const offset = counted.start;
 
         var uses: std.ArrayList(Use) = .empty;
         var comparisons: std.ArrayList(Comparison) = .empty;
-        var all_affine = counted != null;
+        var all_affine = true;
         var j: usize = 0;
         while (j < region.len) {
             if (j == at) {
@@ -189,7 +210,7 @@ const Pass = struct {
                     break;
                 };
             }
-            if (match == null) match = p.use(region, j, iv, body.ptr == site.body[site.index].loop.body.ptr);
+            if (match == null) match = p.use(body, region, j, iv, body.ptr == site.body[site.index].loop.body.ptr);
             if (match) |m| {
                 // No use may consume the beginning of the increment.
                 if (!(j < at and m.end > at)) {
@@ -198,11 +219,11 @@ const Pass = struct {
                     continue;
                 }
             }
-            if (counted != null) if (p.comparison(region, j, iv)) |c| {
+            if (p.comparison(region, j, iv)) |c| {
                 try comparisons.append(a, c);
                 j = c.end;
                 continue;
-            };
+            }
             if (readsLocal(region[j..][0..1], iv)) all_affine = false;
             j += 1;
         }
@@ -211,7 +232,7 @@ const Pass = struct {
 
         var primary: ?usize = null;
         if (all_affine) {
-            const c = counted.?;
+            const c = counted;
             // A tee feeding something other than the bottom comparison exposes
             // the old representation to arbitrary Wasm computations.
             if (region[at + 3] == .local_set or c.tee_test) {
@@ -234,7 +255,7 @@ const Pass = struct {
         for (groups.items, 0..) |*g, k| {
             if (g.saved <= @intFromBool(primary == null)) continue;
             g.slot = p.fresh();
-            var bias: ?I = g.family.base;
+            var bias = try p.baseOperand(a, prefix, g.family);
             if (g.bias != 0) {
                 if (bias) |base| {
                     const slot = p.fresh();
@@ -245,9 +266,9 @@ const Pass = struct {
             try affine(a, prefix, get(iv), g.family.scale, bias, g.slot.?);
             if (primary == k) {
                 bound = p.fresh();
-                try affine(a, prefix, counted.?.limit, g.family.scale, bias, bound);
+                try affine(a, prefix, counted.limit, g.family.scale, bias, bound);
                 for (comparisons.items, 0..) |*cmp, i| {
-                    if (std.meta.eql(cmp.limit, counted.?.limit)) {
+                    if (std.meta.eql(cmp.limit, counted.limit)) {
                         cmp.bound = bound;
                         continue;
                     }
@@ -269,11 +290,11 @@ const Pass = struct {
         if (primary != null) {
             // A normal exit has iv == limit. Only the new pointer is read in
             // the loop; materialize the observable exit value before entering.
-            try prefix.appendSlice(a, &.{ counted.?.limit, set(iv) });
+            try prefix.appendSlice(a, &.{ counted.limit, set(iv) });
         }
         var new: List = .empty;
-        if (primary != null and counted.?.exit != null) {
-            try new.appendSlice(a, &.{ get(groups.items[primary.?].slot.?), get(bound), .i32_eq, .{ .br_if = counted.?.exit.? } });
+        if (primary != null and counted.exit != null) {
+            try new.appendSlice(a, &.{ get(groups.items[primary.?].slot.?), get(bound), .i32_eq, .{ .br_if = counted.exit.? } });
         } else try new.appendSlice(a, body[0..offset]);
         j = 0;
         var use_index: usize = 0;
@@ -310,10 +331,158 @@ const Pass = struct {
                 j += 1;
             }
         }
-        if (primary != null and counted.?.exit == null) {
+        if (primary != null and counted.exit == null) {
             try new.appendSlice(a, &.{ get(groups.items[primary.?].slot.?), get(bound), .i32_ne, .{ .br_if = 0 } });
         } else try new.appendSlice(a, body[offset + region.len ..]);
         return new.items;
+    }
+};
+
+// A derived pointer has exactly the same lifetime as its IV. Pair the two
+// writes at the actual update, so joins, early exits and nested loops need
+// no assumptions about which comparison controls an iteration.
+const Derived = struct {
+    pass: *Pass,
+    scope: []const I,
+    step: ast.Step,
+    update: *const I,
+    uses: std.ArrayList(Use) = .empty,
+    groups: []Group = &.{},
+
+    fn walk(d: *Derived, a: A, input: []const I, out: ?*List) A.Error!void {
+        var j: usize = 0;
+        while (j < input.len) : (j += 1) {
+            const op = &input[j];
+            if (op == d.update) {
+                if (out) |o| {
+                    try o.appendSlice(a, input[j..][0..4]);
+                    for (d.groups) |g| if (g.slot) |slot| {
+                        try o.appendSlice(a, &.{ get(slot), lit(d.step.delta *% g.family.scale), .i32_add, set(slot) });
+                    };
+                }
+                j += 3;
+                continue;
+            }
+            switch (op.*) {
+                .block, .loop => |b| {
+                    var child: List = .empty;
+                    try d.walk(a, b.body, if (out != null) &child else null);
+                    if (out) |o| {
+                        const next = wasm.instruction.Block{ .bt = b.bt, .body = child.items };
+                        try o.append(a, if (op.* == .loop) .{ .loop = next } else .{ .block = next });
+                    }
+                },
+                .if_ => |b| {
+                    var t: List = .empty;
+                    var e: List = .empty;
+                    try d.walk(a, b.then_body, if (out != null) &t else null);
+                    if (b.else_body) |els| try d.walk(a, els, if (out != null) &e else null);
+                    if (out) |o| try o.append(a, .{ .if_ = .{ .bt = b.bt, .then_body = t.items, .else_body = if (b.else_body != null) e.items else null } });
+                },
+                else => {
+                    if (d.pass.use(d.scope, input, j, d.step.local, false)) |u| {
+                        // Never consume an operand of the update itself.
+                        const overlaps = for (input[j..u.end]) |*item| {
+                            if (item == d.update) break true;
+                        } else false;
+                        if (!overlaps) {
+                            if (out) |o| {
+                                for (d.groups) |g| {
+                                    if (g.slot == null or !g.family.same(u.family)) continue;
+                                    try o.append(a, get(g.slot.?));
+                                    if (u.offset != g.bias) try o.appendSlice(a, &.{ lit(u.offset -% g.bias), .i32_add });
+                                    break;
+                                } else try o.appendSlice(a, input[j..u.end]);
+                            } else try d.uses.append(a, u);
+                            j = u.end - 1;
+                            continue;
+                        }
+                    }
+                    if (out) |o| try o.append(a, op.*);
+                },
+            }
+        }
+    }
+};
+
+fn findSteps(a: A, body: []const I, steps: *std.ArrayList(ast.Step)) A.Error!void {
+    for (body, 0..) |op, j| switch (op) {
+        .block => |b| try findSteps(a, b.body, steps),
+        .if_ => |b| {
+            try findSteps(a, b.then_body, steps);
+            if (b.else_body) |e| try findSteps(a, e, steps);
+        },
+        else => if (ast.stepAt(body[j..])) |step| try steps.append(a, step),
+    };
+}
+
+const Definition = struct {
+    step: ast.Step,
+    count: usize = 0,
+    at: ?*const I = null,
+
+    fn scan(d: *Definition, body: []const I, depth: u32) void {
+        for (body, 0..) |op, j| switch (op) {
+            .block, .loop => |b| d.scan(b.body, depth + 1),
+            .if_ => |b| {
+                d.scan(b.then_body, depth + 1);
+                if (b.else_body) |e| d.scan(e, depth + 1);
+            },
+            else => {
+                if (!ast.writes(op, d.step.local)) continue;
+                // A write immediately before leaving this loop can change
+                // the exit IV, but no pointer use or backedge sees the write.
+                if (j + 1 < body.len and (body[j + 1] == .return_ or
+                    (body[j + 1] == .br and body[j + 1].br > depth))) continue;
+                d.count += 1;
+                if (j >= 3) if (ast.stepAt(body[j - 3 ..])) |s| {
+                    if (std.meta.eql(d.step, s)) d.at = &body[j - 3];
+                };
+            },
+        };
+    }
+};
+
+const DerivedLoops = struct {
+    pass: *Pass,
+    pub fn visit(ctx: DerivedLoops, a: A, _: ast.Site, op: I, out: *List) !bool {
+        if (op != .loop or ast.count(op.loop.body) > 512) return false;
+        const p = ctx.pass;
+        var body = op.loop.body;
+        var steps: std.ArrayList(ast.Step) = .empty;
+        try findSteps(a, body, &steps);
+        for (steps.items) |step| {
+            if (step.local >= p.first or p.next > std.math.maxInt(u32) - 1024) continue;
+            var def = Definition{ .step = step };
+            def.scan(body, 0);
+            if (def.count != 1 or def.at == null) continue;
+            var d = Derived{ .pass = p, .scope = body, .step = step, .update = def.at.? };
+            try d.walk(a, body, null);
+            if (d.uses.items.len == 0) continue;
+            d.groups = (try planFamilies(a, d.uses.items)).items;
+            var changed = false;
+            for (d.groups) |*g| {
+                if (g.saved < 2 and !(g.saved == 1 and d.groups.len > 1 and g.family.base != null)) continue;
+                g.slot = p.fresh();
+                var bias = try p.baseOperand(a, out, g.family);
+                if (g.bias != 0) {
+                    if (bias) |base| {
+                        const l = p.fresh();
+                        try out.appendSlice(a, &.{ base, lit(g.bias), .i32_add, set(l) });
+                        bias = get(l);
+                    } else bias = lit(g.bias);
+                }
+                try affine(a, out, get(step.local), g.family.scale, bias, g.slot.?);
+                changed = true;
+            }
+            if (!changed) continue;
+            var rewritten: List = .empty;
+            try d.walk(a, body, &rewritten);
+            body = rewritten.items;
+        }
+        if (body.ptr == op.loop.body.ptr) return false;
+        try out.append(a, .{ .loop = .{ .bt = op.loop.bt, .body = body } });
+        return true;
     }
 };
 
@@ -376,18 +545,6 @@ fn planFamilies(a: A, uses: []const Use) !std.ArrayList(Group) {
     return groups;
 }
 
-fn linear(body: []const I, counted: bool) bool {
-    if (counted) return true; // Counted.parse already checked the work.
-    for (body, 0..) |op, i| {
-        if ((op == .br or op == .br_if) and i + 1 == body.len) {
-            if ((if (op == .br) op.br else op.br_if) == 0) continue;
-        }
-        if (op == .br_if and op.br_if > 0 and i < 4) continue;
-        if (!ast.localControl(body[i..][0..1], 0, true)) return false;
-    }
-    return true;
-}
-
 pub fn optimize(a: A, code: ast.Code, params: []const wasm.types.ValType, mod: wasm.Module, loop_unroll: bool) !ast.Code {
     const n = ast.localCount(code, params.len);
     if (n >= std.math.maxInt(u32)) return code;
@@ -399,8 +556,21 @@ pub fn optimize(a: A, code: ast.Code, params: []const wasm.types.ValType, mod: w
         }
     }.visit);
     var pass: Pass = .{ .mod = mod, .loop_unroll = loop_unroll, .first = @intCast(n), .next = @intCast(n), .reads = reads };
-    const body = try ast.rewrite(a, &pass, code.body, null);
-    if (pass.next == n) return code;
+    var body = try ast.rewrite(a, &pass, code.body, null);
+    if (!loop_unroll) body = try ast.rewrite(a, DerivedLoops{ .pass = &pass }, body, null);
+    return finish(a, code, body, pass);
+}
+
+pub fn afterUnroll(a: A, code: ast.Code, params: usize, mod: wasm.Module) !ast.Code {
+    const n = ast.localCount(code, params);
+    if (n >= std.math.maxInt(u32)) return code;
+    var pass = Pass{ .mod = mod, .loop_unroll = false, .first = @intCast(n), .next = @intCast(n), .reads = &.{} };
+    const body = try ast.rewrite(a, DerivedLoops{ .pass = &pass }, code.body, null);
+    return finish(a, code, body, pass);
+}
+
+fn finish(a: A, code: ast.Code, body: []const I, pass: Pass) !ast.Code {
+    if (pass.next == pass.first) return code;
     const locals = try a.alloc(wasm.module.LocalGroup, code.locals.len + 1);
     @memcpy(locals[0..code.locals.len], code.locals);
     locals[code.locals.len] = .{ .ty = .i32, .count = pass.next - pass.first };

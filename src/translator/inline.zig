@@ -116,15 +116,62 @@ const Inliner = struct {
         }
         if (!p.changed) try p.locals.appendSlice(a, p.codes[p.caller - p.t.num_imported_funcs].locals);
         p.changed = true;
-        for (f.ty.params) |ty| try p.locals.append(a, .{ .ty = ty, .count = 1 });
-        try p.locals.appendSlice(a, code.locals);
-        try enter(a, out, f.ty, code, p.next, &p.live[def]);
-        const body = try ast.rewrite(a, Clone{ .base = p.next }, code.body, null);
-        try out.append(a, .{ .block = .{ .bt = resultType(f.ty), .body = body } });
+        try appendCall(a, out, &p.locals, f.ty, code, p.next, &p.live[def]);
         p.next += @intCast(n);
         return true;
     }
 };
+
+fn appendCall(a: A, out: *List, locals: *std.ArrayList(wasm.module.LocalGroup), ty: FuncType, code: Code, base: u32, live: *?Bits) !void {
+    for (ty.params) |param| try locals.append(a, .{ .ty = param, .count = 1 });
+    try locals.appendSlice(a, code.locals);
+    try enter(a, out, ty, code, base, live);
+    const body = try ast.rewrite(a, Clone{ .base = base }, code.body, null);
+    try out.append(a, .{ .block = .{ .bt = resultType(ty), .body = body } });
+}
+
+const Peel = struct {
+    index: u32,
+    code: Code,
+    ty: FuncType,
+    locals: std.ArrayList(wasm.module.LocalGroup),
+    next: u32,
+    live: ?Bits = null,
+
+    pub fn visit(p: *Peel, a: A, _: ast.Site, op: I, out: *List) !bool {
+        if (op != .call or op.call != p.index) return false;
+        try appendCall(a, out, &p.locals, p.ty, p.code, p.next, &p.live);
+        p.next += @intCast(ast.localCount(p.code, p.ty.params.len));
+        return true;
+    }
+};
+
+/// Expand only calls in the original body. Self calls in the inserted
+/// copy remain calls, including when several copies occur in one expression.
+pub fn peelRecursion(t: *tr.Translator, codes: []Code, tail_converted: []const bool) !bool {
+    const a = t.arena();
+    const members = try a.alloc(u32, t.cg.scc.len);
+    @memset(members, 0);
+    for (t.cg.scc) |scc| members[scc] += 1;
+    var changed = false;
+    for (codes, tail_converted, t.num_imported_funcs..) |*code, converted, index| {
+        const f = t.funcs[index];
+        if (converted or !f.reachable or f.event_uses != 0 or !t.cg.recursive[index] or members[t.cg.scc[index]] != 1 or f.ty.results.len > 1) continue;
+        const size = ast.count(code.body);
+        if (size > 40) continue;
+        const sites = std.mem.count(u32, t.cg.directCallees(@intCast(index)), &.{@intCast(index)});
+        if (sites == 0 or size + sites * (size + f.ty.params.len) > 140) continue;
+        const n = ast.localCount(code.*, f.ty.params.len);
+        if (n > 512) continue;
+        var p: Peel = .{ .index = @intCast(index), .code = code.*, .ty = f.ty, .next = @intCast(n), .locals = .empty };
+        try p.locals.appendSlice(a, code.locals);
+        const body = try ast.rewrite(a, &p, code.body, null);
+        if (ast.count(body) > 140) continue;
+        code.* = .{ .body = body, .locals = p.locals.items };
+        changed = true;
+    }
+    return changed;
+}
 
 pub fn inlineFunctions(t: *tr.Translator, codes: []Code) !bool {
     const a = t.arena();

@@ -158,6 +158,34 @@ with a dynamic base can guard the bulk operation and execute the original
 stores outside the proven range. Use `--without store_coalescing` to
 measure the individual stores.
 
+### Fixed shadow-stack slots
+
+The Wasm pass controlled by `--without sroa` recognizes a frame of 1 to
+65,536 bytes subtracted from a stack-pointer global and saved in a local.
+The local must keep that address through the function, and restoration must
+add the frame size back. The pass checks every use of the frame address.
+A full-width i32, i64, f32 or f64 slot qualifies when all accesses to its
+bytes agree on the address calculation, width and type. Overlapping slots
+and fixed ranges passed to `memory.fill` stay in memory. If the frame
+address escapes or participates in unclassified arithmetic, stores write
+through to memory. A matching read can still use a known local value until
+a possible alias writes to memory.
+
+A successful access establishes the bounds of exactly that slot and
+initializes its Wasm local. The first read therefore sees bytes left by
+earlier calls. An unavoidable first access in a loop can establish the slot
+at loop entry. Conditional accesses keep their original execution path.
+Explicit address additions wrap at 32 bits, while the memory immediate
+retains its unsigned, nonwrapping addition.
+
+Subsequent reads use the local. Stores can update it through internal
+branches and backedges. Before a possible trap, an access through an
+unknown address, a call, or a return can observe those bytes, pending
+writes reach linear memory. An unknown write invalidates cached values.
+This also preserves accesses by callees that obtain the frame address from
+the stack-pointer global. A trap exposes the stack-pointer value at the
+faulting instruction.
+
 ## 5. Effective address
 
 `a = base + memarg.offset` in unsigned 33-bit arithmetic, as WebAssembly

@@ -248,10 +248,16 @@ An equality-controlled loop can use one pointer as its primary counter.
 The pass biases the invariant comparison bounds in the preheader. At a
 normal exit the original counter equals its bound, so the pass can assign
 that value to the original local before the loop once it has accounted for
-every in-loop use. Other pointers cost one extra update each. The pass
-estimates savings from the displaced arithmetic and requires a positive
-net saving per completed iteration. Competing writes, unsupported uses and
-branches that skip the relevant work restrict which expressions qualify.
+every in-loop use. Each additional pointer costs one update at the IV assignment.
+
+Derived pointers retain the original IV and comparison. Signed and
+unsigned inequalities, multiple exits and nested blocks can all use this
+form. For example, `(a + b) + i * 4` and `c + i` can use two pointers
+when the bases are invariant throughout the loop. Both updates occur at
+the IV write, including when a branch skips it. A second IV assignment
+immediately followed by an exit can still supply the observable exit value.
+The pass also runs after loop unrolling, when a group advances by four
+strides and its copies use different displacements.
 
 Addition is modular, and multiplication by an odd number permutes i32
 residues. An even scale needs a separate proof for a primary equality test.
@@ -272,8 +278,8 @@ equals the limit, a top test executes zero iterations and a bottom test
 executes a full period. Ordered constant bounds require a positive stride
 and an endpoint that fits in the signed or unsigned domain being compared.
 
-At most eight iterations and 160 copied work instructions qualify for full
-unrolling. With a constant initial counter, each copy uses literals for
+Full unrolling allows up to 384 copied work instructions for one to six
+iterations and up to 160 for seven or eight. With a constant initial counter, each copy uses literals for
 the counter before and after its update. This takes precedence over creating
 a running address that would still need an update per copy. Larger known
 trip counts divisible by four can use groups of four
@@ -284,8 +290,13 @@ strides guarantees that the next four iterations miss an equality exit.
 Ordered tests also check the original ordering before entering a group.
 A bottom-tested loop executes its mandatory first iteration before the
 guard. Copying preserves internal labels, discarded operands and the order
-of trapping operations. A counter used only for loop control can advance
-once per group. The per-function expansion budget is 4,096 Wasm instructions.
+of trapping operations. Each group normally advances the IV once. Reads
+within copy `k` include `k * stride`, folded into an explicit address
+displacement where possible. An outward branch in that copy targets the
+original enclosing label and materializes the current IV on the taken
+path. Copies with conditional exits to value-carrying labels retain
+per-copy IV updates so branch arguments stay available. The per-function
+expansion budget is 4,096 Wasm instructions.
 
 ### Countdown elimination and loop specialization
 

@@ -178,7 +178,8 @@ on. Three facilities narrow it down:
   derived,pending_loads` disables the named lowering optimizations
   (`translate.Disable`: `unsigned_locals`, `dataflow`, `direct_jump_tables`,
   `extern_fusions`, `store_coalescing`, `shared_temps`, `frame_constants`, `typed_frames`,
-  `direct_table_calls`, `inlining`, `tail_rec`, `iv_strength_reduction`,
+  `direct_table_calls`, `inlining`, `tail_rec`, `recursion_peel`, `sroa`,
+  `iv_strength_reduction`,
   `loop_unroll`, `narrowing`, `local_projections`, `projection_cse`,
   `boolean_ops`, `address_cse`, `scalar_addressing`, `induction`,
   `loop_invariants`, `loop_strip_mining`, `loop_paths`, `liveness`,
@@ -189,7 +190,9 @@ on. Three facilities narrow it down:
   to a byte array (`Vm.stores`: count and hash). `run --stop-at-store N`
   stops at the N-th write and prints the digest, so two translations of
   the same module can be bisected to the first write on which they
-  disagree; the trail at that point gives the function.
+  disagree; the trail at that point gives the function. Scalar replacement
+  can combine writes to a shadow-stack slot. Use `--without sroa` on both
+  runs when comparing their byte-write sequences.
 
 The three bugs found this way while bringing up the Rhai interpreter
 (`examples/rhai-bench`) each have a small executed test in

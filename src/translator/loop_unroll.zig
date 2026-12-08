@@ -10,6 +10,8 @@ const List = ast.List;
 pub const Test = enum { ne, lt_s, lt_u };
 pub const Counted = struct {
     work: []const I, // excludes the test; includes the induction update
+    header: []const I, // constant local assignments performed before a top test
+    stacked_bound: bool, // bottom comparison pushes its bound before the step
     start: usize,
     update: usize,
     step: ast.Step,
@@ -29,17 +31,23 @@ pub const Counted = struct {
         var test_: Test = .ne;
         var exit: ?u32 = null;
         var local: u32 = undefined;
+        var header: []const I = &.{};
+        var stacked_bound = false;
         if (top) {
-            if (body[0] == .local_get and body[1] == .i32_eqz) {
-                local = body[0].local_get;
-                start = 2;
+            while (start + 5 <= body.len and body[start] == .i32_const and body[start + 1] == .local_set) start += 2;
+            header = body[0..start];
+            const test_body = body[start..];
+            if (test_body.len < 5) return null;
+            if (test_body[0] == .local_get and test_body[1] == .i32_eqz) {
+                local = test_body[0].local_get;
+                start += 2;
             } else {
-                const swapped = body[1] == .local_get and ast.written(body, body[1].local_get);
-                const cursor = if (swapped) body[1] else body[0];
+                const swapped = test_body[1] == .local_get and ast.written(body, test_body[1].local_get);
+                const cursor = if (swapped) test_body[1] else test_body[0];
                 if (cursor != .local_get) return null;
                 local = cursor.local_get;
-                limit = if (swapped) body[0] else body[1];
-                test_ = switch (body[2]) {
+                limit = if (swapped) test_body[0] else test_body[1];
+                test_ = switch (test_body[2]) {
                     .i32_eq => .ne,
                     .i32_ge_u => if (!swapped) .lt_u else return null,
                     .i32_ge_s => if (!swapped) .lt_s else return null,
@@ -47,13 +55,23 @@ pub const Counted = struct {
                     .i32_le_s => if (swapped) .lt_s else return null,
                     else => return null,
                 };
-                start = 3;
+                start += 3;
             }
             if (body[start] != .br_if or body[start].br_if == 0) return null;
             exit = body[start].br_if;
             start += 1;
         } else {
-            switch (body[end - 1]) {
+            stacked_bound = end >= 6 and body[end - 2] == .local_tee and ast.stepAt(body[end - 5 ..]) != null and
+                (body[end - 1] == .i32_ne or body[end - 1] == .i32_gt_s or body[end - 1] == .i32_gt_u);
+            if (stacked_bound) {
+                test_ = switch (body[end - 1]) {
+                    .i32_gt_s => .lt_s,
+                    .i32_gt_u => .lt_u,
+                    else => .ne,
+                };
+                limit = body[end - 6];
+                end -= 1;
+            } else switch (body[end - 1]) {
                 .i32_ne, .i32_lt_s, .i32_lt_u => {
                     test_ = switch (body[end - 1]) {
                         .i32_lt_s => .lt_s,
@@ -81,15 +99,16 @@ pub const Counted = struct {
             }
         }.written)) return null;
         if (limit == .local_get and (limit.local_get == local or ast.written(body, limit.local_get))) return null;
+        if (ast.written(header, local)) return null;
         if (end < start + 4) return null;
         const work = body[start..end];
-        if (!ast.localControl(work, 0, false)) return null;
+        if (!ast.copyable(work, 0, .outward)) return null;
         for (0..work.len - 3) |i| {
             const step = ast.stepAt(work[i..]) orelse continue;
             if (step.local != local or ast.written(work[0..i], local) or ast.written(work[i + 4 ..], local)) continue;
             const tee_test = !top and body[end - 1] == .local_tee and body[end] != .local_get;
             if (tee_test and i + 4 != work.len) return null;
-            return .{ .work = work, .start = start, .update = i, .step = step, .test_ = test_, .limit = limit, .tee_test = tee_test, .exit = exit };
+            return .{ .work = work, .header = header, .stacked_bound = stacked_bound, .start = start, .update = i, .step = step, .test_ = test_, .limit = limit, .tee_test = tee_test, .exit = exit };
         }
         return null;
     }
@@ -167,7 +186,7 @@ pub fn exactTrips(c: Counted, site: ast.Site) ?u64 {
 }
 
 fn fullWithinBudget(n: ?u64, size: usize) bool {
-    return n != null and n.? <= 8 and n.? * size <= 160;
+    return n != null and n.? <= 8 and n.? * size <= (if (n.? <= 6) @as(usize, 384) else 160);
 }
 
 fn initialConstant(c: Counted, site: ast.Site) ?i32 {
@@ -180,22 +199,142 @@ fn initialConstant(c: Counted, site: ast.Site) ?i32 {
 /// an extra address recurrence there would still cost an add per copy.
 pub fn specializesCounter(site: ast.Site, body: []const I) bool {
     const c = Counted.parse(body) orelse return false;
-    return initialConstant(c, site) != null and fullWithinBudget(exactTrips(c, site), ast.count(c.work));
+    return initialConstant(c, site) != null and fullWithinBudget(exactTrips(c, site), ast.count(c.work) + c.header.len);
 }
 
-const Constant = struct { local: u32, value: i32 };
+const Copy = struct {
+    iv: u32,
+    // Relative to the group entry, before or after the original update.
+    delta: i32 = 0,
+    initial: ?i32 = null,
+    folded: bool = true,
+    // Change in the number of labels between this copy and the outer block.
+    labels: i32,
+    site: ast.Site,
 
-fn clone(a: A, work: []const I, constant: ?Constant) ![]const I {
-    return wasm.instruction.rewrite(a, work, constant, struct {
-        fn copy(known: ?Constant, op: I, out: *List, alloc: A) A.Error!void {
-            if (known) |k| if (op == .local_get and op.local_get == k.local) {
-                try out.append(alloc, ast.literal(k.value));
-                return;
-            };
-            try out.append(alloc, op);
+    fn counter(c: Copy, a: A, out: *List, extra: i32) !void {
+        const offset = c.delta +% extra;
+        if (c.initial) |v| {
+            try out.append(a, ast.literal(v +% offset));
+        } else {
+            try out.append(a, ast.get(c.iv));
+            if (offset != 0) try out.appendSlice(a, &.{ ast.literal(offset), .i32_add });
         }
-    }.copy);
-}
+    }
+
+    fn displacement(ops: []const I) ?i32 {
+        if (ops.len < 2 or ops[0] != .i32_const) return null;
+        return switch (ops[1]) {
+            .i32_add => ops[0].i32_const,
+            .i32_sub => -%ops[0].i32_const,
+            else => null,
+        };
+    }
+
+    // Keep (base + IV) as a shared expression across the four copies.
+    // Only explicit i32 arithmetic wraps. A load's memarg stays untouched.
+    fn copyIV(c: Copy, a: A, out: *List, rest: []const I) !usize {
+        if (displacement(rest)) |n| {
+            try c.counter(a, out, n);
+            return 2;
+        }
+        const base_first = rest.len != 0 and rest[0] == .i32_add;
+        const base_second = rest.len >= 2 and rest[1] == .i32_add and
+            (rest[0] == .global_get or (rest[0] == .local_get and rest[0].local_get != c.iv));
+        if (!base_first and !base_second) {
+            try c.counter(a, out, 0);
+            return 0;
+        }
+        const n: usize = if (base_first) 1 else 2;
+        if (base_second) try out.append(a, rest[0]);
+        const extra = displacement(rest[n..]);
+        if (c.initial != null) {
+            try c.counter(a, out, extra orelse 0);
+            try out.append(a, .i32_add);
+        } else {
+            try out.appendSlice(a, &.{ ast.get(c.iv), .i32_add });
+            const offset = c.delta +% (extra orelse 0);
+            if (offset != 0) try out.appendSlice(a, &.{ ast.literal(offset), .i32_add });
+        }
+        return n + if (extra != null) @as(usize, 2) else 0;
+    }
+
+    fn emptyTarget(c: Copy, distance: u32) bool {
+        var parent = c.site.parent;
+        for (1..distance) |_| parent = if (parent) |p| p.parent else return false;
+        const p = parent orelse return false; // implicit function label
+        return switch (p.body[p.index]) {
+            .block, .loop => |b| b.bt == .empty,
+            .if_ => |b| b.bt == .empty,
+            else => false,
+        };
+    }
+
+    fn body(c: Copy, a: A, input: []const I, depth: u32) A.Error![]const I {
+        var out: List = .empty;
+        var j: usize = 0;
+        while (j < input.len) : (j += 1) {
+            const op = input[j];
+            switch (op) {
+                .block => |b| try out.append(a, .{ .block = .{ .bt = b.bt, .body = try c.body(a, b.body, depth + 1) } }),
+                .if_ => |b| try out.append(a, .{ .if_ = .{
+                    .bt = b.bt,
+                    .then_body = try c.body(a, b.then_body, depth + 1),
+                    .else_body = if (b.else_body) |e| try c.body(a, e, depth + 1) else null,
+                } }),
+                .br => |d| {
+                    if (d <= depth) {
+                        try out.append(a, op);
+                    } else {
+                        if (c.folded and c.delta != 0) {
+                            try c.counter(a, &out, 0);
+                            try out.append(a, ast.set(c.iv));
+                        }
+                        try out.append(a, .{ .br = @intCast(@as(i64, d) + c.labels) });
+                    }
+                },
+                .br_if => |d| {
+                    if (d <= depth) {
+                        try out.append(a, op);
+                        continue;
+                    }
+                    const target: u32 = @intCast(@as(i64, d) + c.labels);
+                    if (c.folded and c.delta != 0) {
+                        // For a value-carrying target the arguments are below
+                        // the condition. Its copies keep the real IV instead.
+                        std.debug.assert(c.emptyTarget(d - depth));
+                        var taken: List = .empty;
+                        try c.counter(a, &taken, 0);
+                        try taken.appendSlice(a, &.{ ast.set(c.iv), .{ .br = target + 1 } });
+                        try out.append(a, .{ .if_ = .{ .bt = .empty, .then_body = taken.items, .else_body = null } });
+                    } else try out.append(a, .{ .br_if = target });
+                },
+                .local_get => |l| {
+                    if (!c.folded or l != c.iv) {
+                        try out.append(a, op);
+                        continue;
+                    }
+                    j += try c.copyIV(a, &out, input[j + 1 ..]);
+                },
+                else => try out.append(a, op),
+            }
+        }
+        return out.items;
+    }
+
+    fn canDefer(c: Copy, input: []const I, depth: u32) bool {
+        for (input) |op| switch (op) {
+            .br_if => |d| if (d > depth and !c.emptyTarget(d - depth)) return false,
+            .block => |b| if (!c.canDefer(b.body, depth + 1)) return false,
+            .if_ => |b| {
+                if (!c.canDefer(b.then_body, depth + 1)) return false;
+                if (b.else_body) |e| if (!c.canDefer(e, depth + 1)) return false;
+            },
+            else => {},
+        };
+        return true;
+    }
+};
 
 fn testOps(a: A, out: *List, c: Counted, continue_: bool, depth: u32) !void {
     try out.appendSlice(a, &.{ ast.get(c.step.local), c.limit, switch (c.test_) {
@@ -218,7 +357,7 @@ const Unroll = struct {
         // Inspect original children. Expanding an inner loop must not make
         // its former parent eligible for repeated expansion in this pass.
         const c = Counted.parse(site.body[site.index].loop.body) orelse return false;
-        const size = ast.count(c.work);
+        const size = ast.count(c.work) + c.header.len;
         const n = exactTrips(c, site);
         const full = fullWithinBudget(n, size);
         const partial = n != null and n.? > 8 and n.? % 4 == 0 and 4 * size <= 240;
@@ -228,52 +367,64 @@ const Unroll = struct {
         if (!full and !partial and !dynamic) return false;
         const growth = if (full) size * @as(usize, @intCast(n.?)) else size * 5 + 20;
         if (growth > p.growth_left) return false;
-        p.growth_left -= growth;
 
-        const work = try a.dupe(I, c.work);
+        var work = try a.dupe(I, c.work);
+        var update = c.update;
+        if (c.stacked_bound) {
+            // The compare consumes this invariant and the bottom-test tee.
+            update -= 1;
+            std.mem.copyForwards(I, work[update .. work.len - 1], work[update + 1 ..]);
+            work = work[0 .. work.len - 1];
+        }
         // A bottom-test tee feeds the removed condition. Other tees keep
         // their value on the original operand stack.
         if (c.tee_test) work[work.len - 1] = ast.set(c.step.local);
-        const private_counter = work[c.update + 3] == .local_set and !reads(work[0..c.update], c.step.local) and
-            !reads(work[c.update + 4 ..], c.step.local);
         var group: List = .empty;
-        var value = if (full) initialConstant(c, site) else null;
         const reps: usize = if (full) @intCast(n.?) else 4;
+        // The per-copy discard block of a top test replaces one original
+        // label. Dynamic groups also have a block around their main loop.
+        var copy: Copy = .{
+            .iv = c.step.local,
+            .initial = if (full) initialConstant(c, site) else null,
+            .labels = @as(i32, @intFromBool(c.exit != null)) - @as(i32, @intFromBool(full)) + @as(i32, @intFromBool(dynamic)),
+            .site = site,
+        };
+        copy.folded = copy.canDefer(work, 0);
         for (0..reps) |_| {
-            var copy: List = .empty;
-            const dest = if (c.exit != null) &copy else &group;
-            if (value) |v| {
-                try dest.appendSlice(a, try clone(a, work[0..c.update], .{ .local = c.step.local, .value = v }));
-                value = v +% stride;
-                if (work[c.update + 3] == .local_tee) try dest.append(a, ast.literal(value.?));
-                try dest.appendSlice(a, try clone(a, work[c.update + 4 ..], .{ .local = c.step.local, .value = value.? }));
-            } else if (private_counter) {
-                try dest.appendSlice(a, try clone(a, work[0..c.update], null));
-                try dest.appendSlice(a, try clone(a, work[c.update + 4 ..], null));
-            } else try dest.appendSlice(a, try clone(a, work, null));
-            // The original unconditional backedge discarded any excess
-            // operands. Keep a lexical label for that discard in each copy.
+            var part: List = .empty;
+            const dest = if (c.exit != null) &part else &group;
+            try dest.appendSlice(a, c.header);
+            if (copy.folded) {
+                try dest.appendSlice(a, try copy.body(a, work[0..update], 0));
+                copy.delta +%= stride;
+                if (work[update + 3] == .local_tee) try copy.counter(a, dest, 0);
+                try dest.appendSlice(a, try copy.body(a, work[update + 4 ..], 0));
+            } else try dest.appendSlice(a, try copy.body(a, work, 0));
             if (c.exit != null) {
-                try copy.append(a, .{ .br = 0 });
-                try group.append(a, .{ .block = .{ .bt = .empty, .body = copy.items } });
+                try part.append(a, .{ .br = 0 });
+                try group.append(a, .{ .block = .{ .bt = .empty, .body = part.items } });
             }
         }
-        if (value) |v| {
-            if (reps != 0) try group.appendSlice(a, &.{ ast.literal(v), ast.set(c.step.local) });
-        } else if (private_counter and reps != 0)
-            try group.appendSlice(a, &.{ ast.get(c.step.local), ast.literal(stride *% @as(i32, @intCast(reps))), .i32_add, ast.set(c.step.local) });
+        if (copy.folded and reps != 0) {
+            try copy.counter(a, &group, 0);
+            try group.append(a, ast.set(c.step.local));
+        }
         if (full) {
             try out.appendSlice(a, group.items);
+            try out.appendSlice(a, c.header);
             if (c.exit) |d| try out.append(a, .{ .br = d - 1 });
         } else if (partial) {
             var main: List = .empty;
+            try main.appendSlice(a, c.header);
             if (c.exit) |d| try testOps(a, &main, c, false, d);
             try main.appendSlice(a, group.items);
             if (c.exit == null) try testOps(a, &main, c, true, 0) else try main.append(a, .{ .br = 0 });
             try loop(a, out, main.items);
         } else {
             // Normalize a do/while by peeling its mandatory first iteration.
-            if (c.exit == null) try out.appendSlice(a, try clone(a, work, null));
+            copy.folded = false;
+            copy.labels = -1;
+            if (c.exit == null) try out.appendSlice(a, try copy.body(a, work, 0));
             var main: List = .empty;
             if (c.test_ != .ne) try testOps(a, &main, c, false, 1);
             // Unsigned modular distance >= 4*step implies no intervening
@@ -287,24 +438,20 @@ const Unroll = struct {
             if (c.exit != null) try out.append(a, op) else {
                 var scalar: List = .empty;
                 try testOps(a, &scalar, c, false, 1);
-                try scalar.appendSlice(a, try clone(a, work, null));
+                copy.labels = 1;
+                try scalar.appendSlice(a, try copy.body(a, work, 0));
                 try scalar.append(a, .{ .br = 0 });
                 var scalar_block: List = .empty;
                 try loop(a, &scalar_block, scalar.items);
                 try out.append(a, .{ .block = .{ .bt = .empty, .body = scalar_block.items } });
             }
         }
+        const added = ast.count(out.items) -| (1 + ast.count(op.loop.body));
+        if (added > p.growth_left) return false;
+        p.growth_left -= added;
         return true;
     }
 };
-
-fn reads(body: []const I, l: u32) bool {
-    return wasm.instruction.any(body, l, struct {
-        fn read(local: u32, op: I) bool {
-            return op == .local_get and op.local_get == local;
-        }
-    }.read);
-}
 
 pub fn optimize(a: A, code: ast.Code) !ast.Code {
     var pass: Unroll = .{};
