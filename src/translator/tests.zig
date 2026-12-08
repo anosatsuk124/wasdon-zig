@@ -4138,19 +4138,20 @@ test "a single unavoidable frame load in a loop reads old memory once" {
     };
     const mod = try simpleModule(a, &.{ .i32, .i32 }, &.{.{ .ty = .i32, .count = 2 }}, &(frame_entry ++ [_]I{loop(&work)} ++ frame_exit));
     try testing.expect((try @import("sroa.zig").optimize(a, mod.codes[0], 0)).body.ptr != mod.codes[0].body.ptr);
-    var costs: [2]u64 = undefined;
-    for ([_]bool{ true, false }, &costs) |off, *cost| {
-        var p = try loadWith(mod, null, .{ .sroa = off, .loop_unroll = true });
-        defer p.deinit();
-        _ = p.vm.setVar("__G__g0", .{ .int32 = 32 });
-        _ = try p.vm.runEvent("run");
-        std.mem.writeInt(u32, p.global("__G__memory").array.bytes[20..24], 11, .little);
-        const before = p.vm.stats;
-        _ = try p.vm.runEvent("run");
-        cost.* = p.vm.stats.sub(before).externs;
-        try testing.expectEqual(Value{ .int32 = 176 }, p.global("__G__g1"));
+    const load_sig = "SystemBitConverter.__ToInt32__SystemByteArray_SystemInt32__SystemInt32";
+    for ([_]bool{ true, false }) |sroa_off| {
+        for ([_]bool{ true, false }) |assembly_off| {
+            var p = try loadWith(mod, null, .{ .sroa = sroa_off, .assembly = assembly_off, .loop_unroll = true });
+            defer p.deinit();
+            _ = p.vm.setVar("__G__g0", .{ .int32 = 32 });
+            _ = try p.vm.runEvent("run");
+            std.mem.writeInt(u32, p.global("__G__memory").array.bytes[20..24], 11, .little);
+            const before = externCount(&p, load_sig);
+            _ = try p.vm.runEvent("run");
+            try testing.expectEqual(Value{ .int32 = 176 }, p.global("__G__g1"));
+            try testing.expectEqual(@as(u64, if (sroa_off and assembly_off) 16 else 1), externCount(&p, load_sig) - before);
+        }
     }
-    try testing.expect(costs[1] < costs[0]);
 }
 
 fn expectNoDistanceTest(body: []const I) !void {
@@ -4435,7 +4436,8 @@ test "consecutive recursive calls share parked locals until their next use" {
             .{ .ty = i_i, .body = &.{ .{ .local_get = 0 }, .i32_eqz, ifElse(.i32, &.{.{ .i32_const = 7 }}, recur) } },
         }, &.{}, null);
         for ([_]bool{ false, true }) |off| {
-            var p = try loadWith(mod, unrolled(0), .{ .frame_coalescing = off, .inlining = true, .tail_rec = true });
+            // Keep the recursive calls that exercise the frame saves and restores.
+            var p = try loadWith(mod, unrolled(0), .{ .frame_coalescing = off, .inlining = true, .tail_rec = true, .recursion_peel = true });
             defer p.deinit();
             _ = p.vm.setVar("__G__g0", .{ .int32 = 11 });
             _ = try p.vm.runEvent("run");
