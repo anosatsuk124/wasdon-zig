@@ -342,6 +342,36 @@ caller's component cost nothing extra.
 if no function is ever actually re-entered; it exists for programs where
 indirect calls make the conservative call graph look cyclic.
 
+### Self-tail calls and direct-call inlining
+
+After linking WASI shims and resolving constant table calls, the translator
+computes reachability from the event bindings and module start. A direct
+self-call followed by a return, or at the end of an arm that returns its
+result, can reuse the current activation. The arguments have already been
+evaluated. Reverse-order stores assign them to the parameters, then typed
+zeroes reset declared locals whose incoming values are live. A branch starts
+the next iteration. A result block retains the original function label for
+branches, including branch tables. This also works in functions with a mix
+of tail and non-tail calls. Only the remaining recursive calls can need
+frames. Use `--without tail_rec` to retain the recursive calls.
+
+Direct-call inlining visits callees before callers. It copies a callee with
+one reachable call site, up to 512 Wasm instructions, when it has no table
+entry, event binding or start role. Other sites can copy up to 40 instructions,
+or 80 inside a loop. For those sites the caller gets a growth allowance equal
+to its initial size, clamped to 40–512 instructions. The shared duplication
+allowance is 8,192 instructions. Both allowances charge for parameter and
+local initialization. The inliner also caps local count and expanded site
+size. Imports, recursive callees and multi-result calls retain their calls.
+
+Each copied site has fresh typed locals. Its entry assigns parameters and
+resets any declared locals that can be read before assignment, including on
+repeated visits to the same site. A result-typed block replaces the implicit
+function label. A return branches to that block, leaving the caller's earlier
+operands and continuation intact. Recomputing reachability removes the code
+and heap slots of helpers whose last call disappeared. Use
+`--without inlining` to measure the effect independently.
+
 ### The first levels save nothing
 
 Frames are saved because both activations of a function use the same
@@ -365,7 +395,7 @@ deeper than the copies simply continues in the original.
 
 A function qualifies when
 
-- it calls itself directly, and is the only member of its call-graph
+- it remains reachable after inlining, calls itself directly, and is the only member of its call-graph
   component — nothing it calls, directly or through the table, can lead
   back to it;
 - 16 copies of it fit in the budget of 2048 WebAssembly instructions, i.e.

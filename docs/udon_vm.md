@@ -178,7 +178,8 @@ on. Three facilities narrow it down:
   derived,pending_loads` disables the named lowering optimizations
   (`translate.Disable`: `unsigned_locals`, `dataflow`, `direct_jump_tables`,
   `extern_fusions`, `store_coalescing`, `shared_temps`, `frame_constants`, `typed_frames`,
-  `direct_table_calls`, `narrowing`, `local_projections`, `projection_cse`,
+  `direct_table_calls`, `inlining`, `tail_rec`, `iv_strength_reduction`,
+  `loop_unroll`, `narrowing`, `local_projections`, `projection_cse`,
   `boolean_ops`, `address_cse`, `scalar_addressing`, `induction`,
   `loop_invariants`, `loop_strip_mining`, `loop_paths`, `liveness`,
   `stack_return`, `bool_locals`, `pending_loads`, `memory_copies`,

@@ -223,6 +223,63 @@ any correctly or incorrectly rounding parser reads the same value.
 
 ## 6. Counted loops
 
+### Affine induction variables
+
+The Wasm pass controlled by `--without iv_strength_reduction` recognizes a
+local updated by a single constant nonzero i32 stride. For an affine use
+`base + i * scale + displacement`, a running pointer starts at that value
+and advances by `stride * scale` alongside the original update. The base can
+be an unwritten local or immutable global. A constant left shift supplies
+a power-of-two scale with the Wasm shift count masked to five bits. Uses
+with the same base and scale share a pointer. Choosing their most frequent
+displacement minimizes residual additions. A saved intermediate address can
+share the bias when its definition dominates every read.
+
+An equality-controlled loop can use one pointer as its primary counter.
+The pass biases the invariant comparison bounds in the preheader. At a
+normal exit the original counter equals its bound, so the pass can assign
+that value to the original local before the loop once it has accounted for
+every in-loop use. Other pointers cost one extra update each. The pass
+estimates savings from the displaced arithmetic and requires a positive
+net saving per completed iteration. Competing writes, unsupported uses and
+branches that skip the relevant work restrict which expressions qualify.
+
+Addition is modular, and multiplication by an odd number permutes i32
+residues. An even scale needs a separate proof for a primary equality test.
+With scaled stride `s`, the sequence repeats after
+`2^32 / gcd(s, 2^32)` iterations. The first original exit must precede
+that repetition. A bottom test can also exit exactly at the repetition
+when the initial equality is never tested. Memory instructions keep their
+original unsigned offsets. Their effective-address addition can overflow
+32 bits and trap even when an explicit `i32.add` would wrap.
+
+### Unrolling a counted loop
+
+`--without loop_unroll` controls a separate pass over call-free innermost
+loops with one unconditional counter update and a single backedge. For
+equality bounds it solves `n * stride = limit - initial` modulo 2^32.
+An unreachable residue has no finite trip count. When the initial value
+equals the limit, a top test executes zero iterations and a bottom test
+executes a full period. Ordered constant bounds require a positive stride
+and an endpoint that fits in the signed or unsigned domain being compared.
+
+At most eight iterations and 160 copied work instructions qualify for full
+unrolling. With a constant initial counter, each copy uses literals for
+the counter before and after its update. This takes precedence over creating
+a running address that would still need an update per copy. Larger known
+trip counts divisible by four can use groups of four
+with up to 240 copied work instructions. Small dynamic loops (up to 45 work
+instructions) can use a four-copy main loop followed by scalar code. For a
+positive power-of-two stride, an unsigned modular distance of at least four
+strides guarantees that the next four iterations miss an equality exit.
+Ordered tests also check the original ordering before entering a group.
+A bottom-tested loop executes its mandatory first iteration before the
+guard. Copying preserves internal labels, discarded operands and the order
+of trapping operations. A counter used only for loop control can advance
+once per group. The per-function expansion budget is 4,096 Wasm instructions.
+
+### Countdown elimination and loop specialization
+
 For an innermost i32 countdown with a second cursor advancing by one
 on every iteration, the translator computes the final cursor before
 the loop. Comparing against that value replaces the count update and
