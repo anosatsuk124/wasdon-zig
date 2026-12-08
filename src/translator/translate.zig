@@ -76,6 +76,14 @@ pub const Options = struct {
 };
 
 pub const Disable = struct {
+    /// Keep direct calls to small functions and single-use definitions.
+    inlining: bool = false,
+    /// Keep direct self calls in tail position.
+    tail_rec: bool = false,
+    /// Keep affine expressions in their original induction variable.
+    iv_strength_reduction: bool = false,
+    /// Test the counted-loop latch on every iteration.
+    loop_unroll: bool = false,
     /// Disable forward range and constant analysis and its lowering decisions.
     dataflow: bool = false,
     /// Spill even values that can be reconstructed from a literal.
@@ -321,35 +329,12 @@ pub const Translator = struct {
         return self.arena_state.allocator();
     }
 
-    /// Rewrites of the module that come before translation: atomics as
-    /// one thread executes them (`threads.zig`), the first levels of
-    /// small recursive functions as copies (`unroll.zig`), and host
-    /// interfaces —
-    /// WASI, and whatever `__udon_meta.imports` names — as functions of
-    /// the module itself, with the Udon variables those keep state in
-    /// (`wasi.zig`).
+    /// Link host shims before computing call targets and reachability.
     fn link(self: *Translator) Error!void {
         const threads = @import("threads.zig");
         if (threads.used(self.mod)) self.mod = try threads.singleThread(self.arena(), self.mod);
 
-        const recursion = if (self.meta) |m| m.options.recursion else .stack;
-        if (!self.options.disable.unroll and recursion == .stack) {
-            var unroll: @import("unroll.zig").Options = .{};
-            if (self.meta) |m| if (m.options.recursion_unroll) |depth| {
-                unroll.depth = depth;
-            };
-            self.mod = try @import("unroll.zig").unroll(self.arena(), self.mod, unroll);
-        }
-
         const wasi = @import("wasi.zig");
-        if (!self.options.disable.induction) {
-            const codes = try self.arena().dupe(wasm.module.Code, self.mod.codes);
-            for (codes, self.mod.funcs) |*code, type_idx| {
-                if (type_idx < self.mod.types_.len)
-                    code.* = try @import("induction.zig").optimize(self.arena(), code.*, self.mod.types_[type_idx].params.len);
-            }
-            self.mod.codes = codes;
-        }
         var offender: []const u8 = "";
         var fields: std.ArrayList(wasm.udon_meta.Field) = .empty;
         if (self.meta) |m| try fields.appendSlice(self.arena(), m.fields);
@@ -397,20 +382,9 @@ pub const Translator = struct {
         try self.collectTable();
         if (!self.options.disable.direct_table_calls)
             self.mod.codes = try callgraph.directTableCalls(self.arena(), self.mod, self.table, self.num_imported_funcs);
-        if (!self.options.disable.narrowing or !self.options.disable.projection_cse or !self.options.disable.address_cse or !self.options.disable.local_projections) {
-            const codes = try self.arena().dupe(wasm.module.Code, self.mod.codes);
-            for (codes, self.mod.funcs) |*code, i| {
-                const params = self.mod.types_[i].params;
-                if (!self.options.disable.narrowing or !self.options.disable.projection_cse or !self.options.disable.address_cse)
-                    code.* = try @import("narrow.zig").optimize(self.arena(), code.*, params.len, !self.options.disable.narrowing, !self.options.disable.projection_cse, !self.options.disable.address_cse);
-                if (!self.options.disable.local_projections)
-                    code.* = try @import("projections.zig").optimize(self.arena(), code.*, params);
-            }
-            self.mod.codes = codes;
-        }
-        self.cg = callgraph.analyze(self.arena(), self.mod, self.num_imported_funcs, self.table_funcs) catch return error.OutOfMemory;
         try self.collectEvents();
-        try self.markReachable();
+        try self.analyzeCalls();
+        try self.optimizeWasm();
         try self.planDispatch();
         try self.declareMemory();
         try self.declareGlobals();
@@ -436,6 +410,72 @@ pub const Translator = struct {
         if (self.a.unboundReference()) |l|
             return self.fail(error.Unsupported, "internal error: label {d} is referenced but never placed", .{l});
         if (self.options.optimize) try self.a.optimize();
+    }
+
+    fn analyzeCalls(self: *Translator) Error!void {
+        for (self.funcs) |*f| {
+            f.reachable = false;
+            f.direct_callers = 0;
+        }
+        self.cg = try callgraph.analyze(self.arena(), self.mod, self.num_imported_funcs, self.table_funcs);
+        try self.markReachable();
+    }
+
+    fn optimizeWasm(self: *Translator) Error!void {
+        const a = self.arena();
+        const disable = self.options.disable;
+        const inliner = @import("inline.zig");
+        var codes = try a.dupe(wasm.module.Code, self.mod.codes);
+        self.mod.codes = codes;
+        if (!disable.tail_rec) {
+            var changed = false;
+            for (codes, self.num_imported_funcs..) |*code, i| {
+                if (!self.funcs[i].reachable or !self.cg.recursive[i]) continue;
+                const optimized = try inliner.tailRecToLoop(a, code.*, @intCast(i), self.funcs[i].ty);
+                changed = changed or optimized.body.ptr != code.body.ptr;
+                code.* = optimized;
+            }
+            if (changed) try self.analyzeCalls();
+        }
+        if (!disable.inlining and try inliner.inlineFunctions(self, codes)) try self.analyzeCalls();
+
+        const recursion = if (self.meta) |m| m.options.recursion else .stack;
+        if (!disable.unroll and recursion == .stack) {
+            const clones = @import("unroll.zig");
+            var opts: clones.Options = .{};
+            if (self.meta) |m| if (m.options.recursion_unroll) |depth| {
+                opts.depth = depth;
+            };
+            const reachable = try a.alloc(bool, self.funcs.len);
+            for (self.funcs, reachable) |f, *r| r.* = f.reachable;
+            self.mod = try clones.unrollReachable(a, self.mod, opts, self.cg, self.num_imported_funcs, reachable);
+            if (self.mod.codes.len != codes.len) {
+                try self.collectFunctions();
+                for (self.table_funcs) |f| self.funcs[f].in_table = true;
+                for (self.events.items) |ev| self.funcs[ev.func].event_uses += 1;
+                try self.analyzeCalls();
+                codes = try a.dupe(wasm.module.Code, self.mod.codes);
+                self.mod.codes = codes;
+            }
+        }
+        for (codes, self.funcs[self.num_imported_funcs..]) |*code, f| {
+            if (!f.reachable) continue;
+            const params = f.ty.params;
+            if (!disable.induction)
+                code.* = try @import("induction.zig").optimize(a, code.*, params.len);
+            if (!disable.iv_strength_reduction)
+                code.* = try @import("iv_sr.zig").optimize(a, code.*, params, self.mod, !disable.loop_unroll);
+            if (!disable.loop_unroll)
+                code.* = try @import("loop_unroll.zig").optimize(a, code.*);
+            if (!disable.narrowing or !disable.projection_cse or !disable.address_cse)
+                code.* = try @import("narrow.zig").optimize(a, code.*, params.len, !disable.narrowing, !disable.projection_cse, !disable.address_cse);
+            if (!disable.local_projections) {
+                const before = code.body;
+                code.* = try @import("projections.zig").optimize(a, code.*, params);
+                if (!disable.narrowing and before.ptr != code.body.ptr)
+                    code.* = try @import("narrow.zig").optimize(a, code.*, params.len, true, false, false);
+            }
+        }
     }
 
     // ------------------------------------------------------------------

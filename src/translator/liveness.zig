@@ -16,6 +16,8 @@ const Instruction = wasm.Instruction;
 const Bits = std.DynamicBitSetUnmanaged;
 
 pub const Liveness = struct {
+    /// Locals whose incoming value can be observed before their first write.
+    entry: Bits = .{},
     /// Locals live after a call, keyed by the call instruction's address.
     after_call: std.AutoHashMapUnmanaged(*const Instruction, Bits) = .empty,
     after_loop: std.AutoHashMapUnmanaged(*const Instruction, Bits) = .empty,
@@ -161,8 +163,7 @@ pub fn analyzeAt(arena: std.mem.Allocator, n_locals: usize, body: []const Instru
     var pass: Pass = .{ .arena = arena, .n = n_locals, .out = &out, .record_loops = loops };
     // The function's own frame: a branch to it returns.
     try pass.labels.append(arena, try pass.acquire());
-    const entry = try pass.scan(body, try pass.acquire());
-    pass.release(entry);
+    out.entry = try pass.scan(body, try pass.acquire());
     return out;
 }
 

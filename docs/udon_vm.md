@@ -177,7 +177,8 @@ on. Three facilities narrow it down:
 - **Switching optimizations off.** `wasdon-zig translate in.wasm --without
   derived,pending_loads` disables the named lowering optimizations
   (`translate.Disable`: `frame_constants`, `typed_frames`,
-  `direct_table_calls`, `narrowing`, `local_projections`, `projection_cse`,
+  `direct_table_calls`, `inlining`, `tail_rec`, `iv_strength_reduction`,
+  `loop_unroll`, `dataflow`, `narrowing`, `local_projections`, `projection_cse`,
   `boolean_ops`, `address_cse`, `scalar_addressing`, `induction`,
   `loop_invariants`, `loop_strip_mining`, `loop_paths`, `liveness`,
   `stack_return`, `bool_locals`, `pending_loads`, `memory_copies`,

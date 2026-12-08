@@ -52,6 +52,12 @@ pub fn unroll(arena: std.mem.Allocator, mod: Module, options: Options) error{Out
         }
     };
     const cg = try callgraph.analyze(arena, mod, n_imported, table_funcs.items);
+    return unrollReachable(arena, mod, options, cg, n_imported, null);
+}
+
+pub fn unrollReachable(arena: std.mem.Allocator, mod: Module, options: Options, cg: callgraph.Info, n_imported: u32, reachable: ?[]const bool) error{OutOfMemory}!Module {
+    if (options.depth == 0) return mod;
+    const n_funcs: u32 = @intCast(cg.scc.len);
     const members = try arena.alloc(u32, n_funcs);
     @memset(members, 0);
     for (cg.scc) |c| members[c] += 1;
@@ -64,6 +70,7 @@ pub fn unroll(arena: std.mem.Allocator, mod: Module, options: Options) error{Out
     var next = n_funcs;
     for (mod.codes, 0..) |code, def| {
         const f = n_imported + @as(u32, @intCast(def));
+        if (reachable) |r| if (!r[f]) continue;
         // On a cycle of its own making: it calls itself, and nothing it
         // calls can come back to it any other way.
         if (!cg.recursive[f] or members[cg.scc[f]] != 1 or !calls(code.body, f)) continue;
