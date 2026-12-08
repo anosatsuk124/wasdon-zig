@@ -1238,6 +1238,78 @@ above controls for input differences.
 
 </details>
 
+## Wave 5C integer domains, dataflow and recursive calls
+
+Across 35 workloads, the geometric mean reduction factor for executed EXTERNs
+is 1.0227× from Wave 4 and 1.1025× from v0.3.2. For weighted emulator cost
+the factors are 1.0206× and 1.0960×, respectively. Each workload has equal
+weight. Both metrics held steady or fell on every workload in both comparisons.
+
+SHA-256 executes all 6,352 of its 32-bit right shifts on `UInt32`. Montgomery multiplication
+executes 14,848 native `UInt64` right shifts. LZ encoding and decoding eliminated
+all 13,094 `Int32` XOR calls used for unsigned comparisons. Dijkstra reduced
+these calls from 10,438 to 8,435. Its 6,258 `Convert.ToUInt32(Int32)` calls
+fell to zero, with 414 `Convert.ToUInt32(Int64)` calls in the new lowering.
+The heap length and comparison keys in the sift loop come from linear memory.
+
+On Rhai, disabling frame coalescing increased executed EXTERNs from
+109,034,563 to 109,133,805 and weighted cost from 1,515,834,948 to
+1,517,303,846. The other 34 fixtures had the same counts with the flag on
+and off, including the binary-tree and Fibonacci, Takeuchi and Ackermann
+workloads. The latter also use recursion unrolling and tail-call conversion.
+
+The previous signed/unsigned boundary choice contributed to both regressions.
+On Wave 4, disabling unsigned locals reduced grid's weighted cost from
+1,326,166 to 1,326,051 and WASI hello's from 114,257 to 113,510. Disabling
+loop-invariant hoisting alone gave 1,326,086 and 114,207. The current
+translator prices conversions across private calls and tracks their shared
+argument bounds. Loaded values with independent lifetimes can use different
+representations even when a compiler reused the same Wasm local.
+
+Counts below use the same Zig 0.16.0 and Rust 1.94.0 guests and event sequences
+as the Waves 1–4 comparison. The two original snapshots cover the 27 default
+workloads. Their matched extended snapshots supply the eight Rust and Rhai
+workloads. Standard kernels count `Run`. The examples include their full
+fixture scenarios.
+
+| Workload | v0.3.2 EXTERNs | Wave 4 EXTERNs | Wave 5C EXTERNs | v0.3.2 cost | Wave 4 cost | Wave 5C cost |
+|---|---:|---:|---:|---:|---:|---:|
+| `wasm-bench` | 7,669 | 7,305 | 7,078 | 98,939 | 93,234 | 89,949 |
+| `udon-orbit` | 1,926 | 1,926 | 1,926 | 22,536 | 22,535 | 22,535 |
+| `pi` | 65,317 | 65,257 | 64,551 | 807,724 | 807,120 | 800,041 |
+| `mandelbrot` | 866,657 | 866,589 | 866,585 | 9,712,358 | 9,711,680 | 9,711,620 |
+| `image-codec` | 381,514 | 365,511 | 360,731 | 4,388,274 | 4,167,068 | 4,103,444 |
+| `ragdoll` | 2,471,337 | 2,331,359 | 2,322,812 | 29,538,386 | 28,229,880 | 28,161,371 |
+| `blockfall` | 122,347 | 107,385 | 105,516 | 1,507,976 | 1,331,546 | 1,310,189 |
+| `sort-bench-zig` | 652 | 652 | 652 | 8,268 | 8,267 | 8,238 |
+| `grid-bench` | 125,555 | 125,560 | 125,549 | 1,326,081 | 1,326,166 | 1,326,006 |
+| `julia-reference` | 620,767 | 584,463 | 584,463 | 6,532,247 | 6,169,132 | 6,169,091 |
+| `wasi-hello` | 9,618 | 9,618 | 7,547 | 114,021 | 114,257 | 93,274 |
+| `bench-usharp` | 686,199 | 686,199 | 686,199 | 8,863,942 | 8,863,942 | 8,863,942 |
+| `bench-zig` | 153,673 | 153,561 | 153,561 | 2,341,962 | 2,289,341 | 2,289,341 |
+| `wasm-bench-rs` | 7,826 | 7,623 | 7,427 | 100,108 | 99,329 | 95,556 |
+| `wasm-bench-alloc-rs` | 121,996 | 114,840 | 114,349 | 1,568,046 | 1,462,086 | 1,456,565 |
+| `udon-orbit-rs` | 1,628 | 1,626 | 1,626 | 18,661 | 18,626 | 18,626 |
+| `bench-rs` | 149,492 | 149,380 | 149,380 | 2,219,903 | 2,167,282 | 2,167,282 |
+| `sort-bench-rs` | 665 | 665 | 665 | 8,377 | 8,376 | 8,347 |
+| `grid-bench-rs` | 122,265 | 122,267 | 122,263 | 1,314,234 | 1,314,245 | 1,314,190 |
+| `bench-wasi-rs` | 94,575 | 94,273 | 94,214 | 1,198,871 | 1,196,175 | 1,194,716 |
+| `rhai-bench-rs` | 118,927,412 | 112,612,797 | 109,034,563 | 1,611,670,382 | 1,543,408,358 | 1,515,834,948 |
+| `bench-poly-matmul` | 64,609 | 53,601 | 53,601 | 724,937 | 618,953 | 618,953 |
+| `bench-poly-stencil` | 86,098 | 70,962 | 70,962 | 994,816 | 848,912 | 848,912 |
+| `bench-embench-crc32` | 165,895 | 112,647 | 112,647 | 1,747,064 | 1,138,808 | 1,138,808 |
+| `bench-embench-sha256` | 46,391 | 45,364 | 41,586 | 486,106 | 474,239 | 432,403 |
+| `bench-embench-fsm` | 119,239 | 101,410 | 101,410 | 1,427,773 | 1,256,541 | 1,256,541 |
+| `bench-coremark-list` | 24,084 | 22,406 | 21,696 | 306,490 | 289,318 | 282,218 |
+| `bench-algo-sort` | 152,390 | 107,602 | 107,602 | 1,951,147 | 1,411,664 | 1,411,664 |
+| `bench-algo-dijkstra` | 107,627 | 97,768 | 90,749 | 1,238,351 | 1,143,551 | 1,084,221 |
+| `bench-clbg-nbody` | 161,911 | 158,906 | 158,906 | 1,982,945 | 1,956,895 | 1,956,895 |
+| `bench-clbg-bintree` | 66,025 | 64,730 | 64,674 | 944,376 | 929,344 | 928,244 |
+| `bench-int64-mont` | 90,123 | 77,323 | 67,594 | 978,020 | 816,740 | 719,450 |
+| `bench-vm-dispatch` | 36,121 | 29,233 | 29,233 | 450,429 | 364,609 | 364,609 |
+| `bench-lz-codec` | 178,381 | 177,765 | 164,930 | 2,126,281 | 2,112,265 | 1,981,212 |
+| `bench-kmp-search` | 140,200 | 107,356 | 107,356 | 1,527,580 | 1,248,412 | 1,248,412 |
+
 ## Combined Waves 1–4
 
 Across all 35 workloads, the geometric mean reduction factor for weighted

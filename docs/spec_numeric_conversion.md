@@ -14,24 +14,38 @@ last written with (`docs/udon_vm.md` §3).
 | `f32` | `SystemSingle` |
 | `f64` | `SystemDouble` |
 
-The table gives the call ABI and default representations. The lowerer can
-keep a declared integer local and its intermediate values in `SystemUInt32`
-or `SystemUInt64`. It estimates extern savings across connected assignments
-and arithmetic, weighting loop uses more heavily. Logical shifts and
-unsigned comparisons use native unsigned operators. The model charges
-conversions at signed boundaries and selects webs with a positive balance.
-Locals that can transport an opaque host reference retain their ABI. The
-model charges conversions where an expression meets a fixed representation,
-including a Boolean, a byte, or a possible host reference.
+The table gives the default representations. Locals, stack expressions, and
+private direct-call parameters and single results can use `SystemUInt32` or
+`SystemUInt64`. The translator models assignments, operands and call sites
+as edges in a graph. A minimum cut selects where to pay for a conversion,
+using loop and call weights to estimate how often an edge executes.
+Constants and typed memory reads can supply either domain directly.
+A local reused for loaded words and pointer arithmetic can have disjoint
+live ranges. When a loaded range feeds unsigned operations, it can use
+its own slot. Uses reached by both kinds of definition share a slot.
+
+Opaque host references travel through the guest's `i32` ABI. The translator
+traces host results and fields through copies, selects, structured branches
+and direct or indirect calls to a fixed point. A numeric instruction starts
+a fresh scalar value. Locals that can receive opaque references retain their host representation.
+Independent numeric expressions can use native unsigned shifts, rotations
+and comparisons.
 `--without unsigned_locals` selects the signed lowering.
 
 Unsigned constants and full-width loads can enter this representation
 directly. A load followed by modular arithmetic can stay unsigned through
 constant operands to a logical shift, ordering comparison or unsigned assignment.
-A known nonnegative value crosses the signed boundary with one
-checked conversion. An arbitrary bit pattern crosses through two reusable
-single-element arrays with a set, a `Buffer.BlockCopy`, and a get. Integer
-division by zero traps in either representation. The catalog supplies native
+An unsigned byte or halfword can widen directly to either unsigned word type.
+Wrapping to `UInt32` masks the low word before the checked conversion. A
+proof that the high half is zero removes the mask.
+A known nonnegative value crosses the signed boundary with one checked
+conversion. An arbitrary signed `i32` widens to `Int64`, masks to 32 bits
+and converts to `UInt32`. For the reverse conversion and the 64-bit pair,
+the low half of the range converts directly. In the high half, the lowerer
+clears the sign bit, converts and restores that bit in the destination type.
+Wrapping an arbitrary `UInt64` to signed `Int32` can copy the low four bytes
+through the typed staging arrays. Integer division by zero traps in either
+representation. The catalog supplies native
 unsigned division at both widths. A remainder can use
 `a - (a / b) * b` in the unsigned representation.
 
@@ -71,6 +85,10 @@ can share a `Math.DivRem` in straight-line code. If the remainder comes
 first, the lowering requires proof that computing the quotient cannot
 introduce a signed overflow trap. An integer comparison selecting its two
 operands can use `Math.Min` or `Math.Max` in the matching representation.
+For unsigned ordering in signed slots, a nonnegative operand permits a
+sign test on the other operand. If its sign bit is set, that operand is
+the unsigned maximum. Otherwise signed min and max give the same result.
+A zero test of `x >>> n` can test `x & (-1 << n)` directly.
 Power-of-two unsigned divisors use a shift or mask. Integer absorbing
 identities evaluate outstanding loads before dropping their values.
 Float constant arithmetic preserves signed zero and leaves arithmetic
@@ -85,28 +103,39 @@ constants, results of `load8_u` / `load16_u`, logical shifts by a constant
 When both operands are known non-negative the signed operation is used
 unchanged.
 
-The forward analysis in `src/translator/dataflow.zig` starts parameters
-with unknown values and declared locals at zero. It tracks exact integer
-bits, bits known to be zero, signed non-negativity, unsigned intervals
+The forward analysis in `src/translator/dataflow.zig` starts declared
+locals at zero. Parameters of private direct callees inherit intervals and
+known bits shared by all incoming arguments. Indirect entry points and
+recursive call-graph components start with unknown parameters. The analysis
+tracks exact integer bits, known-zero bits, signed non-negativity, unsigned intervals
 for `i32`, and whether an `i64` fits in a signed `i32`. A literal initializer
 of a private immutable global supplies an exact value. Imported and exported
 globals and globals aliased by host fields retain their runtime reads.
+For a private mutable global, the initializer and every reachable write
+must preserve its inferred alignment. A successful memory access bounds
+the base by the backing array's maximum length minus the offset and access
+width. This bound can carry into later address arithmetic.
 
 Each reachable branch contributes its locals and carried values to its
 target. A join keeps constants that agree, intersects known-zero bits and
-takes the larger upper bound. For example, the true edge of
+takes the smaller lower bound and larger upper bound. For example, the true edge of
 `x <u 16` bounds the same local by 15. The fall-through edge of
 `br_if (x <s 0)` establishes that `x` is non-negative. Assigning to
 `x` invalidates comparisons still on the stack that refer to its old value.
 Comparisons between two locals also refine both incoming intervals. For
 example, on the true edge of `x <u y`, the maximum of `x` is at most
 the maximum of `y` minus one. A write to either local invalidates the
-relationship. A constant left shift preserves a bound when its maximum
-cannot overflow, and subtraction preserves a bound when the smallest
-minuend is at least the largest subtrahend.
+relationship. On `x != 0`, the lower bound becomes at least one. If
+`x >=u y` follows from the intervals, `x != y` makes the inequality strict.
+A unit increment of a value strictly below a stable local remains at most
+that local. A `select` uses the bounds of each arm on its selecting edge,
+including the smaller upper bound of an unsigned minimum. For intervals
+`[a,b]` and `[c,d]` with `a >= d`, subtraction yields `[a-d,b-c]`.
+Modular addition retains a bound when both endpoints wrap equally often,
+which also covers `x + (-1)` after a nonzero test.
 Loop headers meet the initial entry with all backedges until stable.
-From the third iteration, a growing upper bound widens to the maximum
-allowed by the surviving sign fact. Lowering uses the resulting facts at
+From the third iteration, an increasing upper bound widens through the
+unsigned byte, unsigned halfword, signed word and unsigned word maxima. Lowering uses the resulting facts at
 reads and joins. `--without dataflow` disables this pass.
 
 An `and` whose mask clears only known-zero bits uses the original operand.
@@ -119,7 +148,9 @@ when the maximum result fits in signed `i32`.
 
 The sign-flipped form of a local is kept in the derived-value cache
 (`docs/spec_linear_memory.md` §5), so comparing the same local unsigned
-several times flips it once.
+several times flips it once. A comparison can also reuse a loop-invariant
+unsigned view of a signed word. Widening and masking the word makes this
+conversion valid even on an iteration that skips the comparison.
 
 **Masks merge.** `(x & m) & c` with constant `m` and `c` is emitted as one
 `&` with `m & c`: when the second `&` arrives and the first is still the

@@ -130,6 +130,8 @@ JUMP, <callee entry>
 
 The last argument is passed first; if it was just computed, its computation
 writes the parameter slot directly (§3 rule 3) and no `COPY` is emitted.
+A private direct callee can use unsigned integer parameter slots when the
+caller and callee benefit from carrying the same representation.
 
 ### Results
 
@@ -138,6 +140,8 @@ A function leaves result *k* in the **return register** `__ret{k}_{type}`
 next instruction usually consumes it straight from the register; it is
 copied to a temporary only if another call intervenes. Returning a value
 that was just computed retargets the computation to the register.
+A private direct callee with one unsigned result has a typed return slot.
+Its callers track the slot across intervening calls using the same rules.
 
 ### `call_indirect`
 
@@ -307,6 +311,14 @@ return rather than spilled to frame columns (`--without frame_constants`).
 Saving *n* slots is therefore *n* + 1 externs and restoring them *n* + 1 —
 one `Set` or `Get` per slot plus the counter — where a single stack with a
 moving top needs two per slot each way.
+
+Consecutive re-entrant calls in straight-line code can reuse saved values.
+An unchanged slot keeps its column even when the next call has a different
+live set. An intervening read or call argument still needs the first
+restore. A write requires a fresh save. When every intermediate array
+access is redundant and the intervening instructions cannot trap, the two
+calls also share the depth increment. `--without frame_coalescing`
+restores independent spills.
 
 **Only live slots are saved.** The slots are
 
