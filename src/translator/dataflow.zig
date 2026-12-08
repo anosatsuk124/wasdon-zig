@@ -1,0 +1,610 @@
+//! Forward interpretation of the final structured Wasm body. Each label
+//! meets the locals and carried operands of its reachable predecessors.
+const std = @import("std");
+const wasm = @import("wasm");
+const tr = @import("translate.zig");
+const I = wasm.Instruction;
+const Ty = wasm.types.ValType;
+const A = std.mem.Allocator;
+const max32 = std.math.maxInt(u32);
+const signed_max = std.math.maxInt(i32);
+
+pub const Fact = struct {
+    const_val: ?u64 = null,
+    known_zero: u64 = 0,
+    u32_max: u32 = max32,
+    nonneg: bool = false,
+    fits_i32: bool = false,
+
+    fn constant(ty: Ty, bits: u64) Fact {
+        const value = if (ty == .i32 or ty == .f32) bits & max32 else bits;
+        if (ty == .f32 or ty == .f64) return .{ .const_val = value };
+        return .{
+            .const_val = value,
+            .known_zero = ~value,
+            .nonneg = if (ty == .i32) value <= signed_max else value <= std.math.maxInt(i64),
+            .fits_i32 = ty == .i32 or std.math.cast(i32, @as(i64, @bitCast(value))) != null,
+            .u32_max = if (ty == .i32) @intCast(value) else max32,
+        };
+    }
+
+    fn meet(a: Fact, b: Fact) Fact {
+        return .{
+            .const_val = if (a.const_val == b.const_val) a.const_val else null,
+            .nonneg = a.nonneg and b.nonneg,
+            .fits_i32 = a.fits_i32 and b.fits_i32,
+            .known_zero = a.known_zero & b.known_zero,
+            .u32_max = @max(a.u32_max, b.u32_max),
+        };
+    }
+
+    fn normalize(f: Fact, ty: Ty) Fact {
+        var r = f;
+        if (ty == .i32) {
+            r.u32_max = @min(r.u32_max, @as(u32, @truncate(~r.known_zero)));
+            if (r.nonneg) r.u32_max = @min(r.u32_max, signed_max);
+            r.nonneg = r.u32_max <= signed_max;
+            r.known_zero |= ~(@as(u64, max32) >> @clz(r.u32_max));
+        } else if (ty == .i64) {
+            r.nonneg = r.nonneg or r.known_zero >> 63 == 1;
+            if (r.nonneg) r.known_zero |= @as(u64, 1) << 63;
+            r.fits_i32 = r.fits_i32 or ~r.known_zero <= signed_max;
+        }
+        return r;
+    }
+
+    fn bound(n: u32) Fact {
+        return (Fact{ .u32_max = n }).normalize(.i32);
+    }
+};
+
+const Rel = enum {
+    eq,
+    ne,
+    lt_s,
+    ge_s,
+    gt_s,
+    le_s,
+    lt_u,
+    ge_u,
+    gt_u,
+    le_u,
+    fn inverse(r: Rel) Rel {
+        return switch (r) {
+            .eq => .ne,
+            .ne => .eq,
+            .lt_s => .ge_s,
+            .ge_s => .lt_s,
+            .gt_s => .le_s,
+            .le_s => .gt_s,
+            .lt_u => .ge_u,
+            .ge_u => .lt_u,
+            .gt_u => .le_u,
+            .le_u => .gt_u,
+        };
+    }
+    fn swap(r: Rel) Rel {
+        return switch (r) {
+            .eq, .ne => r,
+            .lt_s => .gt_s,
+            .ge_s => .le_s,
+            .gt_s => .lt_s,
+            .le_s => .ge_s,
+            .lt_u => .gt_u,
+            .ge_u => .le_u,
+            .gt_u => .lt_u,
+            .le_u => .ge_u,
+        };
+    }
+};
+
+const Predicate = struct { local: u32, ty: Ty, rel: Rel, c: u64 };
+const Value = struct {
+    fact: Fact = .{},
+    local: ?u32 = null,
+    pred: ?Predicate = null,
+};
+const Stack = std.ArrayList(Value);
+
+fn pop(stack: *Stack) Value {
+    return stack.pop() orelse .{};
+}
+
+fn refine(locals: []Fact, cond: Value, yes: bool) void {
+    const p = cond.pred orelse return;
+    if (p.local >= locals.len) return;
+    const r = if (yes) p.rel else p.rel.inverse();
+    const f = &locals[p.local];
+    if (r == .eq) {
+        f.* = Fact.constant(p.ty, p.c);
+        return;
+    }
+    if (p.ty != .i32 and p.ty != .i64) return;
+    const c: i64 = if (p.ty == .i32) @as(i32, @bitCast(@as(u32, @truncate(p.c)))) else @bitCast(p.c);
+    if ((r == .ge_s and c >= 0) or (r == .gt_s and c >= -1)) f.nonneg = true;
+    if (p.ty == .i32) {
+        const n: u32 = @truncate(p.c);
+        const limit: u32 = switch (r) {
+            .lt_u => n -| 1,
+            .le_u => n,
+            .lt_s => if (f.nonneg and c > 0) n - 1 else max32,
+            .le_s => if (f.nonneg and c >= 0) n else max32,
+            else => max32,
+        };
+        f.u32_max = @min(f.u32_max, limit);
+    } else if ((r == .lt_u or r == .le_u) and p.c <= signed_max) {
+        f.nonneg = true;
+        f.fits_i32 = true;
+    }
+    f.* = f.normalize(p.ty);
+}
+
+const Snapshots = std.AutoHashMapUnmanaged(*const I, []Fact);
+pub const Analysis = struct {
+    headers: Snapshots = .empty,
+    exits: Snapshots = .empty,
+    then_entries: Snapshots = .empty,
+    else_entries: Snapshots = .empty,
+    values: std.AutoHashMapUnmanaged(*const I, Fact) = .empty,
+    guards: std.AutoHashMapUnmanaged(*const I, u32) = .empty,
+};
+
+fn merge(dst: []Fact, incoming: []const Fact, widen: bool) bool {
+    var changed = false;
+    for (dst, incoming) |*old, new| {
+        var joined = old.meet(new);
+        if (widen and joined.u32_max > old.u32_max) joined.u32_max = if (joined.nonneg) signed_max else max32;
+        changed = changed or !std.meta.eql(old.*, joined);
+        old.* = joined;
+    }
+    return changed;
+}
+
+// An absent label state denotes an unreachable edge. A branch carries the
+// suffix of the source operand stack matching the target's result arity.
+const Join = struct {
+    arity: usize,
+    locals: ?[]Fact = null,
+    results: []Fact = &.{},
+    fn add(j: *Join, a: A, locals: []const Fact, stack: []const Value) A.Error!void {
+        if (j.locals) |dst| {
+            _ = merge(dst, locals, false);
+            for (j.results, 0..) |*r, i| r.* = r.meet(carried(stack, j.arity, i));
+        } else {
+            j.locals = try a.dupe(Fact, locals);
+            j.results = try a.alloc(Fact, j.arity);
+            for (j.results, 0..) |*r, i| r.* = carried(stack, j.arity, i);
+        }
+    }
+    fn carried(stack: []const Value, arity: usize, i: usize) Fact {
+        return if (stack.len >= arity - i) stack[stack.len - (arity - i)].fact else .{};
+    }
+    fn deinit(j: Join, a: A) void {
+        if (j.locals) |s| a.free(s);
+        a.free(j.results);
+    }
+};
+
+const Pass = struct {
+    t: *const tr.Translator,
+    scratch: A,
+    arena: A,
+    result: Analysis = .{},
+    labels: std.ArrayList(*Join) = .empty,
+
+    fn save(p: *Pass, map: *Snapshots, site: *const I, locals: []const Fact) ![]Fact {
+        const slot = try map.getOrPut(p.arena, site);
+        if (!slot.found_existing) slot.value_ptr.* = try p.arena.dupe(Fact, locals) else _ = merge(slot.value_ptr.*, locals, false);
+        return slot.value_ptr.*;
+    }
+    fn branch(p: *Pass, d: u32, ls: []const Fact, stack: Stack) !void {
+        if (d < p.labels.items.len) try p.labels.items[p.labels.items.len - 1 - d].add(p.scratch, ls, stack.items);
+    }
+    fn arity(p: *Pass, bt: wasm.types.BlockType) usize {
+        return switch (bt) {
+            .empty => 0,
+            .value => 1,
+            .type_index => |i| if (i < p.t.mod.types_.len) p.t.mod.types_[i].results.len else 0,
+        };
+    }
+    fn observe(p: *Pass, site: *const I, f: Fact) !void {
+        const g = try p.result.values.getOrPut(p.arena, site);
+        g.value_ptr.* = if (g.found_existing) g.value_ptr.meet(f) else f;
+    }
+    // Each region owns its operand stack (Wasm blocks have no parameters).
+    // Values below the region survive by value, but a local they referenced
+    // may have changed inside it. Drop that provenance on return.
+    fn structured(p: *Pass, site: *const I, locals: []Fact, stack: *Stack, prefix: *?*const I) A.Error!bool {
+        const ins = site.*;
+        const bt = switch (ins) {
+            .block, .loop => |b| b.bt,
+            .if_ => |b| b.bt,
+            else => unreachable,
+        };
+        var exit = Join{ .arity = p.arity(bt) };
+        defer exit.deinit(p.scratch);
+        var body: Stack = .empty;
+        defer body.deinit(p.scratch);
+        if (ins == .loop) {
+            const header = try p.save(&p.result.headers, site, locals);
+            var round: usize = 0;
+            while (true) : (round += 1) {
+                @memcpy(locals, header);
+                body.clearRetainingCapacity();
+                var back = Join{ .arity = 0 };
+                defer back.deinit(p.scratch);
+                try p.labels.append(p.scratch, &back);
+                var loop_prefix: ?*const I = site;
+                const falls = try p.scan(ins.loop.body, locals, &body, &loop_prefix);
+                _ = p.labels.pop();
+                if (falls) try exit.add(p.scratch, locals, body.items);
+                if (back.locals == null or !merge(header, back.locals.?, round >= 2)) break;
+            }
+        } else {
+            try p.labels.append(p.scratch, &exit);
+            defer _ = p.labels.pop();
+            if (ins == .if_) {
+                const c = pop(stack);
+                const no = try p.scratch.dupe(Fact, locals);
+                defer p.scratch.free(no);
+                if (c.fact.const_val == null or c.fact.const_val.? != 0) {
+                    refine(locals, c, true);
+                    _ = try p.save(&p.result.then_entries, site, locals);
+                    if (try p.scan(ins.if_.then_body, locals, &body, prefix)) try exit.add(p.scratch, locals, body.items);
+                }
+                if (c.fact.const_val == null or c.fact.const_val.? == 0) {
+                    refine(no, c, false);
+                    body.clearRetainingCapacity();
+                    if (ins.if_.else_body != null) _ = try p.save(&p.result.else_entries, site, no);
+                    if (try p.scan(ins.if_.else_body orelse &.{}, no, &body, prefix)) try exit.add(p.scratch, no, body.items);
+                }
+            } else if (try p.scan(ins.block.body, locals, &body, prefix)) try exit.add(p.scratch, locals, body.items);
+        }
+        const ls = exit.locals orelse return false;
+        @memcpy(locals, ls);
+        _ = try p.save(&p.result.exits, site, ls);
+        for (stack.items) |*v| {
+            v.local = null;
+            v.pred = null;
+        }
+        for (exit.results) |f| try stack.append(p.scratch, .{ .fact = f });
+        if (exit.results.len == 1) try p.observe(site, exit.results[0]);
+        return true;
+    }
+
+    fn scan(p: *Pass, code: []const I, locals: []Fact, stack: *Stack, prefix: *?*const I) A.Error!bool {
+        for (code) |*site| {
+            const ins = site.*;
+            // Only the first access on the loop's unavoidable entry path may
+            // donate a trapping check to the preheader.
+            const entry_loop = prefix.*;
+            if (!safeBeforeGuard(ins)) prefix.* = null;
+            const value: Value = switch (ins) {
+                .block, .loop, .if_ => {
+                    if (!try p.structured(site, locals, stack, prefix)) return false;
+                    continue;
+                },
+                .br => |d| {
+                    try p.branch(d, locals, stack.*);
+                    return false;
+                },
+                .br_table => |table| {
+                    _ = pop(stack);
+                    try p.branch(table.default, locals, stack.*);
+                    for (table.labels) |d| try p.branch(d, locals, stack.*);
+                    return false;
+                },
+                .br_if => |d| {
+                    const c = pop(stack);
+                    if (c.fact.const_val == null or c.fact.const_val.? != 0) {
+                        const saved = if (c.pred) |q| locals[q.local] else Fact{};
+                        refine(locals, c, true);
+                        try p.branch(d, locals, stack.*);
+                        if (c.pred) |q| locals[q.local] = saved;
+                    }
+                    if (c.fact.const_val != null and c.fact.const_val.? != 0) return false;
+                    refine(locals, c, false);
+                    _ = try p.save(&p.result.exits, site, locals);
+                    continue;
+                },
+                .unreachable_, .return_ => {
+                    return false;
+                },
+                .nop => continue,
+                .data_drop => {
+                    continue;
+                },
+                .drop => {
+                    _ = pop(stack);
+                    continue;
+                },
+                .local_get => |i| if (i < locals.len) .{ .fact = locals[i], .local = i } else .{},
+                .local_set, .local_tee => |i| blk: {
+                    const v = pop(stack);
+                    if (i < locals.len) locals[i] = v.fact;
+                    for (stack.items) |*old| {
+                        if (old.local == i) old.local = null;
+                        if (old.pred != null and old.pred.?.local == i) old.pred = null;
+                    }
+                    if (ins == .local_set) continue;
+                    break :blk .{ .fact = v.fact, .local = if (i < locals.len) i else null };
+                },
+                .global_get => |i| if (i < p.t.globals.len and p.t.globals[i].constant != null) .{ .fact = Fact.constant(p.t.globals[i].ty, p.t.globals[i].constant.?) } else .{},
+                .global_set => {
+                    _ = pop(stack);
+                    continue;
+                },
+                .i32_const => |n| .{ .fact = Fact.constant(.i32, @as(u32, @bitCast(n))) },
+                .i64_const => |n| .{ .fact = Fact.constant(.i64, @bitCast(n)) },
+                .f32_const => |n| .{ .fact = Fact.constant(.f32, @as(u32, @bitCast(n))) },
+                .f64_const => |n| .{ .fact = Fact.constant(.f64, @bitCast(n)) },
+                .select => blk: {
+                    const c = pop(stack);
+                    const b = pop(stack);
+                    const a = pop(stack);
+                    break :blk if (c.fact.const_val) |n| (if (n != 0) a else b) else .{ .fact = a.fact.meet(b.fact) };
+                },
+                .call, .call_indirect => |i| {
+                    const ty = if (ins == .call) (if (i < p.t.funcs.len) p.t.funcs[i].ty else return false) else t: {
+                        _ = pop(stack);
+                        break :t if (i < p.t.mod.types_.len) p.t.mod.types_[i] else return false;
+                    };
+                    for (ty.params) |_| _ = pop(stack);
+                    for (ty.results) |_| try stack.append(p.scratch, .{});
+                    continue;
+                },
+                .memory_size => .{ .fact = Fact.bound(32767) },
+                .memory_grow => blk: {
+                    _ = pop(stack);
+                    break :blk .{};
+                },
+                .memory_copy, .memory_fill, .memory_init => {
+                    for (0..3) |_| _ = pop(stack);
+                    continue;
+                },
+                .atomic => return false,
+                inline else => |arg, tag| blk: {
+                    const name = comptime @tagName(tag);
+                    if (comptime @TypeOf(arg) == wasm.instruction.MemArg) {
+                        const store = comptime std.mem.startsWith(u8, name[4..], "store");
+                        if (store) _ = pop(stack);
+                        const address = pop(stack);
+                        if (address.local) |l| if (arg.offset <= signed_max) {
+                            if (entry_loop) |loop| if (arg.offset != 0) try p.result.guards.put(p.arena, loop, l);
+                            const f = &locals[l];
+                            f.u32_max = @min(f.u32_max, @as(u32, signed_max) - arg.offset);
+                            f.* = f.normalize(.i32);
+                        };
+                        if (store) continue;
+                        break :blk .{ .fact = loadFact(name) };
+                    }
+                    break :blk numeric(name, stack);
+                },
+            };
+            try stack.append(p.scratch, value);
+            try p.observe(site, value.fact);
+        }
+        return true;
+    }
+};
+
+pub fn analyze(arena: A, t: *const tr.Translator, f: *const tr.Func, body: []const I) !Analysis {
+    var p = Pass{ .arena = arena, .scratch = t.gpa, .t = t };
+    defer p.labels.deinit(t.gpa);
+    const locals = try t.gpa.alloc(Fact, f.locals.len);
+    defer t.gpa.free(locals);
+    for (locals, f.local_types, 0..) |*fact, ty, i| fact.* = if (i < f.ty.params.len) .{} else Fact.constant(ty, 0);
+    var stack: Stack = .empty;
+    defer stack.deinit(t.gpa);
+    var prefix: ?*const I = null;
+    _ = try p.scan(body, locals, &stack, &prefix);
+    return p.result;
+}
+
+fn safeBeforeGuard(ins: I) bool {
+    return switch (ins) {
+        .nop, .block, .drop, .local_get, .global_get, .memory_size, .i32_const, .i64_const, .f32_const, .f64_const, .i32_eqz, .i64_eqz, .i32_eq, .i32_ne, .i32_lt_s, .i32_le_s, .i32_gt_s, .i32_ge_s, .i32_lt_u, .i32_le_u, .i32_gt_u, .i32_ge_u, .i64_eq, .i64_ne, .i64_lt_s, .i64_le_s, .i64_gt_s, .i64_ge_s, .i64_lt_u, .i64_le_u, .i64_gt_u, .i64_ge_u => true,
+        .i32_add, .i32_sub, .i32_mul, .i32_and, .i32_or, .i32_xor, .i32_shl, .i32_shr_s, .i32_shr_u, .i32_rotl, .i32_rotr, .i64_add, .i64_sub, .i64_mul, .i64_and, .i64_or, .i64_xor, .i64_shl, .i64_shr_s, .i64_shr_u, .i64_rotl, .i64_rotr => true,
+        else => false,
+    };
+}
+
+fn loadFact(comptime name: []const u8) Fact {
+    const ty = comptime std.meta.stringToEnum(Ty, name[0..3]).?;
+    const op = name[4..];
+    if (ty != .i32 and ty != .i64) return .{};
+    const mask: u64 = if (comptime std.mem.eql(u8, op, "load8_u"))
+        255
+    else if (comptime std.mem.eql(u8, op, "load16_u"))
+        65535
+    else if (comptime std.mem.eql(u8, op, "load32_u"))
+        max32
+    else
+        return .{ .fits_i32 = ty == .i64 and !std.mem.eql(u8, op, "load") };
+    return (Fact{ .known_zero = ~mask }).normalize(ty);
+}
+
+pub const Op = enum { add, sub, mul, div_s, div_u, rem_s, rem_u, @"and", @"or", xor, shl, shr_s, shr_u, rotl, rotr, div, min, max, copysign };
+
+pub fn fold(ty: Ty, op: Op, a: u64, b: u64) ?u64 {
+    return switch (ty) {
+        .i32 => exactBinary(u32, op, @truncate(a), @truncate(b)),
+        .i64 => exactBinary(u64, op, a, b),
+        else => null,
+    };
+}
+
+fn exactBinary(comptime U: type, op: Op, a: U, b: U) ?u64 {
+    const S = std.meta.Int(.signed, @bitSizeOf(U));
+    const x: S = @bitCast(a);
+    const y: S = @bitCast(b);
+    const k: std.math.Log2Int(U) = @truncate(b);
+    const v: U = switch (op) {
+        .add => a +% b,
+        .sub => a -% b,
+        .mul => a *% b,
+        .@"and" => a & b,
+        .@"or" => a | b,
+        .xor => a ^ b,
+        .shl => a << k,
+        .shr_s => @bitCast(x >> k),
+        .shr_u => a >> k,
+        .rotl => std.math.rotl(U, a, k),
+        .rotr => std.math.rotr(U, a, k),
+        .div_u => if (b != 0) a / b else return null,
+        .rem_u => if (b != 0) a % b else return null,
+        .div_s => if (y != 0 and !(x == std.math.minInt(S) and y == -1)) @bitCast(@divTrunc(x, y)) else return null,
+        .rem_s => if (y == -1) 0 else if (y != 0) @bitCast(@rem(x, y)) else return null,
+        else => return null,
+    };
+    return v;
+}
+
+fn binary(comptime ty: Ty, comptime op: Op, a: Fact, b: Fact) Fact {
+    if (ty != .i32 and ty != .i64) return .{};
+    const U = if (ty == .i32) u32 else u64;
+    if (a.const_val) |x| if (b.const_val) |y| if (fold(ty, op, x, y)) |v| return Fact.constant(ty, v);
+    const width = @bitSizeOf(U);
+    const k: ?std.math.Log2Int(U) = if (b.const_val) |n| @truncate(n) else null;
+    const zeros: U = @truncate(a.known_zero);
+    var f: Fact = .{};
+    switch (op) {
+        .@"and" => {
+            f.known_zero = a.known_zero | b.known_zero;
+            f.u32_max = @min(a.u32_max, b.u32_max);
+            f.nonneg = a.nonneg or b.nonneg;
+            f.fits_i32 = a.fits_i32 and b.fits_i32;
+        },
+        .@"or", .xor => {
+            f.known_zero = a.known_zero & b.known_zero;
+            f.nonneg = a.nonneg and b.nonneg;
+            f.fits_i32 = a.fits_i32 and b.fits_i32;
+        },
+        .add, .mul => if (ty == .i32 and a.nonneg and b.nonneg) {
+            const bound: u64 = if (op == .add) @as(u64, a.u32_max) + b.u32_max else @as(u64, a.u32_max) * b.u32_max;
+            if (bound <= signed_max) f.u32_max = @intCast(bound);
+        },
+        .shl => if (k) |s| {
+            f.known_zero = ~(~zeros << s);
+        },
+        .shr_u => {
+            f.nonneg = a.nonneg;
+            if (k) |s| {
+                f.known_zero = ~(~zeros >> s);
+                if (ty == .i32) f.u32_max = a.u32_max >> s;
+            }
+        },
+        .shr_s => {
+            f.nonneg = a.nonneg;
+            f.fits_i32 = a.fits_i32 or (k != null and k.? >= width - 32);
+            if (k) |s| {
+                f.known_zero = if (a.nonneg) ~(~zeros >> s) else zeros >> s;
+            }
+        },
+        .rotl, .rotr => if (k) |s| {
+            f.known_zero = if (op == .rotl) std.math.rotl(U, zeros, s) else std.math.rotr(U, zeros, s);
+        },
+        .div_s, .rem_s => f.nonneg = a.nonneg and b.nonneg,
+        .div_u, .rem_u => {
+            f.nonneg = a.nonneg;
+            f.u32_max = a.u32_max;
+        },
+        else => {},
+    }
+    return f.normalize(ty);
+}
+
+fn relation(comptime ty: Ty, r: Rel, x: u64, y: u64) bool {
+    const S = if (ty == .i32) i32 else i64;
+    const U = std.meta.Int(.unsigned, @bitSizeOf(S));
+    const a: S = @bitCast(@as(U, @truncate(x)));
+    const b: S = @bitCast(@as(U, @truncate(y)));
+    return switch (r) {
+        .eq => x == y,
+        .ne => x != y,
+        .lt_s => a < b,
+        .le_s => a <= b,
+        .ge_s => a >= b,
+        .gt_s => a > b,
+        .lt_u => x < y,
+        .le_u => x <= y,
+        .ge_u => x >= y,
+        .gt_u => x > y,
+    };
+}
+
+fn numeric(comptime name: []const u8, stack: *Stack) Value {
+    @setEvalBranchQuota(10000);
+    const ty = comptime std.meta.stringToEnum(Ty, name[0..3]).?;
+    const op = name[4..];
+    const b = pop(stack);
+    if (comptime std.meta.stringToEnum(Op, op)) |bin| return .{ .fact = binary(ty, bin, pop(stack).fact, b.fact) };
+    if (comptime std.mem.eql(u8, op, "eqz")) {
+        var pred = b.pred;
+        if (pred) |*q| q.rel = q.rel.inverse() else if (b.local) |l| {
+            pred = .{ .local = l, .ty = ty, .rel = .eq, .c = 0 };
+        }
+        return .{ .fact = if (b.fact.const_val) |c| Fact.constant(.i32, @intFromBool(c == 0)) else Fact.bound(1), .pred = pred };
+    }
+    if (comptime std.meta.stringToEnum(Rel, op)) |r| {
+        const a = pop(stack);
+        if (ty == .f32 or ty == .f64) return .{ .fact = Fact.bound(1) };
+        if (a.fact.const_val != null and b.fact.const_val != null) {
+            const yes = relation(ty, r, a.fact.const_val.?, b.fact.const_val.?);
+            return .{ .fact = Fact.constant(.i32, @intFromBool(yes)) };
+        }
+        var pred: ?Predicate = null;
+        if (a.local != null and b.fact.const_val != null) {
+            pred = .{ .local = a.local.?, .ty = ty, .rel = r, .c = b.fact.const_val.? };
+        } else if (b.local != null and a.fact.const_val != null) {
+            pred = .{ .local = b.local.?, .ty = ty, .rel = r.swap(), .c = a.fact.const_val.? };
+        }
+        return .{ .fact = Fact.bound(1), .pred = pred };
+    }
+    if (comptime std.mem.eql(u8, op, "lt") or std.mem.eql(u8, op, "le") or std.mem.eql(u8, op, "gt") or std.mem.eql(u8, op, "ge")) {
+        _ = pop(stack);
+        return .{ .fact = Fact.bound(1) };
+    }
+    return .{ .fact = unary(ty, op, b.fact) };
+}
+
+fn unary(comptime ty: Ty, comptime op: []const u8, b: Fact) Fact {
+    const eql = std.mem.eql;
+    if (comptime std.mem.startsWith(u8, op, "reinterpret_")) return if (b.const_val) |v| Fact.constant(ty, v) else .{};
+    if (comptime eql(u8, op, "extend_i32_s") or eql(u8, op, "extend_i32_u")) {
+        const sign = comptime eql(u8, op, "extend_i32_s");
+        if (b.const_val) |v| {
+            const i: i32 = @bitCast(@as(u32, @truncate(v)));
+            return Fact.constant(ty, if (sign) @bitCast(@as(i64, i)) else @as(u32, @bitCast(i)));
+        }
+        const clear_high = !sign or b.nonneg;
+        return (Fact{
+            .fits_i32 = sign or b.nonneg,
+            .nonneg = clear_high,
+            .known_zero = (b.known_zero & max32) | (if (clear_high) ~@as(u64, max32) else 0),
+        }).normalize(ty);
+    }
+    if (comptime eql(u8, op, "wrap_i64")) {
+        if (b.const_val) |v| return Fact.constant(.i32, v);
+        return (Fact{ .known_zero = b.known_zero, .nonneg = b.fits_i32 and b.nonneg }).normalize(.i32);
+    }
+    if (comptime eql(u8, op, "extend8_s") or eql(u8, op, "extend16_s") or eql(u8, op, "extend32_s")) {
+        const S = if (comptime eql(u8, op, "extend8_s")) i8 else if (comptime eql(u8, op, "extend16_s")) i16 else i32;
+        if (b.const_val) |v| {
+            const n: S = @truncate(@as(i64, @bitCast(v)));
+            return Fact.constant(ty, @bitCast(@as(i64, n)));
+        }
+        return .{ .fits_i32 = true };
+    }
+    if (comptime eql(u8, op, "clz") or eql(u8, op, "ctz") or eql(u8, op, "popcnt")) {
+        const U = if (ty == .i32) u32 else u64;
+        if (b.const_val) |v| {
+            const n: U = @truncate(v);
+            return Fact.constant(ty, if (comptime eql(u8, op, "clz")) @clz(n) else if (comptime eql(u8, op, "ctz")) @ctz(n) else @popCount(n));
+        }
+        return (Fact{ .known_zero = ~@as(u64, if (ty == .i32) 63 else 127), .u32_max = @bitSizeOf(U), .fits_i32 = true }).normalize(ty);
+    }
+    // Floating arithmetic and target-specific float-to-int conversions keep
+    // their runtime result; treating them as unknown also covers NaN.
+    return .{};
+}

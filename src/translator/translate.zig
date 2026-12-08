@@ -76,6 +76,8 @@ pub const Options = struct {
 };
 
 pub const Disable = struct {
+    /// Disable forward range and constant analysis and its lowering decisions.
+    dataflow: bool = false,
     /// Spill even values that can be reconstructed from a literal.
     frame_constants: bool = false,
     /// Keep every re-entrant spill column as an object array.
@@ -212,7 +214,7 @@ pub const Func = struct {
     dispatch_id: ?u32 = null,
 };
 
-pub const Global = struct { sym: Sym, ty: ValType };
+pub const Global = struct { sym: Sym, ty: ValType, constant: ?u64 = null };
 
 /// An Udon variable WASM code reads or writes through function imports
 /// (`__udon_meta.fields[*].source.kind = "import"`).
@@ -413,6 +415,7 @@ pub const Translator = struct {
         try self.declareMemory();
         try self.declareGlobals();
         try self.declareFields();
+        if (!self.options.disable.dataflow) self.findConstantGlobals();
         try self.planFunctions();
 
         for (self.funcs, 0..) |*f, i| {
@@ -846,6 +849,30 @@ pub const Translator = struct {
             };
             self.globals[idx] = .{ .sym = try self.declareUnique(v), .ty = g.ty.valtype };
         }
+    }
+
+    fn findConstantGlobals(self: *Translator) void {
+        // Named program-variable writes can address otherwise private slots.
+        for (self.mod.imports) |imp| if (std.mem.indexOf(u8, imp.name, "__SetProgramVariable__") != null) return;
+        const first = self.globals.len - self.mod.globals.len;
+        for (self.mod.globals, self.globals[first..]) |g, *slot| {
+            if (g.ty.mut != .immutable or g.init.len != 1) continue;
+            slot.constant = switch (g.init[0]) {
+                .i32_const => |x| @as(u32, @bitCast(x)),
+                .i64_const => |x| @bitCast(x),
+                .f32_const => |x| @as(u32, @bitCast(x)),
+                .f64_const => |x| @bitCast(x),
+                else => null,
+            };
+        }
+        for (self.mod.exports) |e| if (e.desc == .global and e.desc.global < self.globals.len) {
+            self.globals[e.desc.global].constant = null;
+        };
+        // Import-backed fields can alias an existing Udon symbol.
+        var fields = self.field_access.valueIterator();
+        while (fields.next()) |field| for (self.globals[first..]) |*g| {
+            if (field.sym == g.sym) g.constant = null;
+        };
     }
 
     fn declareUnique(self: *Translator, v: udon.asm_.Var) Error!Sym {

@@ -138,6 +138,17 @@ Externs (`src/udon/externs.zig`):
   the result type's default (or a fresh placeholder object). Tests drive a
   mock scene and assert on what the program did to it.
 
+On the same behaviour, `SendCustomEvent` executes the nested event before
+returning. A nested event can overwrite globals and fields. Before a host
+extern call the translator copies pending reads of shared slots below the
+arguments so later consumers see their original values.
+
+A successful array access supplies range information to the translator.
+For a local base with a positive memory offset, `Convert.ToUInt32(Int32)`
+rejects a negative base before address addition. The array operation then
+checks the resulting index. A later instruction reached after both checks
+can reuse the bound. A path that bypasses the access supplies no such proof.
+
 Statistics from `Vm.stats` include total instructions and an execution
 count for each opcode. `Vm.profile()` lists EXTERN signatures by execution
 count. The [benchmark methodology](benchmark_methodology.md) defines how

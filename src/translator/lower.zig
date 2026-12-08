@@ -28,6 +28,7 @@ const std = @import("std");
 const wasm = @import("wasm");
 const udon = @import("udon");
 const tr = @import("translate.zig");
+const dataflow = @import("dataflow.zig");
 
 const Asm = udon.asm_.Asm;
 const Sym = udon.asm_.Sym;
@@ -73,6 +74,9 @@ const Entry = struct {
     nonneg: bool = false,
     /// The signed i64 value is a sign-extension of its low 32 bits.
     fits_i32: bool = false,
+    /// Bit and range facts for the Wasm operand.
+    known_zero: u64 = 0,
+    u32_max: u32 = std.math.maxInt(u32),
     /// Constant operand of a just-emitted modular addition.
     addend: ?u64 = null,
     /// Index of the `PUSH` that names `sym` as an extern's result slot.
@@ -225,7 +229,11 @@ const LoopInvariants = struct {
 pub fn lowerFunction(t: *Translator, func_index: u32) Error!void {
     var l: Lowerer = .{ .t = t, .a = &t.a, .f = &t.funcs[func_index], .f_idx = func_index };
     defer l.deinit();
-    try l.run(t.mod.codes[func_index - t.num_imported_funcs]);
+    var analysis_arena = std.heap.ArenaAllocator.init(t.gpa);
+    defer analysis_arena.deinit();
+    const code = t.mod.codes[func_index - t.num_imported_funcs];
+    if (!t.options.disable.dataflow) l.flow = try dataflow.analyze(analysis_arena.allocator(), t, l.f, code.body);
+    try l.run(code);
 }
 
 const Lowerer = struct {
@@ -241,13 +249,14 @@ const Lowerer = struct {
     // Sibling loops reuse slots. Nested loops have overlapping lifetimes.
     invariant_slots: std.AutoHashMapUnmanaged(struct { depth: usize, index: usize, ty: ValType }, Sym) = .empty,
     scratch: [scratch_types.len]?Sym = @splat(null),
+    flow: dataflow.Analysis = .{},
     /// Which locals are live after each call (`liveness.zig`).
     live: @import("liveness.zig").Liveness = .{},
     loop_live: ?@import("liveness.zig").Liveness = null,
     /// The instruction being lowered.
     current: ?*const Instruction = null,
     /// Per local: its current value is known to be ≥ 0. Tracked along
-    /// straight-line code only; a label forgets everything.
+    /// straight-line code and restored at analyzed control-flow joins.
     local_nonneg: []bool = &.{},
     local_fits_i32: []bool = &.{},
     local_constants: []?u64 = &.{},
@@ -660,12 +669,21 @@ const Lowerer = struct {
 
     /// A label other code jumps to: what was known along the way here need
     /// not hold on the other ways in.
-    fn bindJoin(self: *Lowerer, label: Label) void {
+    fn bindJoin(self: *Lowerer, label: Label, snapshot: ?[]dataflow.Fact) void {
         self.a.bind(label);
         self.forgetDerived();
+        if (snapshot != null) return self.restore(snapshot);
         @memset(self.local_nonneg, false);
         @memset(self.local_fits_i32, false);
         @memset(self.local_constants, null);
+    }
+
+    fn restore(self: *Lowerer, snapshot: ?[]dataflow.Fact) void {
+        for (snapshot orelse return, 0..) |f, i| {
+            self.local_nonneg[i] = f.nonneg;
+            self.local_fits_i32[i] = f.fits_i32;
+            self.local_constants[i] = if (self.f.byte_locals[i] or self.f.bool_locals[i]) null else f.const_val;
+        }
     }
 
     fn isBoolLocal(self: *const Lowerer, i: u32) bool {
@@ -785,26 +803,57 @@ const Lowerer = struct {
     fn lowerBody(self: *Lowerer, body: []const Instruction) Error!bool {
         for (body) |*ins| {
             self.current = ins;
-            if (!try self.lowerInstr(ins.*)) return false;
+            const fact = self.flow.values.get(ins);
+            if (ins.* == .local_get and fact != null and fact.?.const_val != null) {
+                try self.pushConst(try self.localType(ins.local_get), fact.?.const_val.?);
+            } else {
+                const elided = fact != null and (ins.* == .i32_and or ins.* == .i64_and) and self.redundantMask();
+                if (!elided and !try self.lowerInstr(ins.*)) return false;
+            }
+            if (fact) |f| {
+                const v = &self.stack.items[self.stack.items.len - 1];
+                v.known_zero = f.known_zero;
+                v.u32_max = f.u32_max;
+                v.nonneg = v.nonneg or f.nonneg;
+                v.fits_i32 = v.fits_i32 or f.fits_i32;
+            }
+            switch (ins.*) {
+                .loop, .br_if => self.restore(self.flow.exits.get(ins)),
+                else => {},
+            }
         }
         return true;
     }
 
+    fn redundantMask(self: *Lowerer) bool {
+        if (self.stack.items.len < 2) return false;
+        const ops = self.stack.items[self.stack.items.len - 2 ..][0..2];
+        const mask: usize = if (ops[1].kind == .konst) 1 else if (ops[0].kind == .konst) 0 else return false;
+        const value = ops[1 - mask];
+        const width: u64 = if (value.ty == .i32) std.math.maxInt(u32) else std.math.maxInt(u64);
+        if (width & ~value.known_zero & ~ops[mask].bits != 0) return false;
+        ops[0] = value;
+        self.stack.items.len -= 1;
+        return true;
+    }
+
     fn lowerBlock(self: *Lowerer, b: wasm.instruction.Block) Error!bool {
+        const site = self.current;
         try self.flushForBlock();
         try self.ctrl.append(self.t.gpa, .{ .kind = .block, .label = try self.a.newLabel(), .types = try self.blockTypes(b.bt), .height = self.stack.items.len });
         const falls = try self.lowerBody(b.body);
-        return self.endFrame(falls);
+        return self.endFrame(falls, site);
     }
 
     /// Close the innermost block/if frame. `falls`: its end is reachable by
     /// falling through.
-    fn endFrame(self: *Lowerer, falls: bool) Error!bool {
+    fn endFrame(self: *Lowerer, falls: bool, site: ?*const Instruction) Error!bool {
+        const snapshot = if (site) |key| self.flow.exits.get(key) else null;
         var c = self.ctrl.pop().?;
         if (!c.targeted) {
             // Nothing branches here: the fall-through values stay as they
             // are, or the end is dead.
-            if (!falls) try self.truncate(c.height);
+            if (!falls) try self.truncate(c.height) else self.restore(snapshot);
             return falls;
         }
         if (falls) try self.moveResults(&c);
@@ -817,7 +866,7 @@ const Lowerer = struct {
             return false;
         }
         try self.truncate(c.height);
-        self.bindJoin(c.label);
+        self.bindJoin(c.label, snapshot);
         try self.pushResults(&c);
         return true;
     }
@@ -874,7 +923,7 @@ const Lowerer = struct {
         const loop_site = self.current;
         try self.flushForBlock();
         const head = try self.a.newLabel();
-        self.bindJoin(head);
+
         const height = self.stack.items.len;
         // A branch to a loop carries its parameters, of which MVP has none.
         _ = try self.blockTypes(b.bt);
@@ -885,11 +934,21 @@ const Lowerer = struct {
                     return ins == .call or ins == .call_indirect;
                 }
             }.hasCall);
+        var guarded_base: ?u32 = null;
         if (hoist) {
             var region = LoopInvariants{ .writes = try std.DynamicBitSetUnmanaged.initEmpty(self.t.arena(), self.f.locals.len) };
             wasm.instruction.forEach(b.body, &region, LoopInvariants.inspect);
+            if (loop_site) |site| if (self.flow.guards.get(site)) |base| {
+                if (!region.writes.isSet(base) and !self.f.byte_locals[base] and !self.f.bool_locals[base]) {
+                    guarded_base = base;
+                    const header = self.flow.headers.get(site).?;
+                    if (!self.localNonneg(base) and !header[base].nonneg) try self.checkBase(self.f.locals[base]);
+                }
+            };
             try self.loops.append(self.t.gpa, region);
         }
+        self.bindJoin(head, if (loop_site) |site| self.flow.headers.get(site) else null);
+        if (guarded_base) |base| self.local_nonneg[base] = true;
         const falls = try self.lowerBody(b.body);
         _ = self.ctrl.pop();
         if (!falls) try self.truncate(height);
@@ -909,6 +968,7 @@ const Lowerer = struct {
     }
 
     fn lowerIf(self: *Lowerer, b: wasm.instruction.If) Error!bool {
+        const site = self.current;
         var c = try self.pop();
         try self.flushForBlock();
         const types = try self.blockTypes(b.bt);
@@ -916,7 +976,7 @@ const Lowerer = struct {
             // Constant condition: only one arm exists.
             const taken: ?[]const Instruction = if (c.bits != 0) b.then_body else b.else_body;
             try self.ctrl.append(self.t.gpa, .{ .kind = .block, .label = try self.a.newLabel(), .types = types, .height = self.stack.items.len });
-            return self.endFrame(try self.lowerBody(taken orelse &.{}));
+            return self.endFrame(try self.lowerBody(taken orelse &.{}), site);
         }
         const end = try self.a.newLabel();
         const else_label = if (b.else_body != null) try self.a.newLabel() else end;
@@ -925,6 +985,7 @@ const Lowerer = struct {
         try self.ctrl.append(self.t.gpa, .{ .kind = .if_, .label = end, .types = types, .height = self.stack.items.len, .targeted = true });
         const frame = self.ctrl.items.len - 1;
 
+        if (site) |key| self.restore(self.flow.then_entries.get(key));
         var falls = try self.lowerBody(b.then_body);
         if (b.else_body) |else_body| {
             if (falls) {
@@ -932,10 +993,10 @@ const Lowerer = struct {
                 try self.a.jump(end);
             }
             try self.truncate(self.ctrl.items[frame].height);
-            self.bindJoin(else_label);
+            self.bindJoin(else_label, if (site) |key| self.flow.else_entries.get(key) else null);
             falls = try self.lowerBody(else_body);
         }
-        return self.endFrame(falls);
+        return self.endFrame(falls, site);
     }
 
     fn frameAt(self: *Lowerer, depth: u32) Error!*Ctrl {
@@ -958,6 +1019,7 @@ const Lowerer = struct {
 
     fn lowerBrIf(self: *Lowerer, depth: u32) Error!void {
         var cond = try self.pop();
+        try self.flushLoads();
         const c = try self.frameAt(depth);
         if (cond.kind == .konst and cond.bits == 0) return;
         const carries = c.kind == .func or (c.kind != .loop and c.types.len != 0);
@@ -1000,6 +1062,7 @@ const Lowerer = struct {
         }
         const default = try self.frameAt(bt.default);
         const arity = if (default.kind == .loop) 0 else default.types.len;
+        const bounded = !self.t.options.disable.dataflow and index.nonneg and index.u32_max < bt.labels.len;
         const x = try self.operand(&index);
         // Each case below is code only its own path runs; the values the
         // branches carry are made ready before the paths part (see
@@ -1020,7 +1083,7 @@ const Lowerer = struct {
         var cases: usize = 0;
         for (bt.labels) |d| cases += @intFromBool(d != bt.default);
         if (cases >= jump_table_min and !self.t.options.disable.jump_tables) {
-            try self.jumpThroughTable(bt, &index, x);
+            try self.jumpThroughTable(bt, &index, x, bounded);
             return self.release(index);
         }
         const b = try self.newTemp(try self.poolFor("SystemBoolean"));
@@ -1040,7 +1103,7 @@ const Lowerer = struct {
 
     /// `br_table` as `if (index <u n) goto table[index]; else default`.
     /// The carried values are already where every target expects them.
-    fn jumpThroughTable(self: *Lowerer, bt: wasm.instruction.BrTable, index: *Entry, x: Sym) Error!void {
+    fn jumpThroughTable(self: *Lowerer, bt: wasm.instruction.BrTable, index: *Entry, x: Sym, bounded: bool) Error!void {
         const default = try self.frameAt(bt.default);
         const labels = try self.t.arena().alloc(Label, bt.labels.len);
         // A case that leaves the function jumps to a return sequence
@@ -1056,13 +1119,15 @@ const Lowerer = struct {
                 l.* = c.label;
             }
         }
-        const out = try self.a.newLabel();
-        try self.push(if (index.kind == .local) index.* else try self.alias(index));
-        try self.pushI32(@intCast(bt.labels.len));
-        try self.compare(.i32, .lt, true);
-        var in_range = try self.pop();
-        try self.branchIf(&in_range, false, out);
-        try self.release(in_range);
+        const out = if (bounded) null else try self.a.newLabel();
+        if (out) |label| {
+            try self.push(if (index.kind == .local) index.* else try self.alias(index));
+            try self.pushI32(@intCast(bt.labels.len));
+            try self.compare(.i32, .lt, true);
+            var in_range = try self.pop();
+            try self.branchIf(&in_range, false, label);
+            try self.release(in_range);
+        }
 
         const pool = try self.poolFor("SystemUInt32");
         const target = try self.newTemp(pool);
@@ -1072,12 +1137,14 @@ const Lowerer = struct {
 
         if (ret) |l| {
             self.a.bind(l);
-            if (default.kind == .func) self.a.bind(out);
+            if (default.kind == .func) if (out) |label| self.a.bind(label);
             try self.copyReturn();
             if (default.kind == .func) return;
         }
-        self.a.bind(out);
-        try self.jumpToFrame(default);
+        if (out) |label| {
+            self.a.bind(label);
+            try self.jumpToFrame(default);
+        }
     }
 
     fn jumpToFrame(self: *Lowerer, c: *Ctrl) Error!void {
@@ -1130,6 +1197,7 @@ const Lowerer = struct {
         switch (ins) {
             .nop => {},
             .unreachable_ => {
+                try self.flushLoads();
                 try self.a.jump(try self.t.trapLabel());
                 return false;
             },
@@ -1210,11 +1278,12 @@ const Lowerer = struct {
             },
             .global_get => |i| {
                 const g = try self.global(i);
-                try self.push(.{ .ty = g.ty, .kind = .shared, .sym = g.sym });
+                if (g.constant) |bits| try self.pushConst(g.ty, bits) else try self.push(.{ .ty = g.ty, .kind = .shared, .sym = g.sym });
             },
             .global_set => |i| {
                 const g = try self.global(i);
                 const v = try self.pop();
+                try self.flushLoads();
                 try self.flushShared(g.sym, self.stack.items.len);
                 try self.store(v, g.sym);
             },
@@ -1411,27 +1480,12 @@ const Lowerer = struct {
 
     /// Constant-fold an integer operation; null when it would trap.
     fn fold(ty: ValType, op: Bin, a_bits: u64, b_bits: u64) ?u64 {
-        const a = signed(ty, a_bits);
-        const b = signed(ty, b_bits);
-        const width: u7 = if (ty == .i32) 32 else 64;
-        const sh: u6 = @intCast(@as(u64, @bitCast(b)) & (width - 1));
-        const r: i64 = switch (op) {
-            .add => a +% b,
-            .sub => a -% b,
-            .mul => a *% b,
-            .and_ => a & b,
-            .or_ => a | b,
-            .xor => a ^ b,
-            .shl => a << sh,
-            .shr_s => a >> sh,
-            .div_s, .rem_s => blk: {
-                if (b == 0) return null;
-                const min: i64 = if (ty == .i32) std.math.minInt(i32) else std.math.minInt(i64);
-                if (a == min and b == -1) return if (op == .rem_s) 0 else null;
-                break :blk if (op == .div_s) @divTrunc(a, b) else @rem(a, b);
-            },
+        const operation: dataflow.Op = switch (op) {
+            .and_ => .@"and",
+            .or_ => .@"or",
+            inline else => |o| @field(dataflow.Op, @tagName(o)),
         };
-        return unsignedBits(ty, r);
+        return dataflow.fold(ty, operation, a_bits, b_bits);
     }
 
     fn binary(self: *Lowerer, ty: ValType, op: Bin) Error!void {
@@ -1796,7 +1850,7 @@ const Lowerer = struct {
         try self.push(try self.alias(&b));
         try self.remRaw(ty);
         try self.store(try self.pop(), d);
-        self.bindJoin(end);
+        self.bindJoin(end, null);
         try self.release(a);
         try self.release(b);
         try self.push(.{ .ty = ty, .kind = .temp, .sym = d, .owned = true, .pool = pool });
@@ -1828,7 +1882,7 @@ const Lowerer = struct {
         if (a.nonneg and b.nonneg) {
             try self.push(a);
             try self.push(b);
-            return if (op == .div_s) self.binary(.i32, .div_s) else self.remS(.i32);
+            return if (op == .div_s or !self.t.options.disable.dataflow) self.binary(.i32, op) else self.remS(.i32);
         }
         try self.push(a);
         try self.extend(false);
@@ -1959,18 +2013,25 @@ const Lowerer = struct {
         return .{ .sym = sym, .pages = self.t.mem_pages };
     }
 
+    fn checkBase(self: *Lowerer, base: Sym) Error!void {
+        const pool = try self.poolFor("SystemUInt32");
+        const checked = try self.newTemp(pool);
+        try self.a.call("SystemConvert.__ToUInt32__SystemInt32__SystemUInt32", &.{ base, checked });
+        try self.freeTemp(pool, checked);
+    }
+
     /// Replace the address entry by one for `address + offset`.
     fn effectiveAddress(self: *Lowerer, e: *Entry, offset: u32) Error!Sym {
-        if (offset == 0) return self.operand(e);
+        if (offset == 0) {
+            if (!self.t.options.disable.dataflow and e.kind == .local and e.local < self.local_nonneg.len) self.local_nonneg[e.local] = true;
+            return self.operand(e);
+        }
         // Wasm adds this immediate in 33 bits. A negative CLR index is
         // always out of bounds, since a single ByteArray has Int32 length.
         if (offset > std.math.maxInt(i32)) return self.t.constI32(-1);
         if (e.kind == .konst) return self.t.constI32(if (e.bits + offset <= std.math.maxInt(i32)) @intCast(e.bits + offset) else -1);
         if (!e.nonneg and !(e.kind == .local and self.localNonneg(e.local))) {
-            const pool = try self.poolFor("SystemUInt32");
-            const checked = try self.newTemp(pool);
-            try self.a.call("SystemConvert.__ToUInt32__SystemInt32__SystemUInt32", &.{ try self.operand(e), checked });
-            try self.freeTemp(pool, checked);
+            try self.checkBase(try self.operand(e));
             if (e.kind == .local and e.local < self.local_nonneg.len) self.local_nonneg[e.local] = true;
         }
         if (e.kind == .local) return self.derive(.add, e.local, e.sym, offset);

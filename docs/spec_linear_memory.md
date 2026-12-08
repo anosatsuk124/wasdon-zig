@@ -148,10 +148,22 @@ non-negative `Int32`:
 - When `0 < offset <= Int32.MaxValue` and `base` is dynamic and not already
   known to be non-negative, the translator emits a checked
   `SystemConvert.ToUInt32(Int32)` before the addition so a negative CLR base
-  cannot wrap back into a valid index; once checked, a local base is marked
-  non-negative for the remainder of the straight-line block. With a
+  cannot wrap back into a valid index. With a
   non-negative base and positive `Int32` offset, any 32-bit signed overflow
   produces a negative `Int32`, which always traps.
+
+After a load or store through a local, normal execution proves that its
+unsigned base lies in `[0, Int32.MaxValue - offset]`. This also applies to
+offset zero. A later access can reuse this proof across branches when it
+holds on every incoming path. Assigning a new base replaces the proof.
+
+A call-free loop may check an invariant base once before its header.
+The eligible access must be unavoidable on entry. Pure integer operations
+may precede it. A conditional branch, earlier memory access, possible trap
+or observable write ends the eligible prefix. An access inside a conditional
+arm keeps its check on that arm. The array operation still checks the
+effective index on every access. Both `dataflow` and `loop_invariants`
+must be enabled for guard hoisting.
 
 **Derived values are remembered.** When the base is a local, the sum goes
 to one of eight shared slots (`__derived0` … `__derived7`) together with a
@@ -174,6 +186,12 @@ may run another event of the behaviour).
 | `memory.fill` otherwise | runtime routine: write one byte, then double the filled prefix with `BlockCopy` (⌈log₂ n⌉ + 2 externs) |
 | `memory.init s` | `Buffer.BlockCopy(__seg_{s}, src, mem, dst, n)` — one extern |
 | `data.drop s` | `COPY` of an empty `byte[]` into `__seg_{s}` |
+
+For a nonzero fill value and a nonpositive signed count, the routine calls
+`Buffer.BlockCopy(mem, dst, mem, dst, count)`. With zero bytes this accepts
+positions through the end of memory, inclusive. A negative count represents
+an unsigned length of at least 2³¹ and faults. A `data.drop` segment index
+must exist even when the module declares no segments.
 
 **Passive data segments** are not copied into memory at startup. Each one
 that some `memory.init` names becomes a `byte[]` variable `__seg_{s}`,

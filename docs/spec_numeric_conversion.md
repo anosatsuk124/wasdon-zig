@@ -58,11 +58,31 @@ constants, results of `load8_u` / `load16_u`, logical shifts by a constant
 When both operands are known non-negative the signed operation is used
 unchanged.
 
-A local remembers the flag of the value last assigned to it, so the
-knowledge survives `local.set` / `local.get` — but only along straight-line
-code: every label clears it for all locals, since other paths reach the
-label with other values. Declared locals start non-negative (they start at
-zero); parameters do not.
+The forward analysis in `src/translator/dataflow.zig` starts parameters
+with unknown values and declared locals at zero. It tracks exact integer
+bits, bits known to be zero, signed non-negativity, unsigned upper bounds
+for `i32`, and whether an `i64` fits in a signed `i32`. A literal initializer
+of a private immutable global supplies an exact value. Imported and exported
+globals and globals aliased by host fields retain their runtime reads.
+
+Each reachable branch contributes its locals and carried values to its
+target. A join keeps constants that agree, intersects known-zero bits and
+takes the larger upper bound. For example, the true edge of
+`x <u 16` bounds the same local by 15. The fall-through edge of
+`br_if (x <s 0)` establishes that `x` is non-negative. Assigning to
+`x` invalidates comparisons still on the stack that refer to its old value.
+Loop headers meet the initial entry with all backedges until stable.
+From the third iteration, a growing upper bound widens to the maximum
+allowed by the surviving sign fact. Lowering uses the resulting facts at
+reads and joins. `--without dataflow` disables this pass.
+
+An `and` whose mask clears only known-zero bits uses the original operand.
+A logical right shift of a non-negative operand uses an arithmetic shift.
+Two non-negative `i32` operands use signed division or remainder directly.
+A zero divisor raises the same exception. An indexed `br_table` dispatch
+can omit its default-edge check when the upper bound is below the table
+length. Integer addition and multiplication retain a non-negative bound
+when the maximum result fits in signed `i32`.
 
 The sign-flipped form of a local is kept in the derived-value cache
 (`docs/spec_linear_memory.md` §5), so comparing the same local unsigned
@@ -78,10 +98,10 @@ operand is moved to the right first, so `c & x` is recognized too.
 | WASM | Lowering | Externs |
 |---|---|---:|
 | `lt_u le_u gt_u ge_u` | flip the sign bit of both operands (`xor MIN`), then the signed comparison; a constant operand is flipped at translation time | 1–3 |
-| `shr_u` by constant *c* | `(a >> c) & (ALL >>> c)` | 2 |
+| `shr_u` by nonzero constant *c* | arithmetic shift, followed by a mask if the sign bit can be set | 1–2 |
 | `shr_u` by variable *n* | `(a >> n) & ~((MIN >> n) << 1)` | 5 |
 | `rotl`, `rotr` | two shifts and an `or` | 4–9 |
-| `i32.div_u`, `i32.rem_u` | zero-extend both to `Int64`, signed 64-bit divide / `Math.DivRem`, truncate | 5–8 |
+| `i32.div_u`, `i32.rem_u` | signed `Int32` operation for two non-negative operands, otherwise zero-extend both to `Int64`, divide or use `Math.DivRem` and truncate | 1 or 5–8 |
 | `i64.div_u`, `i64.rem_u` | signed division with fix-ups for operands ≥ 2⁶³ | branches |
 | `i64.extend_i32_u` | `Convert.ToInt64(Int32)` then `& 0xFFFFFFFF` | 2 |
 | `f32/f64.convert_i32_u` | zero-extend to `Int64`, signed convert | 3 |
@@ -104,7 +124,7 @@ behaviour, matching the WASM trap. The saturating forms
 **Signed remainder.** `SystemInt32.op_Remainder` exists; `Int64` has none
 and uses `Math.DivRem`. .NET throws on `MIN % -1` where WASM yields 0, so a
 divisor that is not a constant is compared with −1 first. A constant divisor
-needs no test.
+needs no test. A pending dividend load executes before either path can return zero.
 
 **`i64` shift counts.** WASM passes an `i64` count; .NET takes `Int32`. A
 constant count is converted at translation time; a variable one is masked to
@@ -187,7 +207,8 @@ cursor's original representation when it is live after the loop.
 
 For a unit-stride cursor, the translator also follows control flow with
 the condition `i < limit` assumed false. If no increment is reachable
-on that path, an unsigned less-than test is equivalent to inequality
+on that path and every iteration can advance the cursor at most once,
+an unsigned less-than test is equivalent to inequality
 against a fixed sentinel. The sentinel is initially `max_u(i, limit)`,
 so a cursor that starts past the limit stays put. Both cursor and
 sentinel can then use absolute addresses.
