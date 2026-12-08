@@ -16,9 +16,7 @@
    long `if` chains, build strings with Udon's `String.Concat` (one call)
    instead of formatting in memory, and use speed-optimized builds for
    kernels. `wasdon run … --profile` shows where the time goes.
-4. **What the translator rejects**: SIMD, exceptions (and `setjmp`/`longjmp`
-   built on them), reference types/GC,
-   memory64. Packs configure their compilers to avoid them;
+4. **What the translator rejects**: relaxed SIMD, GC types and multiple threads. Packs configure their compilers to avoid them;
    `wasdon inspect` names the culprit if a library pulls one in.
 5. **Strings into Udon** are handles made by the library (`str("…")`); a
    pointer is not a string.

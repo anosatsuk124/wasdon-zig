@@ -44,8 +44,9 @@ words of each vector argument and result. [Calls and returns](spec_call_return_c
 | Zero load | 4 or 8 | Load the low bits and clear the remaining bits |
 | Lane load or store | 1, 2, 4 or 8 | Replace one vector lane or write that lane to memory |
 
-The effective start is the sum of the unsigned 32-bit base and unsigned
-32-bit offset. The bounds check compares the exclusive end with the
+Memory32 adds the unsigned base and offset in 33 bits. For Memory64 the
+effective start is their unsigned 65-bit sum. A base or offset above the
+managed array limit traps before the addition. The bounds check compares the exclusive end with the
 current page count times 65,536 in `i64`. Only after that check does the
 translator narrow the address for the byte array. The final valid
 unaligned access succeeds. A failed check enters the Wasm trap path

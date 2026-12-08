@@ -29,8 +29,6 @@ const Scratch = struct {
     expected: [2]u32,
     old: [2]u32,
 
-    const groups = [_]wasm.module.LocalGroup{ .{ .count = 4, .ty = .i32 }, .{ .count = 3, .ty = .i64 } };
-
     fn at(first: u32) Scratch {
         return .{ .addr = first, .value = .{ first + 1, first + 4 }, .expected = .{ first + 2, first + 5 }, .old = .{ first + 3, first + 6 } };
     }
@@ -108,13 +106,15 @@ pub fn used(mod: Module) bool {
 /// one thread.
 pub fn singleThread(arena: std.mem.Allocator, mod: Module) error{OutOfMemory}!Module {
     const codes = try arena.dupe(wasm.module.Code, mod.codes);
+    const addr_type: ValType = if (mod.usesMemory64()) .i64 else .i32;
+    const groups = [_]wasm.module.LocalGroup{ .{ .count = 1, .ty = addr_type }, .{ .count = 3, .ty = .i32 }, .{ .count = 3, .ty = .i64 } };
     for (codes, mod.funcs) |*code, type_index| {
         if (!has(code.body)) continue;
         var first: u32 = @intCast(mod.types_[type_index].params.len);
         for (code.locals) |g| first += g.count;
-        const locals = try arena.alloc(wasm.module.LocalGroup, code.locals.len + Scratch.groups.len);
+        const locals = try arena.alloc(wasm.module.LocalGroup, code.locals.len + groups.len);
         @memcpy(locals[0..code.locals.len], code.locals);
-        @memcpy(locals[code.locals.len..], &Scratch.groups);
+        @memcpy(locals[code.locals.len..], &groups);
         code.* = .{ .locals = locals, .body = try wasm.instruction.rewrite(arena, code.body, Scratch.at(first), replace) };
     }
     var out = mod;
@@ -127,10 +127,11 @@ fn replace(s: Scratch, ins: I, out: *std.ArrayList(I), arena: std.mem.Allocator)
 }
 
 fn expand(arena: std.mem.Allocator, out: *std.ArrayList(I), a: wasm.instruction.Atomic, s: Scratch) error{OutOfMemory}!void {
-    const m = a.memarg;
+    var m = a.memarg;
+    m.atomic = true;
     switch (a.op) {
         // notify(address, count) → number of threads woken
-        0x00 => try out.appendSlice(arena, &.{ .drop, .drop, .{ .i32_const = 0 } }),
+        0x00 => try out.appendSlice(arena, &.{ .drop, .{ .i32_load = m }, .drop, .{ .i32_const = 0 } }),
         // wait(address, expected, timeout) → 1 not equal, 2 timed out
         0x01, 0x02 => {
             const wide = a.op == 0x02;
@@ -168,7 +169,7 @@ fn expand(arena: std.mem.Allocator, out: *std.ArrayList(I), a: wasm.instruction.
             } else {
                 try out.append(arena, .{ .local_get = s.value[w] });
             }
-            try out.appendSlice(arena, &.{ acc.store(m), .{ .local_get = s.old[w] } });
+            try out.appendSlice(arena, &.{ acc.store(a.memarg), .{ .local_get = s.old[w] } });
         },
         // cmpxchg(address, expected, replacement) → the value that was there
         0x48...0x4E => {
@@ -184,7 +185,7 @@ fn expand(arena: std.mem.Allocator, out: *std.ArrayList(I), a: wasm.instruction.
             });
             // Only the bytes the access covers take part in the comparison.
             if (acc.mask()) |bits| try out.appendSlice(arena, &.{ bits, if (acc.wide) .i64_and else .i32_and });
-            try out.appendSlice(arena, &.{ if (acc.wide) .i64_eq else .i32_eq, .select, acc.store(m), .{ .local_get = s.old[w] } });
+            try out.appendSlice(arena, &.{ if (acc.wide) .i64_eq else .i32_eq, .select, acc.store(a.memarg), .{ .local_get = s.old[w] } });
         },
         else => unreachable, // the parser rejects other sub-opcodes
     }

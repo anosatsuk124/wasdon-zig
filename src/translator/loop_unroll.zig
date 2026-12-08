@@ -864,7 +864,8 @@ const Temps = struct {
 pub fn optimizeGroups(a: A, code: ast.Code, params: usize, mod: wasm.Module) !ast.Code {
     const first = ast.localCount(code, params);
     if (first > std.math.maxInt(u32) - 4096) return code;
-    var private_memory = true;
+    // The versioned load window computes ranges from memory32 pointers.
+    var private_memory = !mod.usesMemory64();
     for (mod.memories) |m| if (m.shared) {
         private_memory = false;
     };

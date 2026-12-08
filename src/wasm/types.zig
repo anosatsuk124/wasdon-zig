@@ -87,20 +87,25 @@ pub fn decodeFuncType(allocator: std.mem.Allocator, r: *Reader) errors.ParseErro
 }
 
 pub const Limits = struct {
-    min: u32,
-    max: ?u32,
+    min: u64,
+    max: ?u64,
     /// Threads proposal: the memory may be shared between agents.
     shared: bool = false,
+    /// Memory64 and table64 use i64 operands and u64 binary limits.
+    memory64: bool = false,
 };
 
-/// Flags: bit 0 "has a maximum", bit 1 "shared" (threads proposal).
-/// 64-bit limits (memory64, bit 2) are not decoded.
 pub fn decodeLimits(r: *Reader) errors.ParseError!Limits {
     const flags = try r.readByte();
-    if (flags > 0x03) return error.MalformedLimits;
-    const min = try leb128.readULEB128(u32, r);
-    const max: ?u32 = if (flags & 0x01 != 0) try leb128.readULEB128(u32, r) else null;
-    return .{ .min = min, .max = max, .shared = flags & 0x02 != 0 };
+    if (flags > 0x07) return error.MalformedLimits;
+    const wide = flags & 4 != 0;
+    const min = try readLimit(r, wide);
+    const max = if (flags & 1 != 0) try readLimit(r, wide) else null;
+    return .{ .min = min, .max = max, .shared = flags & 2 != 0, .memory64 = wide };
+}
+
+fn readLimit(r: *Reader, wide: bool) errors.ParseError!u64 {
+    return if (wide) leb128.readULEB128(u64, r) else try leb128.readULEB128(u32, r);
 }
 
 pub const MemType = Limits;
@@ -278,8 +283,20 @@ test "decodeLimits min + max" {
 }
 
 test "decodeLimits rejects bad tag" {
-    var r = mk(&[_]u8{ 0x04, 0x01 });
+    var r = mk(&[_]u8{ 0x08, 0x01 });
     try std.testing.expectError(error.MalformedLimits, decodeLimits(&r));
+}
+
+test "64-bit limits decode all combinations of maximum and shared" {
+    for (4..8) |flags| {
+        const bytes = [_]u8{@intCast(flags)} ++ [_]u8{ 0x80, 0x80, 0x80, 0x80, 0x10 } ++ [_]u8{ 0x81, 0x80, 0x80, 0x80, 0x10 };
+        var r = mk(if (flags & 1 != 0) &bytes else bytes[0..6]);
+        const l = try decodeLimits(&r);
+        try std.testing.expect(l.memory64 and r.eof());
+        try std.testing.expectEqual(flags & 2 != 0, l.shared);
+        try std.testing.expectEqual(1 << 32, l.min);
+        try std.testing.expectEqual(if (flags & 1 != 0) @as(?u64, (1 << 32) + 1) else null, l.max);
+    }
 }
 
 test "decodeLimits reads the shared flag" {

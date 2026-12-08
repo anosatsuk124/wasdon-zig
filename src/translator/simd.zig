@@ -81,9 +81,9 @@ const Info = struct {
         return if (i.width == 64) .i64 else .i32;
     }
 
-    fn signature(i: Info, s: Simd) FT {
+    fn signature(i: Info, s: Simd, wide: bool) FT {
         const p: []const V = switch (i.kind) {
-            .memory => if (s.op == .v128_store or s.laneCount() > 0) &.{ .i32, .v128 } else &.{.i32},
+            .memory => if (s.op == .v128_store or s.laneCount() > 0) (if (wide) &.{ .i64, .v128 } else &.{ .i32, .v128 }) else (if (wide) &.{.i64} else &.{.i32}),
             .splat => switch (i.scalar()) {
                 .i32 => &.{.i32},
                 .i64 => &.{.i64},
@@ -171,7 +171,7 @@ pub fn expand(a: A, mod: wasm.Module) (E || error{Invalid})!wasm.Module {
     for (mod.codes) |code| {
         if (hasSimd(code.body)) break;
     } else return mod;
-    var pass: Pass = .{ .a = a };
+    var pass: Pass = .{ .a = a, .memory64 = mod.usesMemory64() };
     for (mod.imports) |imp| if (imp.desc == .func) {
         pass.imports += 1;
     };
@@ -198,6 +198,7 @@ pub fn expand(a: A, mod: wasm.Module) (E || error{Invalid})!wasm.Module {
 }
 
 const Pass = struct {
+    memory64: bool,
     a: A,
     imports: u32 = 0,
     codes: std.ArrayList(wasm.module.Code) = .empty,
@@ -246,10 +247,10 @@ const Context = struct {
         if (primitiveInputs(ins.simd.op) != null) return out.append(a, ins);
         const s = ins.simd;
         const info = infos[@intFromEnum(s.op)];
-        const ft = info.signature(s);
+        const ft = info.signature(s, ctx.pass.memory64);
         switch (info.kind) {
             .memory, .extract, .replace, .splat, .not, .andnot, .bitselect, .any => {
-                var b: Builder = .{ .a = a, .out = out, .locals = &ctx.locals, .info = info };
+                var b: Builder = .{ .a = a, .out = out, .memory64 = ctx.pass.memory64, .locals = &ctx.locals, .info = info };
                 var k = ft.params.len;
                 while (k > 0) {
                     k -= 1;
@@ -279,7 +280,7 @@ const Context = struct {
         };
         const extend: Simd = .{ .op = widen_op };
         const info = infos[@intFromEnum(widen_op)];
-        try out.append(a, .{ .call = try ctx.pass.helper(extend, info, info.signature(extend)) });
+        try out.append(a, .{ .call = try ctx.pass.helper(extend, info, info.signature(extend, false)) });
     }
 };
 
@@ -288,6 +289,7 @@ fn mask(width: u8) i64 {
 }
 
 const Builder = struct {
+    memory64: bool = false,
     a: A,
     out: *std.ArrayList(I),
     locals: *Locals,
@@ -446,7 +448,7 @@ const Builder = struct {
         try b.one(.pack_words);
     }
 
-    // Compute a complete memory32 address in i64. Check the exclusive end
+    // Check the unsigned effective address and exclusive end
     // before either half of a store is written, including unaligned stores.
     fn memory(b: *Builder, s: Simd) E!void {
         const n = @intFromEnum(s.op);
@@ -458,13 +460,25 @@ const Builder = struct {
             9, 86, 90, 92 => 4,
             else => unreachable,
         };
-        const addr = try b.tmp(.i32, 3);
+        const addr = try b.tmp(if (b.memory64) .i64 else .i32, 3);
         const wide = try b.tmp(.i64, 4);
         try b.arg(0);
-        try b.seq(&.{ .i64_extend_i32_u, .{ .i64_const = s.memarg.offset }, .i64_add, .{ .local_tee = wide } });
-        try b.seq(&.{ .{ .i64_const = width }, .i64_add, .memory_size, .i64_extend_i32_u, .{ .i64_const = 16 }, .i64_shl, .i64_gt_s });
+        if (b.memory64) {
+            // Both summands must independently fit the maximum backing array.
+            // Checking before addition also catches unsigned 65-bit overflow.
+            if (s.memarg.offset > std.math.maxInt(i32)) return b.one(.unreachable_);
+            try b.seq(&.{ .{ .i64_const = std.math.maxInt(i32) }, .i64_gt_u });
+            try b.one(.{ .if_ = .{ .bt = .empty, .then_body = &.{.unreachable_}, .else_body = null } });
+            try b.arg(0);
+        } else try b.one(.i64_extend_i32_u);
+        try b.seq(&.{ .{ .i64_const = @intCast(s.memarg.offset) }, .i64_add, .{ .local_tee = wide } });
+        try b.seq(&.{ .{ .i64_const = width }, .i64_add, .memory_size });
+        if (!b.memory64) try b.one(.i64_extend_i32_u);
+        try b.seq(&.{ .{ .i64_const = 16 }, .i64_shl, .i64_gt_s });
         try b.one(.{ .if_ = .{ .bt = .empty, .then_body = &.{.unreachable_}, .else_body = null } });
-        try b.seq(&.{ .{ .local_get = wide }, .i32_wrap_i64, .{ .local_set = addr } });
+        try b.one(.{ .local_get = wide });
+        if (!b.memory64) try b.one(.i32_wrap_i64);
+        try b.one(.{ .local_set = addr });
         const m: wasm.instruction.MemArg = .{ .@"align" = 0, .offset = 0 };
         const second: wasm.instruction.MemArg = .{ .@"align" = 0, .offset = 8 };
         try b.one(.{ .local_get = addr });

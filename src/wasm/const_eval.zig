@@ -1,14 +1,4 @@
-//! Minimal constant-expression evaluator used by __udon_meta discovery.
-//!
-//! Supports exactly what `docs/spec_udonmeta_conversion.md` needs the
-//! translator to understand at lowering time:
-//!
-//!   * `[i32.const N]` — the single-instruction literal form
-//!   * `[global.get G]` where `G`'s own init expression is an `i32.const`
-//!
-//! Anything else (arithmetic, floats, multi-instruction bodies) is treated as
-//! `NonConstMetaLocator`. The Udon translator never needs to execute WASM;
-//! meta pointers/lengths are always emitted as constants by producers.
+//! Fold integer literals and one global.get for active segment offsets and metadata locators.
 
 const std = @import("std");
 const errors = @import("errors.zig");
@@ -34,56 +24,70 @@ pub fn countImportedGlobals(mod: Module) u32 {
     return n;
 }
 
-/// Follow a single `global.get` hop and require the target global's init to
-/// be a plain `i32.const`. Returns `NonConstMetaLocator` for anything more
-/// elaborate (including chained `global.get` calls).
-fn evalGlobalInitI32(mod: Module, globalidx: u32) errors.ParseError!i32 {
-    const num_imported = countImportedGlobals(mod);
-    if (globalidx < num_imported) return error.NonConstMetaLocator;
-    const idx = globalidx - num_imported;
-    if (idx >= mod.globals.len) return error.NonConstMetaLocator;
-    const init = mod.globals[idx].init;
+/// Metadata and segment expressions permit one literal or one global.get
+/// of a global initialized by a literal. Keep the literal's Wasm type.
+fn globalLiteral(mod: Module, index: u32) errors.ParseError!Instruction {
+    const imported = countImportedGlobals(mod);
+    if (index < imported or index - imported >= mod.globals.len) return error.NonConstMetaLocator;
+    const init = mod.globals[index - imported].init;
     if (init.len != 1) return error.NonConstMetaLocator;
-    return switch (init[0]) {
-        .i32_const => |v| v,
-        else => error.NonConstMetaLocator,
-    };
+    return init[0];
 }
 
-/// Evaluate a single-instruction expression as an i32. Used for data-segment
-/// offsets and inline `i32.const` bodies/inits.
-pub fn evalConstI32(mod: Module, expr: []const Instruction) errors.ParseError!i32 {
+fn literal(mod: Module, expr: []const Instruction) errors.ParseError!Instruction {
     if (expr.len != 1) return error.NonConstMetaLocator;
-    return switch (expr[0]) {
-        .i32_const => |v| v,
-        .global_get => |g| try evalGlobalInitI32(mod, g),
-        else => error.NonConstMetaLocator,
-    };
+    return if (expr[0] == .global_get) globalLiteral(mod, expr[0].global_get) else expr[0];
 }
 
-/// Evaluate a function body that must act as a nullary `i32`-returning const
-/// function. Only supports a single `i32.const` (and, as a convenience, a
-/// single `global.get` that folds).
+pub fn evalConstI32(mod: Module, expr: []const Instruction) errors.ParseError!i32 {
+    const ins = try literal(mod, expr);
+    return if (ins == .i32_const) ins.i32_const else error.NonConstMetaLocator;
+}
+
+pub fn evalOffset(mod: Module, expr: []const Instruction, wide: bool) errors.ParseError!u64 {
+    const ins = try literal(mod, expr);
+    if (wide and ins == .i64_const) return @bitCast(ins.i64_const);
+    if (!wide and ins == .i32_const) return @as(u32, @bitCast(ins.i32_const));
+    return error.NonConstMetaLocator;
+}
+
+fn funcLiteral(mod: Module, index: u32) errors.ParseError!Instruction {
+    const imported = countImportedFuncs(mod);
+    if (index < imported or index - imported >= mod.codes.len) return error.NonConstMetaLocator;
+    return literal(mod, mod.codes[index - imported].body);
+}
+
 pub fn evalFuncConstI32(mod: Module, funcidx: u32) errors.ParseError!i32 {
-    const num_imported = countImportedFuncs(mod);
-    if (funcidx < num_imported) return error.NonConstMetaLocator;
-    const idx = funcidx - num_imported;
-    if (idx >= mod.codes.len) return error.NonConstMetaLocator;
-    return evalConstI32(mod, mod.codes[idx].body);
+    const ins = try funcLiteral(mod, funcidx);
+    return if (ins == .i32_const) ins.i32_const else error.NonConstMetaLocator;
 }
 
-/// Resolve an exported name of kind `global` or (nullary, i32) `func` to its
-/// constant i32 value. Returns null when no matching export is present.
-pub fn evalExportedI32(mod: Module, export_name: []const u8) errors.ParseError!?i32 {
+fn exported(mod: Module, name: []const u8) errors.ParseError!?Instruction {
     for (mod.exports) |exp| {
-        if (!std.mem.eql(u8, exp.name, export_name)) continue;
-        switch (exp.desc) {
-            .global => |g| return try evalGlobalInitI32(mod, g),
-            .func => |f| return try evalFuncConstI32(mod, f),
-            else => return error.NonConstMetaLocator,
-        }
+        if (!std.mem.eql(u8, exp.name, name)) continue;
+        return switch (exp.desc) {
+            .global => |g| try globalLiteral(mod, g),
+            .func => |f| try funcLiteral(mod, f),
+            else => error.NonConstMetaLocator,
+        };
     }
     return null;
+}
+
+pub fn evalExportedI32(mod: Module, name: []const u8) errors.ParseError!?i32 {
+    const ins = try exported(mod, name) orelse return null;
+    return if (ins == .i32_const) ins.i32_const else error.NonConstMetaLocator;
+}
+
+/// Memory64 producers may export a pointer-sized locator or a 32-bit length.
+pub fn evalLocator(mod: Module, name: []const u8) errors.ParseError!?u64 {
+    const ins = try exported(mod, name) orelse return null;
+    const value: i64 = switch (ins) {
+        .i32_const => |v| v,
+        .i64_const => |v| if (mod.usesMemory64()) v else return error.NonConstMetaLocator,
+        else => return error.NonConstMetaLocator,
+    };
+    return std.math.cast(u64, value) orelse error.NonConstMetaLocator;
 }
 
 // ---------------- tests ----------------

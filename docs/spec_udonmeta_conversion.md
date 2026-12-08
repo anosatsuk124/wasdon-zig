@@ -29,7 +29,9 @@ arrays themselves cannot be exported, so the canonical representation is:
 * Two `global` exports (or two `func` exports returning the same values) describe where in memory the JSON lives:
   * `__udon_meta_ptr` — the byte offset of the first byte of the JSON
   * `__udon_meta_len` — the length in bytes of the JSON
-* The translator reads these two exports, slices the data segment, and decodes the slice as UTF-8
+* The translator reads these two exports, slices the active data segment, and decodes the slice as UTF-8.
+  Memory64 producers may use an `i64` constant for either locator. A
+  `global.get` can refer to a global initialized by that constant.
 
 This is the only supported form. Raw-symbol resolution (e.g. looking up a
 static symbol literally named `__udon_meta`) is not supported — producers must

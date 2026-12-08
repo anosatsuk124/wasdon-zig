@@ -306,6 +306,7 @@ pub const Translator = struct {
     pool_sym: ?Sym = null,
 
     // ---- linear memory ----
+    memory64: bool = false,
     mem: ?Sym = null,
     mem_pages: Sym = 0,
     initial_pages: u32 = 0,
@@ -407,6 +408,11 @@ pub const Translator = struct {
 
     /// Link host shims before computing call targets and reachability.
     fn link(self: *Translator) Error!void {
+        self.memory64 = self.mod.usesMemory64();
+        if (!self.memory64) for (self.mod.codes) |code| {
+            if (wasm.instruction.any(code.body, {}, wideMemarg))
+                return self.fail(error.Invalid, "memory32 offset exceeds u32", .{});
+        };
         self.mod = try @import("simd.zig").expand(self.arena(), self.mod);
         const threads = @import("threads.zig");
         if (threads.used(self.mod)) self.mod = try threads.singleThread(self.arena(), self.mod);
@@ -521,7 +527,7 @@ pub const Translator = struct {
         const inliner = @import("inline.zig");
         var codes = try a.dupe(wasm.module.Code, self.mod.codes);
         self.mod.codes = codes;
-        if (!disable.sroa) for (codes, self.funcs[self.num_imported_funcs..]) |*code, f| {
+        if (!self.memory64 and !disable.sroa) for (codes, self.funcs[self.num_imported_funcs..]) |*code, f| {
             if (f.reachable and !@import("wasm_pass.zig").hasExceptions(code.body)) code.* = try @import("sroa.zig").optimize(a, code.*, f.ty.params.len);
         };
         const tail_converted = try a.alloc(bool, codes.len);
@@ -564,7 +570,7 @@ pub const Translator = struct {
             if (!f.reachable or @import("wasm_pass.zig").hasExceptions(code.body)) continue;
             const params = f.ty.params;
             if (!disable.induction)
-                code.* = try @import("induction.zig").optimize(a, code.*, params.len);
+                code.* = try @import("induction.zig").optimize(a, code.*, params.len, !self.memory64);
             if (!disable.iv_strength_reduction)
                 code.* = try @import("iv_sr.zig").optimize(a, code.*, params, self.mod, !disable.loop_unroll);
             if (!disable.loop_unroll)
@@ -886,32 +892,40 @@ pub const Translator = struct {
     //  Linear memory, globals, fields
     // ------------------------------------------------------------------
 
-    fn memoryLimits(self: *const Translator) ?wasm.types.Limits {
-        if (self.mod.memories.len != 0) return self.mod.memories[0];
-        for (self.mod.imports) |imp| if (imp.desc == .memory) return imp.desc.memory;
-        return null;
+    fn wideMemarg(_: void, ins: wasm.Instruction) bool {
+        return switch (ins) {
+            .simd => |s| s.hasMemArg() and s.memarg.offset > std.math.maxInt(u32),
+            .atomic => |a| a.memarg.offset > std.math.maxInt(u32),
+            inline else => |payload| @TypeOf(payload) == wasm.instruction.MemArg and payload.offset > std.math.maxInt(u32),
+        };
     }
 
     fn declareMemory(self: *Translator) Error!void {
-        const limits = self.memoryLimits() orelse return;
+        const limits = self.mod.memoryLimits() orelse return;
         // A shared memory is an ordinary one when there is one thread.
         const opts: wasm.udon_meta.MemoryOptions = if (self.meta) |m| m.options.memory else .{};
 
         // The initial size must cover what the module declares and every
         // byte its data segments initialize.
-        var data_end: u64 = 0;
+        var initial: u64 = @max(opts.initial_pages orelse 0, limits.min);
         for (self.mod.datas) |d| {
             if (d.passive) continue;
-            const off = wasm.const_eval.evalConstI32(self.mod, d.offset) catch
-                return self.fail(error.Unsupported, "data segment offset is not a constant", .{});
-            data_end = @max(data_end, @as(u64, @as(u32, @bitCast(off))) + d.init.len);
+            const off = wasm.const_eval.evalOffset(self.mod, d.offset, self.memory64) catch
+                return self.fail(error.Unsupported, "data segment offset must be a constant of the memory index type", .{});
+            const end = @as(u128, off) + d.init.len;
+            if (end > 32767 * 65536) return self.fail(error.Unsupported, "data segment exceeds what one byte[] can hold", .{});
+            if (self.memory64 and end > @as(u128, initial) << 16)
+                return self.fail(error.Invalid, "data segment exceeds the initial memory64 size", .{});
+            initial = @max(initial, @as(u64, @intCast((end + 0xFFFF) >> 16)));
         }
-        const data_pages: u32 = @intCast((data_end + 0xFFFF) >> 16);
-        self.initial_pages = @max(opts.initial_pages orelse limits.min, @max(limits.min, data_pages));
-        self.max_pages = @max(opts.max_pages orelse limits.max orelse self.options.default_max_pages, self.initial_pages);
-        // The backing array is indexed by Int32.
-        if (self.max_pages > 0x7FFF) self.max_pages = 0x7FFF;
-        if (self.initial_pages > self.max_pages) return self.fail(error.Unsupported, "linear memory of {d} pages exceeds what one byte[] can hold", .{self.initial_pages});
+        if (initial > 32767) return self.fail(error.Unsupported, "linear memory of {d} pages exceeds what one byte[] can hold", .{initial});
+        self.initial_pages = @intCast(initial);
+        var max = opts.max_pages orelse limits.max orelse self.options.default_max_pages;
+        if (self.memory64) if (limits.max) |declared| {
+            if (initial > declared) return self.fail(error.Invalid, "initial memory64 size exceeds its declared maximum", .{});
+            max = @min(max, declared);
+        };
+        self.max_pages = @intCast(@min(32767, @max(max, initial)));
 
         const base = opts.udon_name orelse "__G__memory";
         self.mem = try self.a.declare(.{ .name = base, .type_name = "SystemByteArray" });
@@ -1163,7 +1177,7 @@ pub const Translator = struct {
                     if (setter) |s| try self.field_access.put(a, s, .{ .sym = sym, .type_name = v.type_name, .is_setter = true });
                 },
                 .symbol => {
-                    const addr = wasm.const_eval.evalExportedI32(self.mod, source_name) catch null orelse {
+                    const addr = wasm.const_eval.evalLocator(self.mod, source_name) catch null orelse {
                         try self.unknownField(f, "no exported address");
                         continue;
                     };
@@ -1177,7 +1191,7 @@ pub const Translator = struct {
                     else
                         return self.fail(error.Unsupported, "field '{s}': a memory-backed field must be int, float or string", .{f.key});
                     try self.applyFieldAttributes(&v, f);
-                    try self.symbol_fields.append(a, .{ .sym = try self.declareUnique(v), .type_name = v.type_name, .address = @bitCast(addr) });
+                    try self.symbol_fields.append(a, .{ .sym = try self.declareUnique(v), .type_name = v.type_name, .address = std.math.cast(u31, addr) orelse return self.fail(error.Unsupported, "field address exceeds the byte[] limit", .{}) });
                 },
                 else => return self.fail(error.Invalid, "__udon_meta field '{s}': source kind is not valid for a field", .{f.key}),
             }
@@ -1356,6 +1370,7 @@ pub const Translator = struct {
     /// (`docs/spec_linear_memory.md` §8).
     pub fn segmentSym(self: *Translator, index: u32) Error!Sym {
         if (index >= self.mod.datas.len) return self.fail(error.Invalid, "data segment {d} does not exist", .{index});
+        if (!self.mod.datas[index].passive) return self.emptySegment();
         const gop = try self.segments.getOrPut(self.arena(), index);
         if (!gop.found_existing) gop.value_ptr.* = try self.a.declare(.{ .name = try self.name("__seg_{d}", .{index}), .type_name = "SystemByteArray" });
         return gop.value_ptr.*;
@@ -1491,22 +1506,25 @@ pub const Translator = struct {
         return self.a.declare(.{ .name = try self.name("__rt_{d}", .{self.rt_count}), .type_name = type_name, .init = zeroOf(type_name) });
     }
 
-    fn newRoutine(self: *Translator) Error!Routine {
+    fn newRoutine(self: *Translator, first_type: []const u8) Error!Routine {
         return .{
             .label = try self.a.newLabel(),
             .ra = try self.rtVar("SystemUInt32"),
-            .args = .{ try self.rtVar("SystemInt32"), try self.rtVar("SystemInt32"), try self.rtVar("SystemInt32") },
+            .args = .{ try self.rtVar(first_type), try self.rtVar("SystemInt32"), try self.rtVar("SystemInt32") },
         };
     }
 
     pub fn growRoutine(self: *Translator) Error!Routine {
-        if (self.grow == null) self.grow = try self.newRoutine();
+        if (self.grow == null) {
+            self.grow = try self.newRoutine(if (self.memory64) "SystemInt64" else "SystemInt32");
+            if (self.memory64) _ = try self.constSym(.i64, self.max_pages);
+        }
         return self.grow.?;
     }
 
     pub fn fillRoutine(self: *Translator) Error!Routine {
         if (self.fill == null) {
-            self.fill = try self.newRoutine();
+            self.fill = try self.newRoutine("SystemInt32");
             // The routine writes its first byte through the i32 store array,
             // which must exist before the init routine is emitted.
             _ = try self.storeArray(.i32);
@@ -1602,16 +1620,21 @@ pub const Translator = struct {
         if (self.mem) |mem| {
             try a.call("SystemByteArray.__ctor__SystemInt32__SystemByteArray", &.{ try self.constI32(@intCast(self.initial_pages << 16)), mem });
             var scratch: ?Sym = null;
+            var initialized_end: u64 = 0;
             for (self.mod.datas, 0..) |d, i| {
                 // A passive segment is copied by `memory.init`, if at all.
                 if (d.passive) continue;
-                // Fresh memory is zero, so zero bytes at either end need no copy.
+                const off = wasm.const_eval.evalOffset(self.mod, d.offset, self.memory64) catch unreachable;
                 var start: usize = 0;
                 var end: usize = d.init.len;
-                while (start < end and d.init[start] == 0) start += 1;
-                while (end > start and d.init[end - 1] == 0) end -= 1;
+                // Only fresh bytes are known zero. A later segment can clear
+                // nonzero bytes that an earlier segment placed here.
+                if (off >= initialized_end) {
+                    while (start < end and d.init[start] == 0) start += 1;
+                    while (end > start and d.init[end - 1] == 0) end -= 1;
+                }
                 if (start == end) continue;
-                const off: u32 = @bitCast(wasm.const_eval.evalConstI32(self.mod, d.offset) catch unreachable);
+                initialized_end = @max(initialized_end, off + end);
                 const text = try encodeBase64(self.arena(), d.init[start..end]);
                 const src = try a.declare(.{ .name = try self.name("__data_{d}", .{i}), .type_name = "SystemString", .init = .{ .string = text } });
                 if (scratch == null) scratch = try a.declare(.{ .name = "__data_bytes", .type_name = "SystemByteArray" });
@@ -1797,11 +1820,23 @@ pub const Translator = struct {
             const fail_l = try a.newLabel();
             const c16 = try self.constI32(16);
             a.bind(r.label);
-            try a.call(add, &.{ self.mem_pages, r.args[0], new });
+            var delta = r.args[0];
+            if (self.memory64) {
+                try a.call("SystemInt64.__op_GreaterThanOrEqual__SystemInt64_SystemInt64__SystemBoolean", &.{ delta, try self.constSym(.i64, 0), ok });
+                try a.jumpIfFalse(ok, fail_l);
+                try a.call("SystemInt64.__op_LessThanOrEqual__SystemInt64_SystemInt64__SystemBoolean", &.{ delta, try self.constSym(.i64, self.max_pages), ok });
+                try a.jumpIfFalse(ok, fail_l);
+                try a.call("SystemConvert.__ToInt32__SystemInt64__SystemInt32", &.{ delta, new });
+                delta = new;
+            }
+            try a.call(add, &.{ self.mem_pages, delta, new });
             try a.call("SystemInt32.__op_LessThanOrEqual__SystemInt32_SystemInt32__SystemBoolean", &.{ new, try self.constI32(@intCast(self.max_pages)), ok });
             try a.jumpIfFalse(ok, fail_l);
-            try a.call("SystemInt32.__op_GreaterThanOrEqual__SystemInt32_SystemInt32__SystemBoolean", &.{ new, self.mem_pages, ok });
-            try a.jumpIfFalse(ok, fail_l);
+            if (!self.memory64) {
+                // Memory64 already checked its delta before narrowing it.
+                try a.call("SystemInt32.__op_GreaterThanOrEqual__SystemInt32_SystemInt32__SystemBoolean", &.{ new, self.mem_pages, ok });
+                try a.jumpIfFalse(ok, fail_l);
+            }
             try a.call(shl, &.{ new, c16, bytes });
             try a.call("SystemByteArray.__ctor__SystemInt32__SystemByteArray", &.{ bytes, arr });
             try a.call(shl, &.{ self.mem_pages, c16, bytes });
@@ -1831,6 +1866,13 @@ pub const Translator = struct {
             a.bind(r.label);
             try a.call("SystemInt32.__op_GreaterThan__SystemInt32_SystemInt32__SystemBoolean", &.{ r.args[2], c0, more });
             try a.jumpIfFalse(more, nonpositive);
+            if (self.memory64) {
+                // The first store checks the start. Read the last byte now
+                // so an invalid range cannot leave a partially filled array.
+                try a.call(sub, &.{ r.args[2], c1, at });
+                try a.call(add, &.{ r.args[0], at, at });
+                try a.call("SystemByteArray.__Get__SystemInt32__SystemByte", &.{ mem, at, try self.rtVar("SystemByte") });
+            }
             try a.call("SystemInt32Array.__Set__SystemInt32_SystemInt32__SystemVoid", &.{ st, c0, r.args[1] });
             try a.call(block_copy, &.{ st, c0, mem, r.args[0], c1 });
             try a.copy(c1, filled);

@@ -73,6 +73,12 @@ whose range exceeds the table faults during initialization.
 | `table.init` | Copy from the element segment's captured array into the table, with the same range checks. |
 | `elem.drop` | Replace the segment with a shared empty array of its reference type. Repeated drops succeed. |
 
+Table64 uses i64 for active element offsets, table indices, sizes, growth
+deltas and fill counts. Indirect calls and indirect tail calls use the
+selected table's index type. A mixed-width table copy uses each table's
+index type for its start and i32 for its count. Segment source offsets
+and counts for `table.init` are always i32.
+
 Indices and counts are unsigned Wasm values. Managed arrays use signed
 indices, so a high-bit index or count is out of range. For a fill, the
 translator checks both operands are nonnegative and that

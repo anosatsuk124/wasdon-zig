@@ -55,6 +55,7 @@ pub const Census = struct {
     reference_operations: u64 = 0,
     element_segments: std.enums.EnumFieldStruct(@FieldType(wasm.module.Element, "mode"), usize, 0) = .{},
     table_size: u64 = 0,
+    table64: bool = false,
     globals: usize = 0,
     exports: usize = 0,
     /// Exported functions without parameters or results: the ones that
@@ -140,14 +141,14 @@ pub fn census(arena: std.mem.Allocator, mod: wasm.Module, meta: ?wasm.UdonMeta) 
                 .results = if (sig) |s| s.results else &.{},
             });
         },
-        .memory => |m| {
-            c.memory = m;
+        .memory => {
             c.memory_imported = true;
             try c.imports.append(arena, .{ .module = imp.module, .name = imp.name, .kind = "memory", .status = .non_func });
         },
         .table => |t| {
             c.tables += 1;
             c.table_size += t.limits.min;
+            c.table64 = c.table64 or t.limits.memory64;
             try c.imports.append(arena, .{ .module = imp.module, .name = imp.name, .kind = "table", .status = .non_func });
         },
         .tag => {
@@ -159,9 +160,12 @@ pub fn census(arena: std.mem.Allocator, mod: wasm.Module, meta: ?wasm.UdonMeta) 
         },
     };
     try func_types.appendSlice(arena, mod.funcs);
-    if (mod.memories.len != 0) c.memory = mod.memories[0];
+    c.memory = mod.memoryLimits();
     c.tables += mod.tables.len;
-    for (mod.tables) |t| c.table_size += t.limits.min;
+    for (mod.tables) |t| {
+        c.table_size += t.limits.min;
+        c.table64 = c.table64 or t.limits.memory64;
+    }
 
     for (mod.elements) |segment| switch (segment.mode) {
         inline else => |mode| @field(c.element_segments, @tagName(mode)) += 1,
@@ -291,6 +295,8 @@ pub fn reportJson(c: *const Census, w: *std.Io.Writer) !void {
         try json.write(m.min);
         try json.objectField("max");
         try json.write(m.max);
+        try json.objectField("memory64");
+        try json.write(m.memory64);
         try json.objectField("shared");
         try json.write(m.shared);
         try json.objectField("imported");
@@ -311,6 +317,8 @@ pub fn reportJson(c: *const Census, w: *std.Io.Writer) !void {
     try json.write(c.reference_operations);
     try json.objectField("elementSegments");
     try json.write(c.element_segments);
+    try json.objectField("table64");
+    try json.write(c.table64);
     try json.objectField("tableSize");
     try json.write(c.table_size);
     try json.objectField("globals");
@@ -376,7 +384,7 @@ pub fn report(c: *const Census, w: *std.Io.Writer) !void {
     if (c.memory) |m| {
         try w.print("memory               {d} pages initially", .{m.min});
         if (m.max) |max| try w.print(", at most {d}", .{max});
-        try w.print("{s}{s}\n", .{ if (m.shared) ", shared" else "", if (c.memory_imported) ", imported" else "" });
+        try w.print("{s}{s}{s}\n", .{ if (m.memory64) ", memory64" else "", if (m.shared) ", shared" else "", if (c.memory_imported) ", imported" else "" });
     } else try w.writeAll("memory               none\n");
     if (c.reference_operations != 0) try w.print("reference operations {d}\n", .{c.reference_operations});
     if (c.element_segments.active + c.element_segments.passive + c.element_segments.declarative != 0)
@@ -414,7 +422,7 @@ test "the complete import listing includes recognized, wasdon.v1, and non-functi
     const known = "SystemConvert.__ToInt32__SystemInt64__SystemInt32";
     const mod: wasm.Module = .{ .types_ = &.{.{ .params = &.{.i64}, .results = &.{.i32} }}, .imports = &.{
         .{ .module = "wasdon.v1", .name = known, .desc = .{ .func = 0 } },
-        .{ .module = "env", .name = "linmem", .desc = .{ .memory = .{ .min = 1, .max = 1 } } },
+        .{ .module = "env", .name = "linmem", .desc = .{ .memory = .{ .min = 1, .max = 1, .memory64 = true } } },
     } };
     const c = try census(a, mod, null);
     try std.testing.expect(c.translatable());
@@ -427,6 +435,7 @@ test "the complete import listing includes recognized, wasdon.v1, and non-functi
     try reportJson(&c, &json_out.writer);
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, json_out.written(), .{});
     try std.testing.expect(parsed.object.get("translatable").?.bool);
+    try std.testing.expect(parsed.object.get("memory").?.object.get("memory64").?.bool);
     try std.testing.expectEqual(@as(i64, 1), parsed.object.get("externImports").?.integer);
     try std.testing.expectEqual(@as(usize, 2), parsed.object.get("imports").?.array.items.len);
 }

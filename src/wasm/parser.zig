@@ -269,3 +269,20 @@ test "parseModule enforces function/code count match" {
 
     try std.testing.expectError(error.FuncCodeCountMismatch, parseModule(arena.allocator(), buf.items));
 }
+
+test "memory64 and table64 active segments preserve i64 constant offsets" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bytes: std.ArrayList(u8) = .empty;
+    try bytes.appendSlice(a, &(WASM_MAGIC ++ WASM_VERSION));
+    try pushSection(&bytes, a, 4, &.{ 1, 0x70, 4, 2 });
+    try pushSection(&bytes, a, 5, &.{ 1, 4, 1 });
+    try pushSection(&bytes, a, 9, &.{ 1, 0, 0x42, 1, 0x0b, 0 });
+    try pushSection(&bytes, a, 11, &.{ 1, 0, 0x42, 0x80, 0x80, 0x80, 0x80, 0x10, 0x0b, 1, 'x' });
+    const mod = try parseModule(a, bytes.items);
+    try std.testing.expect(mod.memories[0].memory64 and mod.tables[0].limits.memory64);
+    try std.testing.expectEqual(1, mod.elements[0].offset[0].i64_const);
+    try std.testing.expectEqual(1 << 32, mod.datas[0].offset[0].i64_const);
+    try std.testing.expectEqualStrings("x", mod.datas[0].init);
+}
