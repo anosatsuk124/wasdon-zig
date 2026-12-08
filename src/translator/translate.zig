@@ -63,7 +63,7 @@ pub const Options = struct {
     /// failing translation, so callers can preview size and heap stats
     /// before binding every host import.
     stub_unknown_imports: bool = false,
-    /// Run the control-flow cleanup pass over the emitted code.
+    /// Run the assembly optimizer when enabled in the individual pass flags.
     optimize: bool = true,
     /// Target contract: Int64.GetHashCode is the XOR of its two 32-bit words.
     /// The portable default assumes only the public CLR numeric API.
@@ -73,6 +73,10 @@ pub const Options = struct {
     /// with one of these set tells whether that optimization is to blame.
     disable: Disable = .{},
     diagnostics: ?*Diagnostics = null,
+
+    pub fn optimizeAssembly(self: Options) bool {
+        return self.optimize and !self.disable.assembly;
+    }
 };
 
 pub const Disable = struct {
@@ -137,6 +141,8 @@ pub const Disable = struct {
     jump_tables: bool = false,
     /// No copies of self-recursive functions for the first levels.
     unroll: bool = false,
+    /// Leave the lowered assembly in its original control-flow and data layout.
+    assembly: bool = false,
 };
 
 pub const Stats = Asm.Stats;
@@ -424,7 +430,7 @@ pub const Translator = struct {
         };
         if (self.a.unboundReference()) |l|
             return self.fail(error.Unsupported, "internal error: label {d} is referenced but never placed", .{l});
-        if (self.options.optimize) try self.a.optimize();
+        if (self.options.optimizeAssembly()) try self.a.optimize();
     }
 
     fn analyzeCalls(self: *Translator) Error!void {
@@ -1104,7 +1110,7 @@ pub const Translator = struct {
         if (index < pool.value_ptr.items.len) return pool.value_ptr.items[index];
         var name_ = try self.name("__tmp_{s}_{d}", .{ repr, index });
         while (self.a.find(name_) != null) name_ = try self.name("{s}_", .{name_});
-        const sym = try self.a.declare(.{ .name = name_, .type_name = repr, .init = zeroOf(repr) });
+        const sym = try self.a.declare(.{ .name = name_, .type_name = repr, .init = zeroOf(repr), .call_scratch = true });
         try pool.value_ptr.append(self.arena(), sym);
         return sym;
     }
@@ -1217,14 +1223,14 @@ pub const Translator = struct {
     pub fn emitCall(self: *Translator, f: *const Func) Error!void {
         switch (f.ret) {
             .direct => {
-                try self.a.jump(f.entry);
+                try self.a.functionJump(.jump, f.entry);
                 self.a.bind(f.ret_label);
             },
             .indirect, .stack => {
                 const back = try self.a.newLabel();
                 const address = try self.newRac(back);
                 if (f.ret == .stack) try self.a.push(address) else try self.a.copy(address, f.ra);
-                try self.a.jump(f.entry);
+                try self.a.functionJump(.jump, f.entry);
                 self.a.bind(back);
             },
             .halt => unreachable,
@@ -1356,7 +1362,7 @@ pub const Translator = struct {
             }
             for (f.ty.params, 0..) |ty, k| try self.a.copy(try self.indArg(@intCast(k), ty), f.locals[k]);
             try self.a.copy(try self.indRa(), f.ra);
-            try self.a.jump(f.entry);
+            try self.a.functionJump(.jump, f.entry);
         }
     }
 
@@ -1389,7 +1395,7 @@ pub const Translator = struct {
                 },
                 .direct => unreachable,
             }
-            try self.a.jump(f.entry);
+            try self.a.functionJump(.jump, f.entry);
         }
         for (stubs.items) |s| {
             self.a.bind(s.label);

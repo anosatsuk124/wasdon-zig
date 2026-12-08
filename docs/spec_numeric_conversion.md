@@ -223,6 +223,15 @@ any correctly or incorrectly rounding parser reads the same value.
 
 ## 6. Counted loops
 
+For each reachable function, the translator simplifies induction variables
+and loop offsets after inlining and recursive function cloning. Affine
+strength reduction and counted-loop unrolling follow. The first narrowing
+pass can introduce address temporaries at this point. The lowering tracks
+their local indices separately from locals introduced by inlining or
+unrolling. Local projection runs next, followed by narrowing of any new
+wraps. Boolean, byte and unsigned local selection and forward dataflow
+therefore see the final Wasm body.
+
 ### Affine induction variables
 
 The Wasm pass controlled by `--without iv_strength_reduction` recognizes a

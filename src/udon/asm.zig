@@ -47,10 +47,15 @@ pub const Var = struct {
     init: Init = .null_,
     is_export: bool = false,
     sync: ?SyncMode = null,
+    /// Allocated by the lowering's shared temporary pool. Its value is
+    /// local to one activation between calls.
+    call_scratch: bool = false,
 };
 
 pub const Instr = struct {
     op: Opcode,
+    /// A transfer to or from a guest function ends shared temporary lifetimes.
+    clobbers_call_scratch: bool = false,
     /// `push` / `jump_indirect`: `Sym`. `jump` / `jump_if_false`: `Label`.
     /// `extern_`: index into `Asm.externs`. Unused otherwise.
     arg: u32 = 0,
@@ -154,6 +159,11 @@ pub const Asm = struct {
 
     pub fn jumpIndirect(self: *Asm, sym: Sym) !void {
         try self.code.append(self.gpa, .{ .op = .jump_indirect, .arg = sym });
+    }
+
+    pub fn functionJump(self: *Asm, comptime op: Opcode, target: u32) !void {
+        comptime std.debug.assert(op == .jump or op == .jump_indirect);
+        try self.code.append(self.gpa, .{ .op = op, .arg = target, .clobbers_call_scratch = true });
     }
 
     /// Operand value of an `EXTERN` of `sig`, which must outlive the `Asm`.

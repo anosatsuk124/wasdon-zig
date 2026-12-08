@@ -11,7 +11,7 @@ fn one(name: []const u8, names: []const []const u8) bool {
 const numbers = &.{ "SystemInt32", "SystemUInt32", "SystemInt64", "SystemUInt64", "SystemSingle", "SystemDouble", "SystemBoolean", "SystemByte" };
 const floats = &.{ "SystemSingle", "SystemDouble" };
 
-pub const Effect = enum { unknown, pure, guard, read, get, set, write_array, block_copy };
+pub const Effect = enum { unknown, pure, guard, div_rem, read, get, set, write_array, block_copy };
 
 pub const Family = enum {
     unknown,
@@ -19,6 +19,7 @@ pub const Family = enum {
     i32_,
     u32_,
     i64_,
+    u64_,
     f32_,
     f64_,
     boolean,
@@ -26,10 +27,11 @@ pub const Family = enum {
 
     pub fn of(t: []const u8) Family {
         const names = std.StaticStringMap(Family).initComptime(.{
-            .{ "SystemByteArray", .byte },       .{ "SystemInt32Array", .i32_ },
-            .{ "SystemUInt32Array", .u32_ },     .{ "SystemInt64Array", .i64_ },
-            .{ "SystemSingleArray", .f32_ },     .{ "SystemDoubleArray", .f64_ },
-            .{ "SystemBooleanArray", .boolean }, .{ "SystemObjectArray", .object },
+            .{ "SystemByteArray", .byte },     .{ "SystemInt32Array", .i32_ },
+            .{ "SystemUInt32Array", .u32_ },   .{ "SystemInt64Array", .i64_ },
+            .{ "SystemUInt64Array", .u64_ },   .{ "SystemSingleArray", .f32_ },
+            .{ "SystemDoubleArray", .f64_ },   .{ "SystemBooleanArray", .boolean },
+            .{ "SystemObjectArray", .object },
         });
         return names.get(t) orelse .unknown;
     }
@@ -60,11 +62,13 @@ pub const Info = struct {
         }
         info.effect = classify(&sig, &info);
         if (info.effect != .unknown) {
-            const writer: u32 = switch (info.effect) {
+            const writers: u32 = switch (info.effect) {
                 .set, .write_array, .block_copy => 0,
+                .div_rem => bit(2) | bit(3),
                 else => if (info.argc > 0) bit(info.argc - 1) else return .{},
             };
-            if (info.writes != writer or (info.writes & info.reads) != 0) info.effect = .unknown;
+            const ref_inputs: u32 = if (info.effect == .div_rem) bit(2) else 0;
+            if (info.writes != writers or (info.writes & info.reads) != ref_inputs) info.effect = .unknown;
         }
         return info;
     }
@@ -92,6 +96,7 @@ fn classify(s: *const nodes.Signature, info: *Info) Effect {
     const t = s.type_name;
     if (one(t, numbers) and s.receiver == null and s.args_len <= 2 and s.args_len > 0 and one(s.ret, numbers)) {
         for (s.args()) |arg| if (!one(arg.type_name, numbers)) return .unknown;
+        if (eq(u8, m, "op_Division") and one(t, &.{ "SystemUInt32", "SystemUInt64" })) return .guard;
         if (one(m, &.{ "op_Addition", "op_Subtraction", "op_Multiplication", "op_LogicalAnd", "op_LogicalOr", "op_LogicalXor", "op_LeftShift", "op_RightShift", "op_UnaryMinus", "op_UnaryNegation", "op_Equality", "op_Inequality", "op_LessThan", "op_LessThanOrEqual", "op_GreaterThan", "op_GreaterThanOrEqual" })) {
             // A NaN payload can distinguish the operand order of floating arithmetic.
             info.commutes = one(m, &.{ "op_Equality", "op_Inequality" }) or
@@ -101,6 +106,14 @@ fn classify(s: *const nodes.Signature, info: *Info) Effect {
         }
     }
     if (eq(u8, t, "SystemMath") or eq(u8, t, "UnityEngineMathf")) {
+        if (eq(u8, s.raw, "SystemMath.__BigMul__SystemInt32_SystemInt32__SystemInt64")) {
+            info.commutes = true;
+            return .pure;
+        }
+        if (one(s.raw, &.{
+            "SystemMath.__DivRem__SystemInt32_SystemInt32_SystemInt32Ref__SystemInt32",
+            "SystemMath.__DivRem__SystemInt64_SystemInt64_SystemInt64Ref__SystemInt64",
+        })) return .div_rem;
         if (s.args_len == 1 and one(s.args()[0].type_name, floats) and eq(u8, s.ret, s.args()[0].type_name) and
             (if (eq(u8, t, "SystemMath")) one(m, &.{ "Abs", "Sqrt", "Ceiling", "Floor", "Truncate", "Round" }) else one(m, &.{ "Sqrt", "Ceil", "Floor", "Round" }))) return .pure;
         if (eq(u8, t, "SystemMath") and one(m, &.{ "Min", "Max" }) and s.args_len == 2 and one(s.ret, numbers) and
@@ -121,14 +134,17 @@ fn classify(s: *const nodes.Signature, info: *Info) Effect {
     }
     if (eq(u8, t, "SystemConvert") and s.args_len == 1) {
         const src = s.args()[0].type_name;
-        if (eq(u8, m, "ToUInt32") and eq(u8, src, "SystemInt32")) return .guard;
-        if ((eq(u8, m, "ToInt64") and one(src, &.{ "SystemInt32", "SystemByte", "SystemUInt32" })) or
+        if ((eq(u8, m, "ToUInt32") and eq(u8, src, "SystemInt32")) or
+            (eq(u8, m, "ToUInt64") and eq(u8, src, "SystemInt64")) or
+            (eq(u8, m, "ToInt32") and eq(u8, src, "SystemUInt32")) or
+            (eq(u8, m, "ToInt64") and eq(u8, src, "SystemUInt64"))) return .guard;
+        if ((eq(u8, m, "ToInt64") and one(src, &.{ "SystemInt32", "SystemByte", "SystemUInt16", "SystemInt16", "SystemUInt32" })) or
             (eq(u8, m, "ToInt32") and one(src, &.{ "SystemByte", "SystemUInt16", "SystemInt16", "SystemBoolean" })) or
             (eq(u8, m, "ToBoolean") and one(src, &.{ "SystemInt32", "SystemByte", "SystemUInt16" })) or
             (eq(u8, m, "ToDouble") and one(src, &.{ "SystemSingle", "SystemInt32", "SystemInt64" })) or
             (eq(u8, m, "ToSingle") and one(src, &.{ "SystemDouble", "SystemInt32", "SystemInt64" })) or
-            (eq(u8, m, "ToUInt64") and one(src, &.{ "SystemUInt32", "SystemByte" })) or
-            (eq(u8, m, "ToUInt32") and eq(u8, src, "SystemByte"))) return .pure;
+            (eq(u8, m, "ToUInt64") and one(src, &.{ "SystemUInt32", "SystemUInt64", "SystemUInt16", "SystemByte" })) or
+            (eq(u8, m, "ToUInt32") and one(src, &.{ "SystemUInt32", "SystemUInt16", "SystemByte" }))) return .pure;
     }
     if (eq(u8, s.raw, "SystemBuffer.__BlockCopy__SystemArray_SystemInt32_SystemArray_SystemInt32_SystemInt32__SystemVoid")) return .block_copy;
     if (eq(u8, s.raw, "SystemArray.__Clear__SystemArray_SystemInt32_SystemInt32__SystemVoid")) return .write_array;
@@ -141,4 +157,34 @@ fn classify(s: *const nodes.Signature, info: *Info) Effect {
         eq(u8, m, "Set") and s.args_len == 2 and eq(u8, s.args()[0].type_name, "SystemInt32") and
         eq(u8, s.args()[1].type_name, t[0 .. t.len - 5]) and eq(u8, s.ret, nodes.void_type)) return .write_array;
     return .unknown;
+}
+
+test "catalog distinguishes unsigned loads, widening, guards and reference writes" {
+    inline for (.{ "SystemUInt32", "SystemUInt64" }) |t| {
+        try std.testing.expectEqual(Effect.guard, Info.init(t ++ ".__op_Division__" ++ t ++ "_" ++ t ++ "__" ++ t).effect);
+        try std.testing.expectEqual(Effect.pure, Info.init(t ++ ".__op_RightShift__" ++ t ++ "_SystemInt32__" ++ t).effect);
+        const load = Info.init("SystemBitConverter.__To" ++ t["System".len..] ++ "__SystemByteArray_SystemInt32__" ++ t);
+        try std.testing.expectEqual(Effect.read, load.effect);
+        try std.testing.expectEqual(Family.byte, load.family);
+        const get = Info.init(t ++ "Array.__Get__SystemInt32__" ++ t);
+        const set = Info.init(t ++ "Array.__Set__SystemInt32_" ++ t ++ "__SystemVoid");
+        try std.testing.expectEqual(Effect.get, get.effect);
+        try std.testing.expectEqual(Effect.set, set.effect);
+        try std.testing.expect(get.family != .unknown and get.family == set.family);
+        try std.testing.expectEqual(Effect.pure, Info.init("SystemConvert.__To" ++ t["System".len..] ++ "__SystemByte__" ++ t).effect);
+        try std.testing.expectEqual(Effect.pure, Info.init("SystemConvert.__To" ++ t["System".len..] ++ "__" ++ t ++ "__" ++ t).effect);
+    }
+    inline for (.{ "SystemInt32", "SystemUInt32", "SystemInt64", "SystemUInt64", "SystemByte", "SystemSingle", "SystemDouble" }) |t| {
+        inline for (.{ "Min", "Max" }) |m| {
+            try std.testing.expectEqual(Effect.pure, Info.init("SystemMath.__" ++ m ++ "__" ++ t ++ "_" ++ t ++ "__" ++ t).effect);
+        }
+    }
+    try std.testing.expectEqual(Effect.pure, Info.init("SystemMath.__BigMul__SystemInt32_SystemInt32__SystemInt64").effect);
+    inline for (.{ "Int32", "Int64" }) |t| {
+        try std.testing.expectEqual(Effect.guard, Info.init("SystemConvert.__ToU" ++ t ++ "__System" ++ t ++ "__SystemU" ++ t).effect);
+        try std.testing.expectEqual(Effect.guard, Info.init("SystemConvert.__To" ++ t ++ "__SystemU" ++ t ++ "__System" ++ t).effect);
+        const div = Info.init("SystemMath.__DivRem__System" ++ t ++ "_System" ++ t ++ "_System" ++ t ++ "Ref__System" ++ t);
+        try std.testing.expectEqual(Effect.div_rem, div.effect);
+        try std.testing.expectEqual(bit(2) | bit(3), div.writes);
+    }
 }

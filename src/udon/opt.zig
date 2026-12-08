@@ -38,10 +38,11 @@ fn isTerminator(op: asm_.Opcode) bool {
     return op == .jump or op == .jump_indirect or op == .jump_if_false;
 }
 
-/// Only the translator's reserved, function-scoped slots are disposable at
-/// event exit. Arbitrary producer fields and all shared runtime state survive.
+/// Function slots and the translator's shared scratch pool are disposable
+/// at event exit. Host fields and module state can be observed later.
 fn private(v: asm_.Var) bool {
     if (persistent(v)) return false;
+    if (v.call_scratch) return true;
     const n = v.name;
     if (n.len < 8 or !std.mem.startsWith(u8, n, "__") or !std.mem.endsWith(u8, n, "__")) return false;
     var i = n.len - 2;
@@ -198,7 +199,7 @@ const Pass = struct {
         return null;
     }
 
-    fn thread(p: *Pass) !void {
+    fn thread(p: *Pass, preserve_call_edges: bool) !void {
         const n = p.blocks.items.len;
         const state = try filled(p.mem, u8, n, 0);
         const dest = try filled(p.mem, Label, n, none);
@@ -224,6 +225,7 @@ const Pass = struct {
                     if (first[b] == none) break;
                     const g = p.groups.items[first[b]];
                     if (g.ins.op != .jump or g.count != 0) break;
+                    if (preserve_call_edges and g.ins.clobbers_call_scratch) break;
                     try path.append(p.mem, b);
                     state[b] = 1;
                     target = g.ins.arg;
@@ -382,6 +384,13 @@ const Forward = struct {
                 if (g.ins.op != .extern_) continue;
                 const info = &p.infos[g.ins.arg];
                 const e = info.effect;
+                if (e == .div_rem) {
+                    // The quotient and the ref remainder are independent
+                    // writes. Preserve the call even when both results die.
+                    var mask = masks.write;
+                    while (mask != 0) f.writes[args[take(&mask)].arg] = at;
+                    continue;
+                }
                 if (e == .write_array or e == .block_copy) {
                     const dst = args[if (e == .write_array) @as(usize, 0) else 2].arg;
                     f.invalidateArray(if (p.unstable[dst]) .unknown else effects.Family.of(p.a.vars.items[dst].type_name), at);
@@ -503,6 +512,7 @@ const Liveness = struct {
     words: usize,
     entry: []u64 = &.{},
     scratch: []u64,
+    call_scratch: []u64,
 
     fn init(p: *Pass) !Liveness {
         const id = try p.mem.alloc(u32, p.visible.len);
@@ -512,7 +522,10 @@ const Liveness = struct {
             if (!visible) count += 1;
         }
         const words = (count + 63) / 64;
-        var l: Liveness = .{ .p = p, .id = id, .words = words, .scratch = try p.mem.alloc(u64, words), .exposed = try filled(p.mem, bool, id.len, false) };
+        var l: Liveness = .{ .p = p, .id = id, .words = words, .scratch = try p.mem.alloc(u64, words), .exposed = try filled(p.mem, bool, id.len, false), .call_scratch = try filled(p.mem, u64, words, 0) };
+        for (p.a.vars.items, id) |v, d| if (v.call_scratch and d != none) {
+            set(l.call_scratch, d);
+        };
         const defined = try filled(p.mem, u32, id.len, none);
         for (p.blocks.items, 0..) |b, k| {
             if (!b.reachable) continue;
@@ -538,7 +551,7 @@ const Liveness = struct {
         const gen = try filled(p.mem, u64, n * words, 0);
         const kill = try filled(p.mem, u64, n * words, 0);
         const reenter = try filled(p.mem, u64, words, 0);
-        for (id, l.exposed) |d, used| if (used and d != none) {
+        for (p.a.vars.items, id, l.exposed) |v, d, used| if (used and d != none and !v.call_scratch) {
             set(reenter, d);
         };
         for (p.blocks.items, 0..) |b, k| {
@@ -599,6 +612,14 @@ const Liveness = struct {
             const row = l.entry[s * l.words ..][0..l.words];
             for (l.scratch, row) |*out, in| out.* |= in;
         }
+        if (b < l.p.blocks.items.len and l.clobbersScratch(b)) {
+            for (l.scratch, l.call_scratch) |*out, killed| out.* &= ~killed;
+        }
+    }
+
+    fn clobbersScratch(l: *const Liveness, b: usize) bool {
+        const last = l.p.groups.items[l.p.blocks.items[b].hi - 1];
+        return !last.deleted and last.ins.clobbers_call_scratch;
     }
 };
 
@@ -611,11 +632,14 @@ const Backwards = struct {
     end: u32,
     observer: u32,
     barrier_at: u32,
+    clobbers_scratch: bool = false,
 
     fn needed(s: *Backwards, v: Sym) bool {
         if (s.l.p.visible[v]) return true;
-        if (s.l.exposed[v] and s.observer != none and s.observer <= s.touched[v]) return true;
+        const call_scratch = s.l.p.a.vars.items[v].call_scratch;
+        if (!call_scratch and s.l.exposed[v] and s.observer != none and s.observer <= s.touched[v]) return true;
         if (s.touched[v] < s.end) return s.live[v];
+        if (call_scratch and s.clobbers_scratch) return false;
         return if (s.l.graph != null) Liveness.has(s.l.scratch, s.l.id[v]) else s.l.exposed[v];
     }
 
@@ -635,6 +659,7 @@ const Backwards = struct {
             if (!b.reachable) continue;
             if (s.l.graph != null) s.l.liveOut(@intCast(k));
             s.end = b.hi;
+            s.clobbers_scratch = s.l.clobbersScratch(k);
             s.barrier_at = b.hi;
             s.observer = none;
             var at = b.hi;
@@ -688,7 +713,7 @@ fn invertBranch(p: *Pass, b: u32, at: u32, cond: Sym) !void {
     if (skip.target) return;
     const j = p.firstLive(skip) orelse return;
     const jump = &p.groups.items[j];
-    if (jump.ins.op != .jump or jump.count != 0) return;
+    if (jump.ins.op != .jump or jump.count != 0 or jump.ins.clobbers_call_scratch) return;
     var i = at;
     while (i > p.blocks.items[b].lo) {
         i -= 1;
@@ -831,7 +856,7 @@ pub fn optimize(a: *Asm) Allocator.Error!void {
     }
     p.a = &staged;
     try p.checkTypes();
-    try p.thread();
+    try p.thread(true);
     try p.reach();
     for (0..2) |iteration| {
         // Reclaim dataflow tables between rounds, including on large programs.
@@ -843,7 +868,9 @@ pub fn optimize(a: *Asm) Allocator.Error!void {
         if (iteration == 0) try Backwards.run(&p);
         try Forward.run(&p);
         try Backwards.run(&p);
-        try p.thread();
+        // The last layout pass may bypass a transfer once no later
+        // liveness analysis needs its shared-pool lifetime boundary.
+        try p.thread(iteration == 0);
         try p.reach();
         p.mem = mem;
     }
@@ -983,6 +1010,36 @@ test "parked return addresses retain their jump even when the callee is adjacent
     try a.optimize();
     try testing.expectEqual(asm_.Opcode.jump, a.code.items[1].op);
     try testing.expectEqual(asm_.Opcode.copy, a.code.items[3].op);
+    try execute(&a, "result", 9);
+}
+
+test "shared scratch dies at calls and remains live across computed branches" {
+    var a: Asm = .init(testing.allocator);
+    defer a.deinit();
+    const callee = try a.newLabel();
+    const back = try a.newLabel();
+    const join = try a.newLabel();
+    const addr = try a.declare(.{ .name = "__ra_1", .type_name = "SystemUInt32", .init = .{ .address = back } });
+    const target = try a.declare(.{ .name = "target", .type_name = "SystemUInt32", .init = .{ .address = join } });
+    const ret = try slot(&a, "__return_to", "SystemUInt32");
+    const tmp = try a.declare(.{ .name = "__tmp_SystemInt32_0", .type_name = i32_type, .call_scratch = true });
+    const n = try integer(&a, "n", 9);
+    const result = try slot(&a, "result", i32_type);
+    try a.exportHere("Go");
+    try a.call(add_i32, &.{ n, n, tmp });
+    try a.push(addr);
+    try a.functionJump(.jump, callee);
+    a.bind(callee);
+    try a.popInto(ret);
+    try a.jumpIndirect(ret);
+    a.bind(back);
+    try a.copy(n, tmp);
+    try a.jumpIndirect(target);
+    a.bind(join);
+    try a.copy(tmp, result);
+    try a.jump(none);
+    try a.optimize();
+    try testing.expectEqual(0, calls(&a, add_i32));
     try execute(&a, "result", 9);
 }
 

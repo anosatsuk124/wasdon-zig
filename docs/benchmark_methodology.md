@@ -177,8 +177,8 @@ Create the snapshot's parent directory before writing to a file. Supply
 `--suite` accepts `all` (the default), `examples`, and `std-bench`.
 `--filter` is a case-sensitive substring of the benchmark name.
 `--without` uses the same optimization names as `wasdon translate`.
-`--no-opt` turns off the translator's control-flow cleanup pass.
-Individual optimization passes are controlled by `--without`.
+`--without assembly` turns off the post-lowering Udon assembly optimizer.
+The stats command also accepts `--no-opt` for this pass.
 Use `--target-int64-xor-hash` only with a target whose `Int64.GetHashCode`
 contract XORs the two 32-bit words.
 

@@ -1527,9 +1527,9 @@ test "invariant arithmetic follows the lifetime of the outermost immutable opera
         .{ .local_get = 2 }, .{ .global_set = 0 },
     };
     const mod = try simpleModule(arena.allocator(), &.{.i32}, &.{.{ .count = 3, .ty = .i32 }}, &body);
-    var original = try loadWith(mod, null, .{ .loop_invariants = true });
+    var original = try loadWith(mod, null, .{ .loop_invariants = true, .loop_unroll = true });
     defer original.deinit();
-    var optimized = try load(mod, null);
+    var optimized = try loadWith(mod, null, .{ .loop_unroll = true });
     defer optimized.deinit();
     for ([_]*Program{ &original, &optimized }) |p| {
         _ = try p.vm.runEvent("run");
@@ -3083,7 +3083,7 @@ test "unsigned copy webs shift high-bit values at both widths and cross the sign
             .{ .local_get = 0 },  .{ .global_set = 1 },
         });
         for ([_]bool{ false, true }) |off| {
-            var p = try loadWith(mod, null, .{ .unsigned_locals = off });
+            var p = try loadWith(mod, null, .{ .unsigned_locals = off, .loop_unroll = true });
             defer p.deinit();
             const bits: u64 = if (ty == .i32) 0xf0000078 else 0xf000000000000078;
             _ = p.vm.setVar("__G__g0", valueOf(ty, bits));
@@ -3157,6 +3157,32 @@ test "BigMul, signed DivRem and ordered selects agree on negative operands" {
     }
 }
 
+test "unused fused quotient and remainder still trap before a visible store" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    inline for (.{ ValType.i32, ValType.i64 }) |ty| {
+        const mod = try simpleModule(arena.allocator(), &.{ ty, ty, .i32 }, &.{}, &.{
+            .{ .global_get = 0 }, .{ .global_get = 1 }, if (ty == .i32) .i32_div_s else .i64_div_s, .drop,
+            .{ .global_get = 0 }, .{ .global_get = 1 }, if (ty == .i32) .i32_rem_s else .i64_rem_s, .drop,
+            .{ .i32_const = 1 },  .{ .global_set = 2 },
+        });
+        const min: u64 = if (ty == .i32) 1 << 31 else 1 << 63;
+        for ([_]u64{ 0, std.math.maxInt(u64), 1 }) |divisor| {
+            var p = try load(mod, null);
+            defer p.deinit();
+            _ = p.vm.setVar("__G__g0", valueOf(ty, min));
+            _ = p.vm.setVar("__G__g1", valueOf(ty, divisor));
+            if (divisor == 1) {
+                _ = try p.vm.runEvent("run");
+                try testing.expectEqual(Value{ .int32 = 1 }, p.global("__G__g2"));
+            } else {
+                try testing.expectError(error.UdonFault, p.vm.runEvent("run"));
+                try testing.expectEqual(Value{ .int32 = 0 }, p.global("__G__g2"));
+            }
+        }
+    }
+}
+
 test "transitive loop invariants keep a byte address pending and float chains execute in the preheader" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -3201,7 +3227,7 @@ test "multi-caller stack returns preserve caller temporaries while callees share
         .{ .ty = i_i, .body = &compute },
     }, &.{}, null);
     for ([_]bool{ false, true }) |off| {
-        var p = try loadWith(mod, null, .{ .stack_return = off, .shared_temps = off });
+        var p = try loadWith(mod, null, .{ .inlining = true, .stack_return = off, .shared_temps = off });
         defer p.deinit();
         _ = p.vm.setVar("__G__g0", .{ .int32 = 2 });
         _ = try p.vm.runEvent("run");
@@ -3220,17 +3246,20 @@ test "signed byte loads sign extend each possible byte at both widths" {
         .{ .i32_const = 3 }, .{ .i32_load8_s = m }, .{ .global_set = 1 },
         .{ .i32_const = 3 }, .{ .i64_load8_s = m }, .{ .global_set = 2 },
     });
-    var p = try load(mod, null);
-    defer p.deinit();
-    for (0..256) |i| {
-        const byte: u8 = @intCast(i);
-        _ = p.vm.setVar("__G__g0", .{ .int32 = byte });
-        _ = try p.vm.runEvent("run");
-        const expected: i8 = @bitCast(byte);
-        try testing.expectEqual(Value{ .int32 = expected }, p.global("__G__g1"));
-        try testing.expectEqual(Value{ .int64 = expected }, p.global("__G__g2"));
+    for ([_]bool{ false, true }) |without_assembly| {
+        var p = try loadWith(mod, null, .{ .assembly = without_assembly });
+        defer p.deinit();
+        for (0..256) |i| {
+            const byte: u8 = @intCast(i);
+            _ = p.vm.setVar("__G__g0", .{ .int32 = byte });
+            _ = try p.vm.runEvent("run");
+            const expected: i8 = @bitCast(byte);
+            try testing.expectEqual(Value{ .int32 = expected }, p.global("__G__g1"));
+            try testing.expectEqual(Value{ .int64 = expected }, p.global("__G__g2"));
+        }
+        // Both widths can reuse the same shifted byte in the assembly pass.
+        try testing.expectEqual(@as(u64, if (without_assembly) 512 else 256), externCount(&p, "SystemByte.__op_LeftShift__SystemByte_SystemByte__SystemInt32"));
     }
-    try testing.expectEqual(@as(u64, 512), externCount(&p, "SystemByte.__op_LeftShift__SystemByte_SystemByte__SystemInt32"));
 }
 
 test "Boolean tees and selects and masked byte copies preserve their narrow values" {
@@ -3454,7 +3483,7 @@ test "a widened signed invariant feeds an Int64 multiply in the preheader" {
         loop(&.{ .{ .local_get = 0 }, .i64_extend_i32_s, .{ .i64_const = 3 }, .i64_mul, .{ .global_set = 1 }, .{ .local_get = 1 }, .{ .i32_const = 1 }, .i32_sub, .{ .local_tee = 1 }, .{ .br_if = 0 } }),
     });
     for ([_]bool{ false, true }) |off| {
-        var p = try loadWith(mod, null, .{ .loop_invariants = off });
+        var p = try loadWith(mod, null, .{ .loop_invariants = off, .loop_unroll = true });
         defer p.deinit();
         _ = p.vm.setVar("__G__g0", .{ .int32 = -17 });
         _ = try p.vm.runEvent("run");

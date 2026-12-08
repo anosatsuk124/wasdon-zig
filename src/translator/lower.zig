@@ -1704,13 +1704,13 @@ const Lowerer = struct {
 
     fn jumpBack(self: *Lowerer) Error!void {
         switch (self.f.ret) {
-            .indirect => try self.a.jumpIndirect(self.f.ra),
-            .direct => try self.a.jump(self.f.ret_label),
-            .halt => try self.a.jump(udon.asm_.halt),
+            .indirect => try self.a.functionJump(.jump_indirect, self.f.ra),
+            .direct => try self.a.functionJump(.jump, self.f.ret_label),
+            .halt => try self.a.functionJump(.jump, udon.asm_.halt),
             .stack => {
                 const to = try self.t.returnSlot();
                 try self.a.popInto(to);
-                try self.a.jumpIndirect(to);
+                try self.a.functionJump(.jump_indirect, to);
             },
         }
     }
@@ -3141,7 +3141,7 @@ const Lowerer = struct {
         if (self.t.dispatch_expected) |expected|
             try self.a.copy(try self.t.constI32(@intCast(self.t.dispatch_ids[type_index].?)), expected);
         try self.a.copy(try self.t.newRac(back), try self.t.indRa());
-        try self.a.jumpIndirect(target);
+        try self.a.functionJump(.jump_indirect, target);
         self.a.bind(back);
         try self.freeTemp(try self.poolFor("SystemUInt32"), target);
         try self.restoreFrame(frame);

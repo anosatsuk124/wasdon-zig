@@ -183,7 +183,7 @@ on. Three facilities narrow it down:
   `boolean_ops`, `address_cse`, `scalar_addressing`, `induction`,
   `loop_invariants`, `loop_strip_mining`, `loop_paths`, `liveness`,
   `stack_return`, `bool_locals`, `pending_loads`, `memory_copies`,
-  `byte_operators`, `derived`, `masks`, `jump_tables`, `unroll`). The smallest set that makes the fault disappear names the
+  `byte_operators`, `derived`, `masks`, `jump_tables`, `unroll`, `assembly`). The smallest set that makes the fault disappear names the
   code to read.
 - **The store digest.** The emulator keeps a running digest of every write
   to a byte array (`Vm.stores`: count and hash). `run --stop-at-store N`
@@ -250,6 +250,15 @@ alias the destination. For example, copying an integer scratch buffer into
 linear byte memory changes the bytes while preserving the integer in the
 scratch buffer. Unclassified externs discard the block's cached values.
 
+Unsigned scalar operators, widening integer conversions and identity
+conversions use the same value numbering as signed arithmetic. Unsigned
+division and checked changes of signedness keep the first possible trap.
+Unsigned BitConverter reads depend on writes to byte arrays, and UInt32
+and UInt64 array accesses track writes to their respective array types.
+`Math.BigMul` and numeric `Min` and `Max` have a single pure result.
+`Math.DivRem` can trap and writes both the quotient and the reference
+remainder. The optimizer retains the call and invalidates both values.
+
 **Control flow and heap lifetime.** Reachability starts at exported events
 and includes labels whose addresses are used by reachable code or retained
 heap initializers. Direct jumps, return-address constants and address-table
@@ -258,12 +267,17 @@ the unordered case for floating-point comparisons. Liveness connects each
 indirect jump to every symbolic indirect target. An event return can reach
 any exported event, and an opaque extern can re-enter a handler that reads a
 value before assigning it. Module globals, synchronized fields, exports and
-shared runtime state remain observable.
+shared runtime state remain observable. The lowering marks slots from the
+shared temporary pool and the jumps used for guest calls and returns.
+Shared temporary values die at these transfers. A computed branch inside
+a function can still read its incoming temporary values. This distinction
+also applies to functions with several callers that park return addresses
+on the operand stack.
 
 The optimizer computes backward liveness with bitsets of private slots.
 When the three block-by-slot matrices would exceed 24 MiB, a slot read
 before its first assignment in any reachable block is conservatively live
-at every block exit. Both modes retain the local passes. Assembly that
+at every block exit within its lifetime. Both modes retain the local passes. Assembly that
 looks up program variables by name preserves the named heap, including
 slots whose only use is through reflection. Remaining read-only address
 constants for the same byte offset can share a slot, and the optimizer

@@ -176,7 +176,7 @@ pub fn main(init: std.process.Init) !u8 {
         const snapshot: Snapshot = .{
             .suite = config.suite,
             .filter = config.filter,
-            .control_flow_cleanup = config.translation.optimize,
+            .control_flow_cleanup = config.translation.optimizeAssembly(),
             .without = config.translation.disable,
             .target_int64_xor_hash = config.translation.int64_xor_hash,
             .benchmarks = rows.items,
