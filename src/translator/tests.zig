@@ -54,6 +54,15 @@ fn load(mod: wasm.Module, meta: ?wasm.UdonMeta) !Program {
     return loadWith(mod, meta, .{});
 }
 
+/// Exercise an inspected module through the same checker and VM as the
+/// lowering tests.
+pub fn expectRunGlobal(mod: wasm.Module, name: []const u8, expected: Value) !void {
+    var p = try load(mod, null);
+    defer p.deinit();
+    try testing.expect(try p.vm.runEvent("run"));
+    try testing.expectEqual(expected, p.global(name));
+}
+
 fn loadWith(mod: wasm.Module, meta: ?wasm.UdonMeta, disable: translate_.Disable) !Program {
     return loadOptions(mod, meta, .{ .disable = disable });
 }
@@ -1191,6 +1200,79 @@ fn ifElse(result: ?ValType, then_body: []const I, else_body: ?[]const I) I {
     return .{ .if_ = .{ .bt = if (result) |r| .{ .value = r } else .empty, .then_body = then_body, .else_body = else_body } };
 }
 
+test "typed blocks consume their arguments and carry mixed result tuples" {
+    const params = [_]ValType{ .i64, .f32, .f64 };
+    const results = [_]ValType{ .i32, .f64, .i64 };
+    const inputs = [_]I{ .{ .i64_const = -12345678901 }, .{ .f32_const = 3.25 }, .{ .f64_const = -7.5 } };
+    const inputs_expected = [_]Value{ .{ .int64 = -12345678901 }, .{ .single = 3.25 }, .{ .double = -7.5 } };
+    const taken = [_]I{ .{ .i32_const = 13 }, .{ .f64_const = -1.5 }, .{ .i64_const = 1099511627776 } };
+    const other = [_]I{ .{ .i32_const = 7 }, .{ .f64_const = 3.5 }, .{ .i64_const = -71 } };
+    const taken_expected = [_]Value{ .{ .int32 = 13 }, .{ .double = -1.5 }, .{ .int64 = 1099511627776 } };
+    const other_expected = [_]Value{ .{ .int32 = 7 }, .{ .double = 3.5 }, .{ .int64 = -71 } };
+    for (1..4) |n| {
+        for (0..4) |m| {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var body: std.ArrayList(I) = .empty;
+            var inside: std.ArrayList(I) = .empty;
+            try body.append(a, .{ .i32_const = 56 });
+            try body.appendSlice(a, inputs[0..n]);
+            for (0..n) |i| try inside.append(a, .{ .global_set = @intCast(n - 1 - i) });
+            try inside.appendSlice(a, taken[0..m]);
+            try inside.appendSlice(a, &.{ .{ .global_get = 7 }, .{ .br_if = 0 } });
+            try inside.appendNTimes(a, .drop, m);
+            try inside.appendSlice(a, other[0..m]);
+            if (n == 2) try inside.append(a, .{ .br = 0 });
+            try body.append(a, .{ .block = .{ .bt = .{ .type_index = 1 }, .body = inside.items } });
+            for (0..m) |i| try body.append(a, .{ .global_set = @intCast(3 + m - 1 - i) });
+            try body.append(a, .{ .global_set = 6 });
+            var mod = try simpleModule(a, &(params ++ results ++ [_]ValType{ .i32, .i32 }), &.{}, body.items);
+            mod.types_ = &.{ void_type, .{ .params = params[0..n], .results = results[0..m] } };
+            var p = try load(mod, null);
+            defer p.deinit();
+            for ([_]i32{ 0, 1 }) |branch| {
+                _ = p.vm.setVar("__G__g7", .{ .int32 = branch });
+                try testing.expect(try p.vm.runEvent("run"));
+                try testing.expectEqual(Value{ .int32 = 56 }, p.global("__G__g6"));
+                for (inputs_expected[0..n], 0..) |v, i|
+                    try testing.expectEqual(v, p.global(try std.fmt.allocPrint(a, "__G__g{d}", .{i})));
+                const expected = if (branch == 1) taken_expected else other_expected;
+                for (expected[0..m], 3..) |v, i|
+                    try testing.expectEqual(v, p.global(try std.fmt.allocPrint(a, "__G__g{d}", .{i})));
+            }
+        }
+    }
+}
+
+test "both if arms start with the same values and an implicit else forwards its inputs" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const pair: FuncType = .{ .params = &.{ .i32, .i32 }, .results = &.{ .i32, .i32 } };
+    for ([_]bool{ false, true }) |explicit| {
+        var mod = try simpleModule(arena.allocator(), &.{ .i32, .i32, .i32, .i32 }, &.{}, &.{
+            .{ .global_get = 0 }, .{ .global_get = 1 }, .{ .global_get = 2 },
+            .{ .if_ = .{
+                .bt = .{ .type_index = 1 },
+                .then_body = &.{ .{ .i32_const = 99 }, .{ .global_set = 0 }, .i32_sub, .{ .i32_const = 77 }, .{ .br = 0 } },
+                .else_body = if (explicit) &.{ .i32_add, .{ .i32_const = 88 } } else null,
+            } },
+            .{ .global_set = 1 }, .{ .global_set = 3 },
+        });
+        mod.types_ = &.{ void_type, pair };
+        var p = try load(mod, null);
+        defer p.deinit();
+        for ([_]i32{ 1, 0 }) |condition| {
+            _ = p.vm.setVar("__G__g0", .{ .int32 = 31 });
+            _ = p.vm.setVar("__G__g1", .{ .int32 = 5 });
+            _ = p.vm.setVar("__G__g2", .{ .int32 = condition });
+            try testing.expect(try p.vm.runEvent("run"));
+            try testing.expectEqual(Value{ .int32 = if (condition != 0) 26 else if (explicit) 36 else 31 }, p.global("__G__g3"));
+            try testing.expectEqual(Value{ .int32 = if (condition != 0) 77 else if (explicit) 88 else 5 }, p.global("__G__g1"));
+        }
+    }
+}
+
 test "blocks carry values through br, br_if and fall-through" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1728,6 +1810,278 @@ fn callModule(a: std.mem.Allocator, fns: []const Fn, table: []const u32, start: 
 
 const ii_i: FuncType = .{ .params = &.{ .i32, .i32 }, .results = &.{.i32} };
 const i_i: FuncType = .{ .params = &.{.i32}, .results = &.{.i32} };
+
+const optimizationsOff: translate_.Disable = blk: {
+    var d: translate_.Disable = .{};
+    for (std.meta.fields(translate_.Disable)) |field| @field(d, field.name) = true;
+    break :blk d;
+};
+
+test "Fibonacci loop carries three operands through br, br_if and both br_table forms" {
+    const triple = [_]ValType{ .i32, .i32, .i32 };
+    const loop_type: FuncType = .{ .params = &triple, .results = &triple };
+    const outer: FuncType = .{ .params = &.{}, .results = &triple };
+    const branches = [_][]const I{
+        &.{.{ .if_ = .{ .bt = .{ .type_index = 2 }, .then_body = &.{.{ .br = 1 }}, .else_body = null } }},
+        &.{.{ .br_if = 0 }},
+        &.{ .i32_eqz, .{ .br_table = .{ .labels = &.{ 0, 1 }, .default = 1 } } },
+        &.{ .i32_eqz, .{ .br_table = .{ .labels = &.{ 0, 1, 0, 0, 0, 0 }, .default = 1 } } },
+    };
+    for (branches) |branch| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const body = try std.mem.concat(a, I, &.{ &.{.{ .call = 1 }}, branch });
+        var mod = try callModule(a, &.{
+            .{ .ty = void_type, .body = &.{
+                .{ .block = .{ .bt = .{ .type_index = 3 }, .body = &.{
+                    .{ .i32_const = 0 },                                        .{ .i32_const = 1 }, .{ .i32_const = 10 },
+                    .{ .loop = .{ .bt = .{ .type_index = 2 }, .body = body } },
+                } } },
+                .{ .global_set = 2 },
+                .{ .global_set = 1 },
+                .{ .global_set = 0 },
+            } },
+            // (a,b,n) -> (b,a+b,n-1,n-1). No declared locals.
+            .{ .ty = .{ .params = &triple, .results = &.{ .i32, .i32, .i32, .i32 } }, .body = &.{
+                .{ .local_get = 1 }, .{ .local_get = 0 }, .{ .local_get = 1 }, .i32_add,
+                .{ .local_get = 2 }, .{ .i32_const = 1 }, .i32_sub,            .{ .local_get = 2 },
+                .{ .i32_const = 1 }, .i32_sub,
+            } },
+        }, &.{}, null);
+        mod.types_ = try std.mem.concat(a, FuncType, &.{ mod.types_, &.{ loop_type, outer } });
+        for ([_]translate_.Disable{ .{}, optimizationsOff }) |disable| {
+            var p = try loadWith(mod, null, disable);
+            defer p.deinit();
+            try testing.expect(try p.vm.runEvent("run"));
+            try testing.expectEqual(Value{ .int32 = 55 }, p.global("__G__g0"));
+            try testing.expectEqual(Value{ .int32 = 89 }, p.global("__G__g1"));
+            try testing.expectEqual(Value{ .int32 = 0 }, p.global("__G__g2"));
+        }
+    }
+}
+
+test "br_table carries a pair from a loop to its own header or to the function return" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pair = [_]ValType{ .i32, .i32 };
+    var mod = try callModule(a, &.{
+        .{ .ty = void_type, .body = &.{
+            .{ .i32_const = 5 }, .{ .global_set = 3 }, .{ .call = 1 }, .{ .global_set = 1 }, .{ .global_set = 0 },
+        } },
+        .{ .ty = .{ .params = &.{}, .results = &pair }, .body = &.{
+            .{ .i32_const = 7 }, .{ .i32_const = 2 },
+            .{ .loop = .{ .bt = .{ .type_index = 2 }, .body = &.{
+                .{ .i32_const = 3 },                                                  .i32_add,
+                .{ .global_get = 3 },                                                 .{ .i32_const = 1 },
+                .i32_sub,                                                             .{ .global_set = 3 },
+                .{ .global_get = 3 },                                                 .i32_eqz,
+                .{ .br_table = .{ .labels = &.{ 0, 1, 0, 0, 0, 0 }, .default = 1 } },
+            } } },
+            .unreachable_,
+        } },
+    }, &.{}, null);
+    mod.types_ = try std.mem.concat(a, FuncType, &.{ mod.types_, &.{.{ .params = &pair, .results = &.{.i64} }} });
+    for ([_]bool{ true, false }) |chain| {
+        var p = try loadWith(mod, null, .{ .jump_tables = chain });
+        defer p.deinit();
+        try testing.expect(try p.vm.runEvent("run"));
+        try testing.expectEqual(Value{ .int32 = 7 }, p.global("__G__g0"));
+        try testing.expectEqual(Value{ .int32 = 17 }, p.global("__G__g1"));
+    }
+}
+
+test "self tail calls swap overlapping parameters and reinitialize locals at every entry" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const mod = try callModule(arena.allocator(), &.{
+        .{ .ty = void_type, .body = &.{
+            .{ .i32_const = 5001 }, .{ .i32_const = 42 }, .{ .i32_const = 73 }, .{ .call = 1 },
+            .{ .global_set = 1 },   .{ .global_set = 0 },
+        } },
+        .{ .ty = .{ .params = &.{ .i32, .i32, .i32 }, .results = &.{ .i32, .i32 } }, .locals = &.{.{ .ty = .i32, .count = 1 }}, .body = &.{
+            .{ .local_get = 3 }, .{ .global_get = 2 }, .i32_add,            .{ .global_set = 2 },
+            .{ .i32_const = 1 }, .{ .local_set = 3 },  .{ .local_get = 0 },
+            ifElse(null, &.{
+                .{ .local_get = 0 }, .{ .i32_const = 1 }, .i32_sub, .{ .local_get = 2 }, .{ .local_get = 1 }, .{ .return_call = 1 },
+            }, null),
+            .{ .local_get = 1 }, .{ .local_get = 2 },
+        } },
+    }, &.{}, null);
+    for ([_]bool{ false, true }) |disable_stack| {
+        var p = try loadWith(mod, null, .{ .stack_return = disable_stack });
+        defer p.deinit();
+        try testing.expect(try p.vm.runEvent("run"));
+        try testing.expectEqual(Value{ .int32 = 73 }, p.global("__G__g0"));
+        try testing.expectEqual(Value{ .int32 = 42 }, p.global("__G__g1"));
+        try testing.expectEqual(Value{ .int32 = 0 }, p.global("__G__g2"));
+        try testing.expect(p.vm.getVar("__frame_depth") == null);
+    }
+}
+
+test "self tail entry recomputes projections of a changed i64 parameter" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const mod = try callModule(arena.allocator(), &.{
+        .{ .ty = void_type, .body = &.{ .{ .i32_const = 5 }, .{ .i64_const = 0x100000009 }, .{ .call = 1 }, .{ .global_set = 0 } } },
+        .{ .ty = .{ .params = &.{ .i32, .i64 }, .results = &.{.i32} }, .body = &.{
+            .{ .local_get = 0 },
+            ifElse(null, &.{
+                .{ .local_get = 0 },   .{ .i32_const = 1 },           .i32_sub,
+                .{ .local_get = 1 },   .{ .i64_const = 0x100000001 }, .i64_add,
+                .{ .return_call = 1 },
+            }, null),
+            .{ .local_get = 1 },
+            .i32_wrap_i64,
+            block(null, &.{}),
+            .{ .local_get = 1 },
+            .i32_wrap_i64,
+            .i32_add,
+        } },
+    }, &.{}, null);
+    for ([_]translate_.Disable{ .{}, .{ .local_projections = true, .narrowing = true } }) |disable| {
+        var p = try loadWith(mod, null, disable);
+        defer p.deinit();
+        try testing.expect(try p.vm.runEvent("run"));
+        try testing.expectEqual(Value{ .int32 = 28 }, p.global("__G__g0"));
+    }
+}
+
+test "mutual tail calls forward the original call site through direct and indirect dispatch" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]bool{ false, true }) |indirect| {
+        // even -> odd has a constant index, odd -> even a dynamic one.
+        const even_tail: []const I = if (indirect) &.{ .{ .i32_const = 2 }, .{ .return_call_indirect = 1 } } else &.{.{ .return_call = 2 }};
+        const odd_tail: []const I = if (indirect) &.{ .{ .global_get = 3 }, .{ .return_call_indirect = 2 } } else &.{.{ .return_call = 1 }};
+        const subtract: []const I = if (indirect)
+            &.{ .{ .local_get = 0 }, .{ .local_get = 1 }, .{ .i32_const = 3 }, .{ .return_call_indirect = 3 } }
+        else
+            &.{ .{ .local_get = 0 }, .{ .local_get = 1 }, .{ .return_call = 4 } };
+        const dec = [_]I{ .{ .local_get = 0 }, .{ .i32_const = 1 }, .i32_sub };
+        const mod = try callModule(a, &.{
+            .{ .ty = void_type, .body = &.{
+                .{ .i32_const = 5000 }, .{ .call = 1 },      .{ .global_set = 0 },
+                .{ .i32_const = 5000 }, .{ .call = 2 },      .{ .global_set = 1 },
+                .{ .i32_const = 16 },   .{ .i32_const = 3 }, .{ .call = 3 },
+                .{ .global_set = 2 },
+            } },
+            .{ .ty = i_i, .body = &.{
+                .{ .local_get = 0 }, ifElse(null, try std.mem.concat(a, I, &.{ &dec, even_tail }), null), .{ .i32_const = 1 },
+            } },
+            .{ .ty = i_i, .body = &.{
+                .{ .local_get = 0 }, ifElse(null, try std.mem.concat(a, I, &.{ &dec, odd_tail }), null), .{ .i32_const = 0 },
+            } },
+            .{ .ty = ii_i, .body = subtract },
+            .{ .ty = ii_i, .body = &.{ .{ .local_get = 0 }, .{ .local_get = 1 }, .i32_sub } },
+        }, if (indirect) &.{ 1, 2, 4 } else &.{}, null);
+        for ([_]translate_.Disable{ .{}, .{ .direct_table_calls = true }, optimizationsOff }) |disable| {
+            var p = try loadWith(mod, null, disable);
+            defer p.deinit();
+            _ = p.vm.setVar("__G__g3", .{ .int32 = 1 });
+            try testing.expect(try p.vm.runEvent("run"));
+            try testing.expectEqual(Value{ .int32 = 1 }, p.global("__G__g0"));
+            try testing.expectEqual(Value{ .int32 = 0 }, p.global("__G__g1"));
+            try testing.expectEqual(Value{ .int32 = 13 }, p.global("__G__g2"));
+            try testing.expect(p.vm.getVar("__frame_depth") == null);
+            if (indirect) for ([_]i32{ 0, 3 }, 0..) |bad, i| {
+                _ = p.vm.setVar("__G__g3", .{ .int32 = bad });
+                _ = p.vm.setVar("__G__g0", .{ .int32 = -1 });
+                try testing.expect(try p.vm.runEvent("run"));
+                try testing.expectEqual(Value{ .int32 = -1 }, p.global("__G__g0"));
+                try testing.expectEqual(i + 1, p.vm.logs.items.len);
+                try testing.expectEqual(udon.vm.LogLevel.err, p.vm.logs.items[i].level);
+                try testing.expectEqualStrings("wasdon: WebAssembly trap (unreachable executed or invalid function reference)", p.vm.logs.items[i].text);
+            };
+        }
+    }
+}
+
+test "a normal call in a tail-call cycle saves live locals and block operands" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mod = try callModule(a, &.{
+        .{ .ty = void_type, .body = &.{ .{ .i32_const = 8 }, .{ .call = 1 }, .{ .global_set = 0 } } },
+        .{ .ty = i_i, .locals = &.{.{ .ty = .i32, .count = 1 }}, .body = &.{
+            .{ .local_get = 0 }, .i32_eqz,            ifElse(null, &.{ .{ .i32_const = 3 }, .return_ }, null),
+            .{ .local_get = 0 }, .{ .i32_const = 2 }, .i32_mul,
+            .{ .local_set = 1 }, .{ .local_get = 0 }, .{ .i32_const = 7 },
+            .i32_add,            .{ .local_get = 0 }, .{ .i32_const = 1 },
+            .i32_sub,
+            .{ .loop = .{ .bt = .{ .type_index = 3 }, .body = &.{
+                .{ .block = .{ .bt = .{ .type_index = 3 }, .body = &.{ .{ .call = 2 }, .i32_add } } },
+            } } },
+            .{ .local_get = 1 }, .i32_add,
+        } },
+        .{ .ty = i_i, .body = &.{ .{ .local_get = 0 }, .{ .return_call = 1 } } },
+    }, &.{}, null);
+    mod.types_ = try std.mem.concat(a, FuncType, &.{ mod.types_, &.{ii_i} });
+    var p = try load(mod, .{ .version = 1, .options = .{ .call_stack_size = 8 } });
+    defer p.deinit();
+    try testing.expect(try p.vm.runEvent("run"));
+    try testing.expectEqual(Value{ .int32 = 167 }, p.global("__G__g0"));
+    try testing.expectEqual(Value{ .int32 = 0 }, p.global("__frame_depth"));
+}
+
+test "tail calls to WASI shims and host externs return to the original caller" {
+    const mod: wasm.Module = .{
+        .types_ = &.{ void_type, i_i },
+        .imports = &.{
+            .{ .module = "wasi_snapshot_preview1", .name = "fd_close", .desc = .{ .func = 1 } },
+            .{ .module = "env", .name = "SystemMath.__Abs__SystemInt32__SystemInt32", .desc = .{ .func = 1 } },
+        },
+        .funcs = &.{ 0, 1, 1, 0, 1 },
+        .tables = &.{.{ .elem = .funcref, .limits = .{ .min = 1, .max = null } }},
+        .elements = &.{.{ .table_index = 0, .offset = &.{.{ .i32_const = 0 }}, .init = &.{1} }},
+        .codes = &.{
+            .{ .locals = &.{}, .body = &.{.{ .return_call = 5 }} },
+            .{ .locals = &.{}, .body = &.{ .{ .local_get = 0 }, .{ .return_call = 0 } } },
+            .{ .locals = &.{}, .body = &.{ .{ .atomic = .{ .op = 3 } }, .{ .local_get = 0 }, .{ .return_call = 1 } } },
+            .{ .locals = &.{}, .body = &.{
+                .{ .i32_const = 2 },   .{ .call = 3 }, .{ .global_set = 0 },
+                .{ .i32_const = -91 }, .{ .call = 4 }, .{ .i32_const = -7 },
+                .{ .call = 6 },        .i32_add,       .{ .global_set = 1 },
+            } },
+            .{ .locals = &.{}, .body = &.{ .{ .local_get = 0 }, .{ .global_get = 0 }, .{ .return_call_indirect = 1 } } },
+        },
+        .globals = &.{
+            .{ .ty = .{ .valtype = .i32, .mut = .mutable }, .init = &.{.{ .i32_const = -1 }} },
+            .{ .ty = .{ .valtype = .i32, .mut = .mutable }, .init = &.{.{ .i32_const = -1 }} },
+        },
+        .exports = &.{ .{ .name = "run", .desc = .{ .func = 2 } }, .{ .name = "wasi", .desc = .{ .global = 0 } }, .{ .name = "host", .desc = .{ .global = 1 } } },
+    };
+    var p = try load(mod, null);
+    defer p.deinit();
+    try testing.expect(try p.vm.runEvent("run"));
+    try testing.expectEqual(Value{ .int32 = 0 }, p.global("__G__wasi"));
+    try testing.expectEqual(Value{ .int32 = 98 }, p.global("__G__host"));
+}
+
+test "multi-value tail returns preserve overlapping return registers on every branch" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const pair: FuncType = .{ .params = &.{}, .results = &.{ .i32, .i32 } };
+    const mod = try callModule(arena.allocator(), &.{
+        .{ .ty = void_type, .body = &.{ .{ .call = 1 }, .{ .global_set = 1 }, .{ .global_set = 0 } } },
+        .{ .ty = pair, .body = &.{.{ .return_call = 2 }} },
+        .{ .ty = pair, .body = &.{
+            .{ .i32_const = 17 }, .{ .call = 3 }, .drop, .{ .global_get = 3 }, .{ .br_if = 0 },
+            .{ .i32_const = 11 }, .i32_add,
+        } },
+        .{ .ty = pair, .body = &.{ .{ .i32_const = 31 }, .{ .i32_const = 2 } } },
+    }, &.{}, null);
+    var p = try load(mod, null);
+    defer p.deinit();
+    for ([_]i32{ 0, 1 }) |branch| {
+        _ = p.vm.setVar("__G__g3", .{ .int32 = branch });
+        try testing.expect(try p.vm.runEvent("run"));
+        try testing.expectEqual(Value{ .int32 = 17 }, p.global("__G__g0"));
+        try testing.expectEqual(Value{ .int32 = if (branch == 0) 42 else 31 }, p.global("__G__g1"));
+    }
+}
 
 test "direct calls, argument order, results, and the start function" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

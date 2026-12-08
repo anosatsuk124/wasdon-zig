@@ -37,7 +37,8 @@ for which that is not true.
 
 **Unreachable functions get no frame and no code.** Reachability starts at
 the functions bound to Udon events and the WASM start function and follows
-direct calls and, for `call_indirect`, every table entry of the called type.
+direct calls (including `return_call`) and, for both indirect call
+instructions, every table entry of the called type.
 
 **Locals are zero-initialized only when needed.** WASM zeroes declared
 locals on every call; slots keep their previous value. A single pass finds
@@ -99,8 +100,8 @@ inputs across host calls. `--without shared_temps` uses private pools.
 | Mode | When | Callee returns with | Caller sets up |
 |---|---|---|---|
 | `halt` | only Udon events call the function | `JUMP, 0xFFFFFFFC` | nothing |
-| `direct` | exactly one call site, not in the function table | `JUMP` to the label after that call site | nothing |
-| `stack` | a non-table function needs a dynamic return address | `PUSH, __return_to; COPY; JUMP_INDIRECT, __return_to` | `PUSH` a return-address constant and leave it there |
+| `direct` | exactly one ordinary call site and no event, table or cross-function tail entry | `JUMP` to the label after that call site | nothing |
+| `stack` | a function that needs a dynamic continuation and whose only tail transfers are direct self calls or inline host calls, with no table or cross-function tail entry | `PUSH, __return_to; COPY; JUMP_INDIRECT, __return_to` | `PUSH` a return-address constant and leave it there |
 | `indirect` | everything else | `JUMP_INDIRECT, __{fn}_RA__` | `COPY` a return-address constant into `__{fn}_RA__` |
 
 In `stack` mode the return address lives on the Udon VM's own stack — the
@@ -173,6 +174,37 @@ Its callers track the slot across intervening calls using the same rules.
 The table, trampolines and shared slots are only emitted if some reachable
 function performs an indirect call.
 
+### Tail calls
+
+`return_call` and `return_call_indirect` transfer control to a callee
+whose result types match the current function's results. The callee
+writes directly to the same result registers. Nothing resumes in the
+function that made the tail call.
+
+- A direct self tail call snapshots arguments that still read parameter
+  slots, writes the new parameters, and jumps to the function entry.
+  Entry runs the usual local zero-initialization. The continuation stays
+  where the original caller put it.
+- A cross-function tail target uses a heap return-address slot. The
+  caller copies its continuation there and jumps. A caller in `halt`
+  mode supplies `__ra_halt`, one in `direct` mode supplies the address
+  of its return label, and one in `indirect` mode supplies its RA slot.
+  A function that must forward a dynamic continuation uses `indirect`
+  mode. This keeps the value in the heap, where `COPY` can read it.
+- An indirect tail call writes the continuation to `__ind_RA` and uses
+  the same table lookup, signature check and trampoline as an ordinary
+  indirect call. A private constant table slot can become a direct tail
+  call. A table entry naming a host import uses a Wasm wrapper that
+  tail-calls that import.
+- A direct tail call to a host import invokes its usual binding and
+  immediately returns its results. WASI shims use the same convention as
+  other Wasm functions.
+
+Tail transfers add zero saved frames and zero parked VM return addresses.
+The call graph includes tail edges when testing re-entry. For example, if
+`A` calls `B` and `B` tail-calls `A`, the ordinary call saves `A`'s
+live slots. Repeating only tail calls uses constant stack space.
+
 ## 5. Control flow
 
 | WASM | Udon |
@@ -188,6 +220,28 @@ function performs an indirect call.
 | `unreachable` | `JUMP` to the trap routine (logs an error, ends the event) |
 
 Code after an unconditional branch is not lowered.
+
+**Typed block parameters and results.** A block type index names the
+function signature for a `block`, `loop` or `if`. Its parameters are
+the top operands at entry, above the enclosing stack prefix. Each value
+retains its numeric type and position in the tuple.
+
+- A block or if label receives the result tuple from a branch or from
+  fall-through. For an `if`, the condition sits above the inputs and is
+  consumed first. Both arms start with the same captured arguments.
+  Omitting `else` requires identical parameter and result types and
+  forwards the inputs on the false path.
+- A loop label receives its **parameters** on the initial entry and on
+  every backedge. Its fall-through path produces its **results**, which
+  may have a different arity and different types. Header slots are
+  reserved for the loop. At the header the body takes its own operand
+  copies, so writing a tuple for the next iteration can safely permute
+  the previous values. Live operands survive ordinary re-entrant calls
+  through the same frame mechanism as other temporaries.
+- Every target of a `br_table` receives the same ordered tuple. Both
+  dispatch forms prepare each distinct destination before branching.
+  Loop optimizations that assume an empty signature apply only to loops
+  with the empty block type.
 
 **Comparisons stay Boolean.** A comparison produces a `SystemBoolean`
 *condition* entry. `if`, `br_if` and `select` consume it directly; `i32.eqz`
@@ -283,7 +337,7 @@ a call-graph cycle when recursion saving is enabled, reuses scratch bitsets,
 and caches monotone loop-header lower bounds so deeply nested state-machine
 loops converge cleanly.
 
-With `options.recursion = "stack"` (the default), a call from function *f*
+With `options.recursion = "stack"` (the default), an ordinary call from function *f*
 to a function in *f*'s own component **saves *f*'s frame around the call**:
 
 ```
@@ -331,9 +385,7 @@ restores independent spills.
   pushes a reference, not a copy, so a local read before the call and
   consumed after it is in use across the call even though no instruction
   after the call names it;
-- `__{fn}_RA__`, if the function returns through it — only recursive
-  functions in the function table do; the others use `stack` mode (§4) and
-  have no such slot.
+- `__{fn}_RA__` when the function uses `indirect` mode (§4).
 
 Join slots of enclosing blocks and the lowering's scratch slots are never
 live across a call and are not saved. For the textbook
@@ -483,9 +535,7 @@ must not reach a function that is active in the outer one.
 
 ## 8. Limits
 
-- Multi-value blocks with parameters are not supported; multiple function
-  results are.
-- `call_indirect` does not check signatures.
+- Indirect calls use table index 0 and check the structural function signature.
 - Element segments must have constant offsets; passive and declarative
   element segments are ignored.
 - `br_table` with fewer than five non-default cases is a linear chain of

@@ -214,7 +214,8 @@ each program, beyond the stock asset's 512 slots.
 - [x] Core 1 parsing and numeric operations on `i32`, `i64`, `f32`, `f64`, including unsigned
       operations, rotates, bit counts, conversions, sign extension and non-trapping float-to-int.
       [Numeric lowering](docs/spec_numeric_conversion.md)
-- [x] Structured control flow, direct and indirect calls, recursion and module start functions.
+- [x] Multi-value parameters and results for blocks, loops and ifs. Direct and indirect calls,
+      recursion, constant-space tail calls (`return_call` and `return_call_indirect`) and module start functions.
       [Calls and returns](docs/spec_call_return_conversion.md)
 - [x] All load/store widths and alignments, memory growth, bulk copy/fill and passive data segments.
       Shared memory and atomic instructions lower to single-threaded execution.
@@ -227,8 +228,7 @@ each program, beyond the stock asset's 512 slots.
       redirected to Unity's console. [WASI calls and limits](docs/spec_wasi_preview_1.md)
 - [x] Assembly checker, VM emulator, Unity editor integration and ready-made example assets.
       [VM behaviour](docs/udon_vm.md) · [Unity examples](unity/Wasdon/README.md#examples)
-- [ ] Multi-value block parameters, reference-typed values and table operations beyond the
-      `call_indirect` encoding, SIMD, multiple threads, tail calls, exceptions and memory64.
+- [ ] Reference-typed values and table manipulation, SIMD, multiple threads, exceptions and memory64.
       [Target features](docs/producer_guide.md#1-target-features)
 
 </details>

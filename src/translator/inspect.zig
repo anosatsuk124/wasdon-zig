@@ -75,7 +75,7 @@ pub const Census = struct {
 
     /// Nothing in the module is beyond the translator.
     pub fn translatable(c: *const Census) bool {
-        return c.multi_value_blocks == 0 and c.unknown_imports.items.len == 0;
+        return c.unknown_imports.items.len == 0;
     }
 };
 
@@ -180,8 +180,8 @@ fn walk(c: *Census, mod: wasm.Module, body: []const Instruction, depth: u32) voi
                 walk(c, mod, b.then_body, depth + 1);
                 if (b.else_body) |e| walk(c, mod, e, depth + 1);
             },
-            .call => c.calls += 1,
-            .call_indirect => c.indirect_calls += 1,
+            .call, .return_call => c.calls += 1,
+            .call_indirect, .return_call_indirect => c.indirect_calls += 1,
             .memory_init => c.memory_init += 1,
             .data_drop => c.data_drop += 1,
             .atomic => |a| c.atomics[@intFromEnum(a.kind().?)] += 1,
@@ -342,18 +342,13 @@ pub fn report(c: *const Census, w: *std.Io.Writer) !void {
         try w.writeAll("\n");
     }
 
+    if (c.multi_value_blocks != 0)
+        try w.print("multi-value blocks   {d}\n", .{c.multi_value_blocks});
     try w.writeAll("\nNot supported by the translator:\n");
-    var any = false;
-    if (c.multi_value_blocks != 0) {
-        any = true;
-        try w.print("  - {d} blocks with parameters or several results (multi-value)\n", .{c.multi_value_blocks});
-    }
     if (c.unknown_imports.items.len != 0) {
-        any = true;
         try w.print("  - {d} imports that are neither Udon externs nor bound by __udon_meta:\n", .{c.unknown_imports.items.len});
         for (c.unknown_imports.items) |name| try w.print("      {s}\n", .{name});
-    }
-    if (!any) try w.writeAll("  nothing\n");
+    } else try w.writeAll("  nothing\n");
 }
 
 test "the complete import listing includes recognized, wasdon.v1, and non-function imports" {
@@ -420,6 +415,36 @@ test "census of a module with nothing unusual" {
     try std.testing.expectEqual(@as(u64, 1), c.memory_accesses);
     try std.testing.expectEqual(@as(u32, 2), c.max_block_depth);
     try std.testing.expectEqual(@as(usize, 1), c.event_candidates);
+}
+
+test "typed blocks and both tail call forms are translatable" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const mod: wasm.Module = .{
+        .types_ = &.{
+            .{ .params = &.{}, .results = &.{} },
+            .{ .params = &.{.i32}, .results = &.{.i32} },
+            .{ .params = &.{.i32}, .results = &.{} },
+        },
+        .funcs = &.{ 0, 2, 0 },
+        .codes = &.{
+            .{ .locals = &.{}, .body = &.{
+                .{ .i32_const = 4 }, .{ .block = .{ .bt = .{ .type_index = 1 }, .body = &.{} } }, .{ .return_call = 1 },
+            } },
+            .{ .locals = &.{}, .body = &.{ .{ .i32_const = 0 }, .{ .return_call_indirect = 0 } } },
+            .{ .locals = &.{}, .body = &.{ .{ .i32_const = 37 }, .{ .global_set = 0 } } },
+        },
+        .tables = &.{.{ .elem = .funcref, .limits = .{ .min = 1, .max = null } }},
+        .elements = &.{.{ .table_index = 0, .offset = &.{.{ .i32_const = 0 }}, .init = &.{2} }},
+        .globals = &.{.{ .ty = .{ .valtype = .i32, .mut = .mutable }, .init = &.{.{ .i32_const = 0 }} }},
+        .exports = &.{ .{ .name = "run", .desc = .{ .func = 0 } }, .{ .name = "value", .desc = .{ .global = 0 } } },
+    };
+    const c = try census(arena.allocator(), mod, null);
+    try std.testing.expect(c.translatable());
+    try std.testing.expectEqual(@as(u64, 1), c.multi_value_blocks);
+    try std.testing.expectEqual(@as(u64, 1), c.calls);
+    try std.testing.expectEqual(@as(u64, 1), c.indirect_calls);
+    try @import("tests.zig").expectRunGlobal(mod, "__G__value", .{ .int32 = 37 });
 }
 
 test "census names what a threaded module needs" {

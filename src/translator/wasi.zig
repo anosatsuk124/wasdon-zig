@@ -676,7 +676,10 @@ fn typeIndex(arena: std.mem.Allocator, types: *std.ArrayList(FuncType), params: 
 fn collect(body: []const I, needed: *std.EnumSet(Dep)) void {
     wasm.instruction.forEach(body, needed, struct {
         fn visit(deps_called: *std.EnumSet(Dep), ins: I) void {
-            if (ins == .call and ins.call >= dep_base) deps_called.insert(@enumFromInt(ins.call - dep_base));
+            switch (ins) {
+                .call, .return_call => |f| if (f >= dep_base) deps_called.insert(@enumFromInt(f - dep_base)),
+                else => {},
+            }
         }
     }.visit);
 }

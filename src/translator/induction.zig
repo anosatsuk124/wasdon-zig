@@ -110,6 +110,7 @@ fn independent(body: []const I, cursor: u32, count: u32, depth: u32) bool {
         .local_get => |l| if (l == count) return false,
         .local_set, .local_tee => |l| if (l == count or l == cursor) return false,
         .loop, .br_table => return false,
+        .return_, .return_call, .return_call_indirect, .unreachable_ => return true,
         .br, .br_if => |d| if (d >= depth) return false,
         .block => |b| if (!independent(b.body, cursor, count, depth + 1)) return false,
         .if_ => |b| {

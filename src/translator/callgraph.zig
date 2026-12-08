@@ -115,13 +115,19 @@ const Builder = struct {
     fn collect(self: *Builder, body: []const Instruction) !void {
         for (body) |ins| switch (ins) {
             .unreachable_, .return_, .br, .br_table => break,
-            .call => |f| try self.direct_edges.append(self.gpa, f),
-            .call_indirect => |t| if (t < self.canonical_type.len) {
-                const sig = self.canonical_type[t];
-                if (self.sig_has_funcs[sig] and self.seen_sig_gen[sig] != self.gen) {
-                    self.seen_sig_gen[sig] = self.gen;
-                    try self.indirect_sigs.append(self.gpa, sig);
+            .call, .return_call => |f| {
+                try self.direct_edges.append(self.gpa, f);
+                if (ins == .return_call) break;
+            },
+            .call_indirect, .return_call_indirect => |t| {
+                if (t < self.canonical_type.len) {
+                    const sig = self.canonical_type[t];
+                    if (self.sig_has_funcs[sig] and self.seen_sig_gen[sig] != self.gen) {
+                        self.seen_sig_gen[sig] = self.gen;
+                        try self.indirect_sigs.append(self.gpa, sig);
+                    }
                 }
+                if (ins == .return_call_indirect) break;
             },
             .block, .loop => |b| try self.collect(b.body),
             .if_ => |b| {
@@ -316,6 +322,8 @@ pub fn analyze(gpa: std.mem.Allocator, mod: wasm.Module, num_imported: u32, tabl
                     if (top.pos < direct_first[v + 1]) {
                         next_neighbor = direct_edges[top.pos];
                         top.pos += 1;
+                        // Reachability diagnoses invalid function indices.
+                        if (next_neighbor.? >= n) continue;
                     } else {
                         top.phase = 1;
                         top.pos = indirect_first[v];
@@ -399,7 +407,7 @@ pub fn directTableCalls(a: std.mem.Allocator, mod: wasm.Module, slots: []const ?
                         b.then_body = yes;
                         b.else_body = no;
                     },
-                    .call_indirect => |sig| {
+                    .call_indirect, .return_call_indirect => |sig| {
                         if (i == 0 or instructions[i - 1] != .i32_const or sig >= m.types_.len) continue;
                         const index: u32 = @bitCast(instructions[i - 1].i32_const);
                         if (index >= table.len) continue;
@@ -407,7 +415,7 @@ pub fn directTableCalls(a: std.mem.Allocator, mod: wasm.Module, slots: []const ?
                         if (f < n or !sameFuncType(m.types_[sig], m.types_[m.funcs[f - n]])) continue;
                         if (copy == null) copy = try alloc.dupe(Instruction, instructions);
                         copy.?[i - 1] = .nop;
-                        op = .{ .call = f };
+                        op = if (ins == .return_call_indirect) .{ .return_call = f } else .{ .call = f };
                     },
                     else => continue,
                 }

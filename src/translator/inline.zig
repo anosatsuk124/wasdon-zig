@@ -81,6 +81,15 @@ const Clone = struct {
     }
 };
 
+// An inlined tail transfer would return from the enclosing caller.
+fn hasTailTransfer(body: []const I) bool {
+    return wasm.instruction.any(body, {}, struct {
+        fn visit(_: void, op: I) bool {
+            return op == .return_call or op == .return_call_indirect;
+        }
+    }.visit);
+}
+
 const Inliner = struct {
     t: *tr.Translator,
     codes: []Code,
@@ -104,10 +113,11 @@ const Inliner = struct {
         const single = f.direct_callers == 1 and !f.in_table and f.event_uses == 0 and p.t.mod.start != g;
         const size = p.sizes[def];
         const n = ast.localCount(code, f.ty.params.len);
+        if (size > 512 or hasTailTransfer(code.body)) return false;
         if (n > 512 or n >= std.math.maxInt(u32) - p.next) return false;
         const cost = 1 + size + 2 * n - f.ty.params.len;
         if (single) {
-            if (size > 512 or cost > 1024) return false;
+            if (cost > 1024) return false;
         } else {
             const cap: usize = if (site.in_loop) 80 else 40;
             if (size > cap or cost > p.caller_budget or cost > p.module_budget.*) return false;
@@ -170,7 +180,7 @@ pub fn peelRecursion(t: *tr.Translator, codes: []Code, tail_converted: []const b
         const f = t.funcs[index];
         if (converted or !f.reachable or f.event_uses != 0 or !t.cg.recursive[index] or members[t.cg.scc[index]] != 1 or f.ty.results.len > 1) continue;
         const size = peelCost(code.body);
-        if (size > 40) continue;
+        if (size > 40 or hasTailTransfer(code.body)) continue;
         const sites = std.mem.count(u32, t.cg.directCallees(@intCast(index)), &.{@intCast(index)});
         if (sites == 0 or size + sites * (size + f.ty.params.len) > 140) continue;
         const n = ast.localCount(code.*, f.ty.params.len);

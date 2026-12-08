@@ -183,9 +183,8 @@ shell. The way forward, in increasing order of doubt:
   in VRChat).
 
 The other port, [tombl/linux](https://github.com/tombl/linux) (Linux
-6.1.132, clang 19), does not get this far: its module uses exception
-handling, reference types, multi-value and SIMD, which the parser does not
-read.
+6.1.132, clang 19), also uses multi-value. Its exception handling,
+reference types and SIMD still prevent translation.
 
 The shape that does fit the VM is the other way round — a small
 interpreter or emulator written for it, stepping a bounded amount of work

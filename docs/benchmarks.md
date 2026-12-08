@@ -1708,6 +1708,25 @@ The tables give baseline → combined counts for each workload.
 | `bench-wasi-rs` | 561,915 → 536,294 | 94,575 → 92,874 | 1,198,871 → 1,159,284 | 553,648 → 497,124 | 3,306 → 2,341 |
 | `rhai-bench-rs` | 651,958,367 → 604,902,198 | 118,927,412 → 108,495,550 | 1,611,670,382 → 1,503,785,105 | 10,319,992 → 9,500,648 | 68,128 → 44,834 |
 
+## Direct mutual tail calls
+
+The `run` event calls `even(512)` and logs the result, 1, through
+`UnityEngineDebug.__Log__SystemObject__SystemVoid`. Each of `even` and
+`odd` tests its single `i32` parameter with `i32.eqz`, returns its base
+case inside the `if`, then subtracts one and calls the other function.
+The two versions differ only in that final instruction. Counts include
+initialization and logging for one event in the strict emulator.
+
+| Final instruction | Udon code bytes | Heap slots | Executed instructions | Executed externs |
+|---|---:|---:|---:|---:|
+| `call` followed by function end | 408 | 17 | 6,685 | 1,027 |
+| `return_call` | 412 | 17 | 6,941 | 1,027 |
+
+The ordinary calls park return addresses on the VM stack. The explicit
+tail calls forward one continuation across all 512 transfers, keeping
+stack use constant. They execute 256 more instructions in this scenario
+and make the same number of extern calls.
+
 ## How the numbers are produced
 
 ```sh

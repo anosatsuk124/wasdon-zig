@@ -95,7 +95,7 @@ fn loopWeight(body: []const I) i64 {
     // A loop that starts by testing an exit can skip its useful work.
     // A body that updates state first pays for at least one iteration.
     for (body) |op| switch (op) {
-        .br, .br_if, .br_table, .block, .loop, .if_, .return_, .unreachable_ => return 2,
+        .br, .br_if, .br_table, .block, .loop, .if_, .return_, .return_call, .return_call_indirect, .unreachable_ => return 2,
         .local_set, .local_tee, .global_set, .call, .call_indirect, .memory_copy, .memory_fill, .i32_store, .i64_store, .i32_store8, .i64_store8, .i32_store16, .i64_store16, .i64_store32, .f32_store, .f64_store => return 8,
         else => {},
     };
@@ -125,12 +125,13 @@ fn Walk(comptime P: type) type {
             if (d < m.labels.items.len) try m.carry(m.labels.items[m.labels.items.len - 1 - d], s, w);
         }
 
-        fn scan(m: *Self, body: []const I, results: []V, w: i64, loop: bool) tr.Error!void {
+        fn scan(m: *Self, body: []const I, inputs: []const V, results: []V, w: i64, loop: bool) tr.Error!void {
             const a = m.t.gpa;
             try m.labels.append(a, if (loop) &.{} else results);
             defer _ = m.labels.pop();
             var s: Stack = .empty;
             defer s.deinit(a);
+            try s.appendSlice(a, inputs);
             const p = m.pass;
             for (body) |*site| {
                 const op = site.*;
@@ -165,30 +166,40 @@ fn Walk(comptime P: type) type {
                             .value => 1,
                             .type_index => |i| if (i < m.t.mod.types_.len) m.t.mod.types_[i].results.len else return error.Invalid,
                         };
+                        if (op == .if_) _ = pop(&s);
+                        const nparams = if (bt == .type_index) m.t.mod.types_[bt.type_index].params.len else 0;
+                        const params = try a.alloc(V, nparams);
+                        defer a.free(params);
+                        for (0..nparams) |i| {
+                            const input = pop(&s);
+                            // A backedge may supply a different value, including an opaque handle.
+                            params[nparams - 1 - i] = if (op != .loop) input else if (P == HandleFlow) true else P.unknown;
+                        }
                         const outs = try a.alloc(V, n);
                         defer a.free(outs);
                         @memset(outs, P.unknown);
                         switch (op) {
                             .if_ => |b| {
-                                _ = pop(&s);
-                                try m.scan(b.then_body, outs, w, false);
-                                if (b.else_body) |e| try m.scan(e, outs, w, false);
+                                try m.scan(b.then_body, params, outs, w, false);
+                                try m.scan(b.else_body orelse &.{}, params, outs, w, false);
                             },
-                            .block => |b| try m.scan(b.body, outs, w, false),
+                            .block => |b| try m.scan(b.body, params, outs, w, false),
                             .loop => |b| {
                                 if (P == Model) try p.enterLoop(b.body, w);
                                 defer {
                                     if (P == Model) _ = p.loops.pop();
                                 }
-                                try m.scan(b.body, outs, @min(w * loopWeight(b.body), m.max_weight), true);
+                                try m.scan(b.body, params, outs, @min(w * loopWeight(b.body), m.max_weight), true);
                             },
                             else => unreachable,
                         }
                         try s.appendSlice(a, outs);
                         continue;
                     },
-                    .call, .call_indirect => |i| {
-                        const ty = if (op == .call) blk: {
+                    .call, .call_indirect, .return_call, .return_call_indirect => |i| {
+                        const direct = op == .call or op == .return_call;
+                        const call: I = if (direct) .{ .call = i } else .{ .call_indirect = i };
+                        const ty = if (direct) blk: {
                             if (i >= m.t.funcs.len) return error.Invalid;
                             break :blk m.t.funcs[i].ty;
                         } else blk: {
@@ -201,9 +212,13 @@ fn Walk(comptime P: type) type {
                         if (s.items.len < ty.params.len) try s.appendNTimes(a, P.unknown, ty.params.len - s.items.len);
                         const below = s.items.len - ty.params.len;
                         const args = s.items[below..];
-                        try p.arguments(op, args, w);
+                        try p.arguments(call, args, w);
                         s.shrinkRetainingCapacity(below);
-                        for (ty.results, 0..) |_, k| try s.append(a, p.result(op, k));
+                        for (ty.results, 0..) |_, k| try s.append(a, p.result(call, k));
+                        if (op == .return_call or op == .return_call_indirect) {
+                            try m.carry(m.labels.items[0], &s, w);
+                            return;
+                        }
                         continue;
                     },
                     .drop => {
@@ -353,7 +368,7 @@ fn handleLocals(t: *tr.Translator) tr.Error!?Handles {
             p.index = i;
             const outs = try flags(t.gpa, f.ty.results.len);
             defer t.gpa.free(outs);
-            try walk.scan(code.body, outs, 1, false);
+            try walk.scan(code.body, &.{}, outs, 1, false);
             for (outs, returns[i]) |v, *dst| p.mark(dst, v);
         }
     }
@@ -600,7 +615,7 @@ const Model = struct {
 // components are independent roots because their trip counts are unknown.
 fn countCalls(t: *tr.Translator, body: []const I, w: i64, weights: []i64) void {
     for (body) |op| switch (op) {
-        .call => |i| if (i < t.funcs.len and !t.cg.recursive[i]) {
+        .call, .return_call => |i| if (i < t.funcs.len and !t.cg.recursive[i]) {
             weights[i] = @min(4096, weights[i] + w);
         },
         .loop => |b| countCalls(t, b.body, @min(4096, w * loopWeight(b.body)), weights),
@@ -640,7 +655,7 @@ pub fn select(t: *tr.Translator) tr.Error!void {
             const private = k >= f.ty.params.len or (!f.in_table and f.event_uses == 0);
             v.* = private and (ty == .i32 or ty == .i64) and !f.bool_locals[k] and !f.byte_locals[k] and !(handles != null and handles.?.locals[i][k]);
         }
-        if (!f.in_table and f.event_uses == 0 and f.ty.results.len == 1 and
+        if (!f.tail_target and !f.forwards_ra and !f.in_table and f.event_uses == 0 and f.ty.results.len == 1 and
             (f.ty.results[0] == .i32 or f.ty.results[0] == .i64) and !(handles != null and handles.?.results[i][0]))
         {
             m.returns[i] = .{ .node = m.nodes.items.len };
@@ -676,7 +691,7 @@ pub fn select(t: *tr.Translator) tr.Error!void {
         const results = try a.alloc(Model.Value, f.ty.results.len);
         @memset(results, .{});
         if (results.len == 1) results[0] = m.returns[i];
-        try walk.scan(body, results, w, false);
+        try walk.scan(body, &.{}, results, w, false);
         ops[i].end = m.nodes.items.len;
     }
     if (!domains) return;

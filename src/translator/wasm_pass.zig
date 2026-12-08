@@ -126,15 +126,15 @@ pub fn stepAt(s: []const I) ?Step {
 /// primary IV rebasing requires all such paths to reach the equality latch.
 pub fn copyable(body: []const I, depth: u32, exits: enum { closed, outward }) bool {
     for (body) |op| switch (op) {
-        .loop, .call, .call_indirect => return false,
+        .loop, .call, .call_indirect, .return_call, .return_call_indirect => return false,
         .br, .br_if => |d| if (d == depth or (d > depth and exits == .closed)) return false,
         .br_table => |b| {
             if (b.default >= depth) return false;
             for (b.labels) |d| if (d >= depth) return false;
         },
-        .block => |b| if (!copyable(b.body, depth + 1, exits)) return false,
+        .block => |b| if (b.bt == .type_index or !copyable(b.body, depth + 1, exits)) return false,
         .if_ => |b| {
-            if (!copyable(b.then_body, depth + 1, exits)) return false;
+            if (b.bt == .type_index or !copyable(b.then_body, depth + 1, exits)) return false;
             if (b.else_body) |e| if (!copyable(e, depth + 1, exits)) return false;
         },
         else => {},

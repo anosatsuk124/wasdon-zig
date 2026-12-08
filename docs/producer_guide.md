@@ -18,6 +18,8 @@ The translator accepts WebAssembly Core 1 (MVP) plus:
 | sign-extension operators | two instructions each |
 | non-trapping float-to-int | supported |
 | mutable-global import/export | supported |
+| multi-value | Numeric functions, blocks, loops and ifs can take and return several values. A loop backedge supplies the loop parameters. |
+| tail calls | `return_call` and `return_call_indirect` reuse the caller's continuation, including across mutual recursion. |
 
 Passive data segments (`memory.init` / `data.drop`) and the LEB-encoded
 table index of `call_indirect` are read as well, so the output of
@@ -30,13 +32,14 @@ ordinary accesses, and a wait that nothing could end is a trap
 (`docs/spec_linear_memory.md` §12). There is no reason to build for
 threads on purpose; this is for modules that already are.
 
-Not supported: multi-value block parameters, reference-typed values and
-table instructions, SIMD, tail calls, exception handling, memory64.
+Reference-typed values, table-manipulation instructions, SIMD, exception
+handling and memory64 remain outside the supported feature set. Both
+indirect call instructions use table 0.
 `wasdon_zig inspect` lists what a given module uses.
 
 | Toolchain | Setup |
 |---|---|
-| Zig | `wasm32-freestanding`, CPU model `mvp` plus features `bulk_memory_opt`, `sign_ext`, `nontrapping_fptoint`, `mutable_globals` — see `build.zig`. The default `generic` model also enables multi-value, which is rejected. |
+| Zig | The examples use `wasm32-freestanding`, CPU model `mvp` plus `bulk_memory_opt`, `sign_ext`, `nontrapping_fptoint` and `mutable_globals`. Producers can also enable `multivalue` and `tail_call`. |
 | Rust | `wasm32v1-none` (MVP only) works as is; the examples in this repository use it. Add `-C target-feature=+bulk-memory` to get `memory.copy` / `memory.fill` in your own code (the precompiled standard library keeps its software `memcpy` unless rebuilt with `-Zbuild-std`). |
 | C / other | Equivalent `-m` flags; check the output with the translator, which names the first unsupported construct. |
 
@@ -206,7 +209,7 @@ parameters and no results becomes an event named after its export
 ## 8. Recursion
 
 Every function has one static frame. Functions on a call-graph cycle save
-and restore their frame around the recursive call automatically
+and restore live values around an ordinary recursive call automatically
 (`docs/spec_call_return_conversion.md` §6). Only what is still needed after
 the call is saved, at two externs per value plus two per call.
 
@@ -216,8 +219,14 @@ costs no extern at all. The recursive Fibonacci, Takeuchi and Ackermann
 functions of `examples/bench` run 3 to 11 times fewer externs than the same
 code in UdonSharp that way. The copies are code and heap slots — set
 `"options": { "recursionUnroll": 16 }` (or `0`) if that matters more, and
-raise it for a function known to recurse deeper. Mutual recursion, and
-recursion through function pointers, always saves frames.
+raise it for a function known to recurse deeper.
+
+To recurse in constant stack space, emit `return_call` or
+`return_call_indirect` in tail position. The callee must return the same
+result types as its caller. Direct self calls, mutual tail recursion and
+tail calls through a function pointer can all exceed `callStackSize` in
+iteration count. The limit applies to simultaneously saved frames from
+ordinary calls.
 
 A program whose only "cycles" come from function pointers that never
 actually recurse can set `"options": { "recursion": "disabled" }`.
@@ -355,7 +364,7 @@ Udon Assembly Program Asset only holds programs of up to 512 heap slots.
 
 ## Checklist
 
-- [ ] Bulk memory enabled; no multi-value or reference types.
+- [ ] Enable bulk memory for efficient copies and check the module's target features with `wasdon inspect`.
 - [ ] Every extern import name appears verbatim in `Library/Wasdon/udon_nodes.txt`
       (`translate --strict` checks).
 - [ ] Handles never stored in memory or used as numbers.

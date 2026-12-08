@@ -225,6 +225,10 @@ pub const Func = struct {
     import: ?*const wasm.module.Import = null,
     reachable: bool = false,
     in_table: bool = false,
+    /// A different function can transfer its continuation here.
+    tail_target: bool = false,
+    /// May need to forward our continuation into another function's RA.
+    forwards_ra: bool = false,
     direct_callers: u32 = 0,
     event_uses: u32 = 0,
     entry: Label = 0,
@@ -408,6 +412,7 @@ pub const Translator = struct {
     // ------------------------------------------------------------------
 
     fn run(self: *Translator) Error!void {
+        try self.wrapTableImports();
         try self.collectFunctions();
         try self.collectTable();
         if (!self.options.disable.direct_table_calls)
@@ -415,7 +420,7 @@ pub const Translator = struct {
         try self.collectEvents();
         try self.analyzeCalls();
         try self.optimizeWasm();
-        try self.planDispatch();
+        try self.planCallTargets();
         try self.declareMemory();
         try self.declareGlobals();
         try self.declareFields();
@@ -525,6 +530,50 @@ pub const Translator = struct {
     // ------------------------------------------------------------------
     //  Functions, table, events
     // ------------------------------------------------------------------
+
+    /// Give table entries that name imports a Wasm entry point. The usual
+    /// trampoline then handles signature checks and continuations, while
+    /// the wrapper delegates marshalling to the direct host-call lowering.
+    fn wrapTableImports(self: *Translator) Error!void {
+        if (self.mod.elements.len == 0 or self.mod.imports.len == 0) return;
+        const a = self.arena();
+        const Import = struct { ty: u32, wrapper: ?u32 = null };
+        var imports: std.ArrayList(Import) = .empty;
+        for (self.mod.imports) |imp| if (imp.desc == .func)
+            try imports.append(a, .{ .ty = imp.desc.func });
+        var funcs: std.ArrayList(u32) = .empty;
+        var codes: std.ArrayList(wasm.module.Code) = .empty;
+        var elements: ?[]wasm.module.Element = null;
+        for (self.mod.elements, 0..) |segment, s| {
+            if (!segment.active) continue;
+            var targets: ?[]u32 = null;
+            for (segment.init, 0..) |f, k| {
+                if (f >= imports.items.len) continue;
+                const imp = &imports.items[f];
+                if (imp.ty >= self.mod.types_.len) return self.fail(error.Invalid, "unknown type of table import {d}", .{f});
+                if (imp.wrapper == null) {
+                    const n = self.mod.types_[imp.ty].params.len;
+                    const body = try a.alloc(Instruction, n + 1);
+                    for (body[0..n], 0..) |*arg, i| arg.* = .{ .local_get = @intCast(i) };
+                    body[n] = .{ .return_call = f };
+                    imp.wrapper = @intCast(imports.items.len + self.mod.funcs.len + funcs.items.len);
+                    try funcs.append(a, imp.ty);
+                    try codes.append(a, .{ .locals = &.{}, .body = body });
+                }
+                if (targets == null) targets = try a.dupe(u32, segment.init);
+                targets.?[k] = imp.wrapper.?;
+            }
+            if (targets) |updated| {
+                if (elements == null) elements = try a.dupe(wasm.module.Element, self.mod.elements);
+                elements.?[s].init = updated;
+            }
+        }
+        if (elements) |updated| {
+            self.mod.elements = updated;
+            self.mod.funcs = try std.mem.concat(a, u32, &.{ self.mod.funcs, funcs.items });
+            self.mod.codes = try std.mem.concat(a, wasm.module.Code, &.{ self.mod.codes, codes.items });
+        }
+    }
 
     fn collectFunctions(self: *Translator) Error!void {
         const a = self.arena();
@@ -667,6 +716,7 @@ pub const Translator = struct {
             if (self.funcs[f].reachable) continue;
             self.funcs[f].reachable = true;
             for (self.cg.directCallees(f)) |callee| {
+                if (callee >= self.funcs.len) return self.fail(error.Invalid, "call to unknown function {d}", .{callee});
                 self.funcs[callee].direct_callers += 1;
                 if (!self.funcs[callee].reachable) try work.append(a, callee);
             }
@@ -685,18 +735,33 @@ pub const Translator = struct {
     /// the trap directly. Otherwise each trampoline checks the caller's
     /// type before reading its arguments. Storage stays linear in table
     /// size even for very sparse tables with many distinct signatures.
-    fn planDispatch(self: *Translator) Error!void {
+    fn planCallTargets(self: *Translator) Error!void {
         const a = self.arena();
         self.dispatch_ids = try a.alloc(?u32, self.mod.types_.len);
         @memset(self.dispatch_ids, null);
         const used = try a.alloc(bool, self.mod.types_.len);
         @memset(used, false);
-        for (self.mod.codes, self.funcs[self.num_imported_funcs..]) |code, f| if (f.reachable) {
-            wasm.instruction.forEach(code.body, used, struct {
-                fn visit(types: []bool, ins: wasm.Instruction) void {
-                    if (ins == .call_indirect and ins.call_indirect < types.len) types[ins.call_indirect] = true;
+        const Sites = struct {
+            types: []bool,
+            funcs: []Func,
+            caller: *Func,
+
+            fn visit(s: @This(), ins: wasm.Instruction) void {
+                switch (ins) {
+                    .call_indirect, .return_call_indirect => |ty| {
+                        if (ty < s.types.len) s.types[ty] = true;
+                        if (ins == .return_call_indirect) s.caller.forwards_ra = true;
+                    },
+                    .return_call => |i| if (i < s.funcs.len and &s.funcs[i] != s.caller and s.funcs[i].import == null) {
+                        s.funcs[i].tail_target = true;
+                        s.caller.forwards_ra = true;
+                    },
+                    else => {},
                 }
-            }.visit);
+            }
+        };
+        for (self.mod.codes, self.funcs[self.num_imported_funcs..]) |code, *f| if (f.reachable) {
+            wasm.instruction.forEach(code.body, Sites{ .types = used, .funcs = self.funcs, .caller = f }, Sites.visit);
         };
         var canonical: std.ArrayList(u32) = .empty;
         for (used, 0..) |seen, i| if (seen) {
@@ -756,12 +821,13 @@ pub const Translator = struct {
             f.entry = try self.a.newLabel();
             const is_start = if (self.mod.start) |s| s == i else false;
             const starts: u32 = @intFromBool(is_start);
-            if (!f.in_table and f.event_uses == 0 and f.direct_callers + starts == 1) {
+            const needs_ra = f.in_table or f.tail_target;
+            if (!needs_ra and f.event_uses == 0 and f.direct_callers + starts == 1) {
                 f.ret = .direct;
                 f.ret_label = try self.a.newLabel();
-            } else if (!f.in_table and f.direct_callers == 0 and !is_start) {
+            } else if (!needs_ra and f.direct_callers == 0 and !is_start) {
                 f.ret = .halt;
-            } else if (!self.options.disable.stack_return and !f.in_table) {
+            } else if (!needs_ra and !f.forwards_ra and !self.options.disable.stack_return) {
                 f.ret = .stack;
             } else {
                 f.ret = .indirect;
@@ -1248,6 +1314,10 @@ pub const Translator = struct {
         return self.once(&self.ind_ra, .{ .name = "__ind_RA", .type_name = "SystemUInt32", .init = .{ .uint32 = 0 } });
     }
 
+    pub fn haltAddress(self: *Translator) Error!Sym {
+        return self.once(&self.halt_rac, .{ .name = "__ra_halt", .type_name = "SystemUInt32", .init = .{ .address = halt } });
+    }
+
     pub fn tableSym(self: *Translator) Error!Sym {
         return self.once(&self.table_sym, .{ .name = "__table", .type_name = "SystemUInt32Array" });
     }
@@ -1359,7 +1429,6 @@ pub const Translator = struct {
         const ok = if (self.dispatch_expected != null) try self.a.declare(.{ .name = "__ind_type_ok", .type_name = "SystemBoolean" }) else null;
         for (self.table_funcs) |fi| {
             const f = &self.funcs[fi];
-            if (f.import != null) return self.fail(error.Unsupported, "imported function '{s}' is in the function table", .{f.name});
             if (!f.reachable or f.dispatch_id == null) continue;
             f.trampoline = try self.a.newLabel();
             self.a.bind(f.trampoline);
@@ -1393,12 +1462,8 @@ pub const Translator = struct {
             switch (f.ret) {
                 .halt => {},
                 .indirect, .stack => {
-                    if (self.halt_rac == null) self.halt_rac = try self.a.declare(.{
-                        .name = "__ra_halt",
-                        .type_name = "SystemUInt32",
-                        .init = .{ .address = halt },
-                    });
-                    if (f.ret == .stack) try self.a.push(self.halt_rac.?) else try self.a.copy(self.halt_rac.?, f.ra);
+                    const address = try self.haltAddress();
+                    if (f.ret == .stack) try self.a.push(address) else try self.a.copy(address, f.ra);
                 },
                 .direct => unreachable,
             }
@@ -1493,7 +1558,7 @@ pub const Translator = struct {
             const labels = try self.arena().alloc(Label, self.table.len);
             for (labels, self.table) |*l, slot| {
                 const f = if (slot) |fi| &self.funcs[fi] else null;
-                l.* = if (f != null and f.?.reachable and f.?.import == null and f.?.dispatch_id != null) f.?.trampoline else try self.trapLabel();
+                l.* = if (f != null and f.?.reachable and f.?.dispatch_id != null) f.?.trampoline else try self.trapLabel();
             }
             const src = try a.declare(.{ .name = "__table_b64", .type_name = "SystemString", .init = .{ .address_table = labels } });
             const raw = try a.declare(.{ .name = "__table_bytes", .type_name = "SystemByteArray" });

@@ -30,6 +30,7 @@ fn count(body: []const I, ls: []Local, weight: u64) void {
                 if (i + 1 < body.len and body[i + 1] == .i32_wrap_i64) ls[l].reads += weight else ls[l].other_reads = true;
             }
         },
+        .return_, .return_call, .return_call_indirect, .unreachable_ => return,
         else => {},
     };
 }

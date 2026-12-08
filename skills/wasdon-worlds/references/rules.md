@@ -17,7 +17,7 @@
    instead of formatting in memory, and use speed-optimized builds for
    kernels. `wasdon run … --profile` shows where the time goes.
 4. **What the translator rejects**: SIMD, exceptions (and `setjmp`/`longjmp`
-   built on them), tail calls, multi-value blocks, reference types/GC,
+   built on them), reference types/GC,
    memory64. Packs configure their compilers to avoid them;
    `wasdon inspect` names the culprit if a library pulls one in.
 5. **Strings into Udon** are handles made by the library (`str("…")`); a

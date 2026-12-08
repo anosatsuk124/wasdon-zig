@@ -344,7 +344,7 @@ const Pass = struct {
         const g = try p.result.values.getOrPut(p.arena, site);
         g.value_ptr.* = if (g.found_existing) g.value_ptr.meet(f) else f;
     }
-    // Each region owns its operand stack (Wasm blocks have no parameters).
+    // Analyze only the operands visible inside this region.
     // Values below the region survive by value, but a local they referenced
     // may have changed inside it. Drop that provenance on return.
     fn structured(p: *Pass, site: *const I, locals: []Fact, stack: *Stack, prefix: *?*const I) A.Error!bool {
@@ -354,6 +354,9 @@ const Pass = struct {
             .if_ => |b| b.bt,
             else => unreachable,
         };
+        const c = if (ins == .if_) condition(pop(stack)) else Value{};
+        const params = if (bt == .type_index and bt.type_index < p.t.mod.types_.len) p.t.mod.types_[bt.type_index].params.len else 0;
+        for (0..params) |_| _ = pop(stack);
         var exit = Join{ .arity = p.arity(bt) };
         defer exit.deinit(p.scratch);
         var body: Stack = .empty;
@@ -364,6 +367,7 @@ const Pass = struct {
             while (true) : (round += 1) {
                 @memcpy(locals, header);
                 body.clearRetainingCapacity();
+                try body.appendNTimes(p.scratch, .{}, params);
                 var back = Join{ .arity = 0 };
                 defer back.deinit(p.scratch);
                 try p.labels.append(p.scratch, &back);
@@ -374,10 +378,10 @@ const Pass = struct {
                 if (back.locals == null or !merge(header, back.locals.?, round >= 2)) break;
             }
         } else {
+            try body.appendNTimes(p.scratch, .{}, params);
             try p.labels.append(p.scratch, &exit);
             defer _ = p.labels.pop();
             if (ins == .if_) {
-                const c = condition(pop(stack));
                 const no = try p.scratch.dupe(Fact, locals);
                 defer p.scratch.free(no);
                 if (c.fact.const_val == null or c.fact.const_val.? != 0) {
@@ -388,6 +392,7 @@ const Pass = struct {
                 if (c.fact.const_val == null or c.fact.const_val.? == 0) {
                     refine(no, c, false);
                     body.clearRetainingCapacity();
+                    try body.appendNTimes(p.scratch, .{}, params);
                     if (ins.if_.else_body != null) _ = try p.save(&p.result.else_entries, site, no);
                     if (try p.scan(ins.if_.else_body orelse &.{}, no, &body, prefix)) try exit.add(p.scratch, no, body.items);
                 }
@@ -446,7 +451,7 @@ const Pass = struct {
                     _ = try p.save(&p.result.exits, site, locals);
                     continue;
                 },
-                .unreachable_, .return_ => {
+                .unreachable_, .return_, .return_call_indirect, .return_call => {
                     return false;
                 },
                 .nop => continue,
@@ -519,7 +524,7 @@ const Pass = struct {
                     };
                     if (p.call_facts and ins == .call and ty.params.len != 0 and stack.items.len >= ty.params.len) {
                         const callee = &p.t.funcs[i];
-                        if (callee.import == null and !callee.in_table and callee.event_uses == 0 and !p.t.cg.recursive[i]) {
+                        if (callee.import == null and !callee.tail_target and !callee.in_table and callee.event_uses == 0 and !p.t.cg.recursive[i]) {
                             const first = callee.parameter_facts == null;
                             if (first) callee.parameter_facts = try p.t.arena().alloc(Fact, ty.params.len);
                             for (callee.parameter_facts.?, stack.items[stack.items.len - ty.params.len ..]) |*dst, v| {
