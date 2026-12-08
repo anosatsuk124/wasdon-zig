@@ -43,7 +43,7 @@ is `<name>_size_pages`.
 | `f32.load` | `BitConverter.ToSingle(mem, a)` |
 | `f64.load` | `BitConverter.ToDouble(mem, a)` |
 | `i32.load8_u` | `SystemByteArray.Get(mem, a)` → `Convert.ToInt32(Byte)` |
-| `i32.load8_s` | as `load8_u`, then `<< 24`, `>> 24` |
+| `i32.load8_s` | `ByteArray.Get` → `Byte.op_LeftShift(b, 24)` → arithmetic `Int32 >> 24` |
 | `i32.load16_u` | `BitConverter.ToUInt16` → `Convert.ToInt32(UInt16)` |
 | `i32.load16_s` | `BitConverter.ToInt16` → `Convert.ToInt32(Int16)` |
 | `i64.load8_u` | `SystemByteArray.Get` → `Convert.ToInt64(Byte)` |
@@ -55,6 +55,11 @@ is `<name>_size_pages`.
 The intermediate value of a two-step load lives in a temporary of its own
 .NET type (`SystemByte`, `SystemUInt16`, …): slots are never read as a type
 other than the one last written (`docs/udon_vm.md` §3).
+
+Full-width integer loads feeding unsigned operations can read with
+`BitConverter.ToUInt32` or `ToUInt64`. An unsigned byte can widen
+directly to the requested unsigned type. The signed byte shift returns
+`Int32`, including when the original byte has its high bit set.
 
 ### Pending loads
 
@@ -76,8 +81,9 @@ C# computes them on `int`s; they are the i32 results, and they absorb the
 be literals, so each one used is converted from an `Int32` constant during
 initialization (`__c_u8_{value}`).
 
-An i32 local whose assignments all consume an `i32.load8_u` keeps its
-value in a `SystemByte` slot. Byte comparisons and `i32.store8` use that
+An i32 local can use a `SystemByte` slot if all assignments fit in a byte
+and its uses justify the conversion cost. Sources include unsigned byte
+loads, byte constants, copies from byte-valued locals and byte masks. Byte comparisons and `i32.store8` use that
 slot directly, including across basic blocks. An i32 consumer widens the
 byte on demand. Parameters and locals with mixed-width assignments retain
 their WASM representation.
@@ -100,6 +106,10 @@ Pending loads whose values are discarded (`drop`, constant-condition
 feeding a narrower truncating store are materialized first so out-of-bounds
 reads still trap as WebAssembly requires.
 
+An address computed in a loop preheader stays immutable for the lifetime
+of that loop. It can support the same pending Boolean reads, byte
+operators and memory copies as a stable local address.
+
 ## 4. Stores
 
 .NET has no "write these four bytes" call that takes an `int`. The
@@ -118,8 +128,8 @@ Buffer.BlockCopy(__st_i32, 0, mem, a, n)        # n = 1, 2, 4 or 8
 ```
 
 Because the element is little-endian in memory, copying its first `n` bytes
-is exactly `store8` / `store16` / `store32`. Every store is two externs and
-allocates nothing.
+is exactly `store8` / `store16` / `store32`. The staging sequence takes two
+externs and allocates nothing.
 
 **Constant stores are one extern.** Single-byte constant stores use
 `SystemByteArray.Set(mem, a, __c_u8_v)` directly (`--without
@@ -133,7 +143,20 @@ Buffer.BlockCopy(__kpool, <offset>, mem, a, n)
 Adjacent modular `i32`/`i64` constant additions `(x + c1) + c2` are
 reassociated (`--without scalar_addressing`, kept strictly separate from
 33-bit memory immediates), and repeated `local + constant` expressions in a
-basic block share a synthetic local (`--without address_cse`).
+basic block share a synthetic local (`--without address_cse`). When a
+loop preheader computes that address, its consumers can read the hoisted
+slot directly.
+
+Unsigned stores use a one-element `UInt32[]` or `UInt64[]` and copy the
+requested low bytes. Consecutive constant stores to adjacent addresses
+can share a single `Array.Clear` for zeros or a single copy from the
+packed constant pool. Adjacent load/store pairs with constant addresses
+can share a copy when their complete ranges are disjoint and in bounds.
+A fused operation must preserve earlier writes if a later store would
+trap. A proven bound permits the bulk operation directly. Longer runs
+with a dynamic base can guard the bulk operation and execute the original
+stores outside the proven range. Use `--without store_coalescing` to
+measure the individual stores.
 
 ## 5. Effective address
 

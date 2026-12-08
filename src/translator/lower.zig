@@ -56,6 +56,7 @@ const tmp_d0 = scratch_base + 5;
 const Entry = struct {
     ty: ValType,
     kind: Kind,
+    uint: bool = false,
     /// `.konst`: the value's bit pattern.
     bits: u64 = 0,
     /// Every other kind: the slot the value is read from.
@@ -79,6 +80,7 @@ const Entry = struct {
     u32_max: u32 = std.math.maxInt(u32),
     /// Constant operand of a just-emitted modular addition.
     addend: ?u64 = null,
+    hoist_depth: ?usize = null,
     /// Index of the `PUSH` that names `sym` as an extern's result slot.
     def: u32 = no_def,
     /// `Asm.here()` right after that extern.
@@ -122,7 +124,7 @@ const Entry = struct {
         return switch (e.base) {
             .konst => .{ .ty = .i32, .kind = .konst, .bits = e.bits },
             .local => .{ .ty = .i32, .kind = .local, .sym = e.sym, .local = e.local, .nonneg = e.base_nonneg },
-            else => .{ .ty = .i32, .kind = e.base, .sym = e.sym, .owned = e.owned, .pool = e.pool, .nonneg = e.base_nonneg },
+            else => .{ .ty = .i32, .kind = e.base, .sym = e.sym, .owned = e.owned, .pool = e.pool, .nonneg = e.base_nonneg, .hoist_depth = e.hoist_depth },
         };
     }
 
@@ -191,7 +193,7 @@ const Ctrl = struct {
     height: usize,
 };
 
-const Pool = struct { type_name: []const u8, free: std.ArrayList(Sym) = .empty };
+const Pool = struct { type_name: []const u8, free: std.ArrayList(Sym) = .empty, count: usize = 0 };
 
 /// A value the translator itself derives from an i32 local and a constant:
 /// the address `local + offset` of a memory access, or the sign-flipped
@@ -204,14 +206,14 @@ const Derived = struct {
     bits: u32 = 0,
 };
 
-/// A pure integer expression whose operands are unchanged on every path
+/// A pure expression whose operands are unchanged on every path
 /// around the loop. Keep its result in a slot private to this function.
 const LoopInvariants = struct {
     writes: std.DynamicBitSetUnmanaged,
     calls: bool = false,
     expressions: std.ArrayList(Expression) = .empty,
 
-    const Expression = struct { ext: u32, lhs: Sym, rhs: Sym, dst: Sym };
+    const Expression = struct { ext: u32, lhs: Sym, rhs: ?Sym, dst: Sym };
 
     fn inspect(self: *@This(), ins: Instruction) void {
         switch (ins) {
@@ -221,7 +223,9 @@ const LoopInvariants = struct {
         }
     }
 
-    fn immutable(self: *const @This(), e: Entry) bool {
+    fn immutable(self: *const @This(), e: Entry, depth: usize) bool {
+        if (e.uint) return false;
+        if (e.hoist_depth) |d| return e.kind == .alias and d <= depth;
         return e.kind == .konst or (e.kind == .local and e.local < self.writes.capacity() and !self.writes.isSet(e.local));
     }
 };
@@ -245,9 +249,14 @@ const Lowerer = struct {
     ctrl: std.ArrayList(Ctrl) = .empty,
     pools: std.ArrayList(Pool) = .empty,
     temp_count: u32 = 0,
+    scalar_stores: bool = false,
+    // One entry per provisional shared pool slot. A live range crossing a
+    // call reserves a private replacement for this function.
+    shared_temps: std.AutoHashMapUnmanaged(Sym, ?Sym) = .empty,
+    invariant_shadows: std.AutoHashMapUnmanaged(u32, Entry) = .empty,
     loops: std.ArrayList(LoopInvariants) = .empty,
     // Sibling loops reuse slots. Nested loops have overlapping lifetimes.
-    invariant_slots: std.AutoHashMapUnmanaged(struct { depth: usize, index: usize, ty: ValType }, Sym) = .empty,
+    invariant_slots: std.AutoHashMapUnmanaged(struct { depth: usize, index: usize, pool: u8 }, Sym) = .empty,
     scratch: [scratch_types.len]?Sym = @splat(null),
     flow: dataflow.Analysis = .{},
     /// Which locals are live after each call (`liveness.zig`).
@@ -271,6 +280,8 @@ const Lowerer = struct {
         self.ctrl.deinit(gpa);
         self.loops.deinit(gpa);
         self.invariant_slots.deinit(gpa);
+        self.shared_temps.deinit(gpa);
+        self.invariant_shadows.deinit(gpa);
         for (self.pools.items) |*p| p.free.deinit(gpa);
         self.pools.deinit(gpa);
     }
@@ -278,6 +289,7 @@ const Lowerer = struct {
     fn run(self: *Lowerer, code: wasm.module.Code) Error!void {
         const n_params = self.f.ty.params.len;
         try self.stack.ensureTotalCapacityPrecise(self.t.gpa, max_stack);
+        const start = self.a.here();
         self.a.bind(self.f.entry);
 
         // WASM zero-initializes declared locals on every call. Slots keep
@@ -291,7 +303,7 @@ const Lowerer = struct {
         scanInit(code.body, assigned, needs_init);
         for (needs_init, 0..) |need, i| {
             if (!need) continue;
-            const zero = if (self.f.bool_locals[i]) try self.t.constBool(false) else if (self.f.byte_locals[i]) try self.t.constByte(0) else try self.t.constSym(self.f.local_types[i], 0);
+            const zero = if (self.f.bool_locals[i]) try self.t.constBool(false) else if (self.f.byte_locals[i]) try self.t.constByte(0) else if (self.f.unsigned[i]) try self.t.unsignedConst(self.f.local_types[i], 0) else try self.t.constSym(self.f.local_types[i], 0);
             try self.a.copy(zero, self.f.locals[i]);
         }
         // Only recursive functions can ever save a frame across a call.
@@ -309,6 +321,13 @@ const Lowerer = struct {
 
         try self.ctrl.append(self.t.gpa, .{ .kind = .func, .label = 0, .types = self.f.ty.results, .height = 0 });
         if (try self.lowerBody(code.body)) try self.emitReturn();
+        for (self.a.code.items[start..]) |*ins| {
+            if (ins.op == .push or ins.op == .jump_indirect) {
+                if (self.shared_temps.get(ins.arg)) |replacement| {
+                    if (replacement) |dst| ins.arg = dst;
+                }
+            }
+        }
     }
 
     /// Mark locals that can be read before any assignment on some path.
@@ -370,7 +389,24 @@ const Lowerer = struct {
     fn newTemp(self: *Lowerer, pool: u8) Error!Sym {
         const p = &self.pools.items[pool];
         if (p.free.pop()) |s| return s;
-        return self.freshTemp(p.type_name);
+        if (self.t.options.disable.shared_temps) return self.freshTemp(p.type_name);
+        const sym = try self.t.sharedTemp(p.type_name, p.count);
+        p.count += 1;
+        try self.shared_temps.put(self.t.gpa, sym, null);
+        return sym;
+    }
+
+    // Values used by the newly emitted loop control must survive the
+    // copied body, including its already released temporary slots.
+    pub fn loopTemp(self: *Lowerer, ty: []const u8, body: []const udon.asm_.Instr) Error!Entry {
+        const pool = try self.poolFor(ty);
+        const free = &self.pools.items[pool].free;
+        const sym = for (free.items, 0..) |candidate, i| {
+            for (body) |ins| {
+                if (ins.op == .push and ins.arg == candidate) break;
+            } else break free.swapRemove(i);
+        } else try self.freshTemp(ty);
+        return .{ .ty = .i32, .kind = .temp, .pool = pool, .owned = true, .sym = sym };
     }
 
     pub fn freshTemp(self: *Lowerer, type_name: []const u8) Error!Sym {
@@ -382,6 +418,17 @@ const Lowerer = struct {
         });
     }
 
+    fn crossesCall(self: *Lowerer, sym: Sym) Error!void {
+        const replacement = self.shared_temps.getPtr(sym) orelse return;
+        if (replacement.* == null) replacement.* = try self.freshTemp(self.a.vars.items[sym].type_name);
+    }
+
+    fn protectBelow(self: *Lowerer, below: usize) Error!void {
+        for (self.stack.items[0..below]) |e| {
+            if (e.owned) try self.crossesCall(e.sym);
+        }
+    }
+
     fn freeTemp(self: *Lowerer, pool: u8, sym: Sym) Error!void {
         try self.pools.items[pool].free.append(self.t.gpa, sym);
     }
@@ -390,7 +437,7 @@ const Lowerer = struct {
         return self.newTemp(try self.valPool(ty));
     }
 
-    fn release(self: *Lowerer, e: Entry) Error!void {
+    pub fn release(self: *Lowerer, e: Entry) Error!void {
         if (e.owned) try self.freeTemp(e.pool, e.sym);
     }
 
@@ -403,7 +450,7 @@ const Lowerer = struct {
     fn localSym(self: *Lowerer, i: u32) Error!Sym {
         if (i < scratch_base) return self.f.locals[i];
         const k = i - scratch_base;
-        if (self.scratch[k] == null) self.scratch[k] = try self.tempOf(scratch_types[k]);
+        if (self.scratch[k] == null) self.scratch[k] = try self.freshTemp(tr.udonType(scratch_types[k]));
         return self.scratch[k].?;
     }
 
@@ -443,11 +490,105 @@ const Lowerer = struct {
     /// (and unconsumed) for as long as the alias is used.
     fn alias(self: *Lowerer, e: *Entry) Error!Entry {
         if (e.kind == .konst) return e.*;
-        return .{ .ty = e.ty, .kind = .alias, .sym = try self.operand(e), .nonneg = e.nonneg, .fits_i32 = e.fits_i32 };
+        return .{ .ty = e.ty, .kind = .alias, .sym = try self.operand(e), .hoist_depth = if (e.kind == .alias) e.hoist_depth else null, .nonneg = e.nonneg, .fits_i32 = e.fits_i32 };
+    }
+
+    const UOp = enum { Addition, Subtraction, Multiplication, Division, LogicalAnd, LogicalOr, LogicalXor, LeftShift, RightShift, Equality, Inequality, LessThan, LessThanOrEqual, GreaterThan, GreaterThanOrEqual };
+    fn uintSig(ty: ValType, op: UOp) []const u8 {
+        const signatures = comptime blk: {
+            var table: [2][std.meta.fields(UOp).len][]const u8 = undefined;
+            for ([_]ValType{ .i32, .i64 }, &table) |t, *row| {
+                const u = tr.uintType(t);
+                for (std.enums.values(UOp), row) |o, *sig| {
+                    const rhs = if (o == .LeftShift or o == .RightShift) "SystemInt32" else u;
+                    const ret = if (@intFromEnum(o) >= @intFromEnum(UOp.Equality)) "SystemBoolean" else u;
+                    sig.* = u ++ ".__op_" ++ @tagName(o) ++ "__" ++ u ++ "_" ++ rhs ++ "__" ++ ret;
+                }
+            }
+            break :blk table;
+        };
+        return signatures[tr.typeIndex(ty)][@intFromEnum(op)];
+    }
+
+    fn uintLoad(e: Entry) bool {
+        if (e.kind != .mem) return false;
+        const op = e.load.?;
+        return op == &loads.i32_load or op == &loads.i64_load or op == &loads.i32_load8_u or op == &loads.i64_load8_u or op == &loads.i64_load32_u;
+    }
+
+    fn uintOperand(self: *Lowerer, e: *Entry) Error!Sym {
+        if (e.kind == .konst) return self.t.unsignedConst(e.ty, e.bits);
+        if (e.uint) return e.sym;
+        if (e.kind == .byte_local) {
+            e.* = try self.compute(.i32, try self.poolFor("SystemUInt32"), "SystemConvert.__ToUInt32__SystemByte__SystemUInt32", &.{e.sym});
+            e.nonneg = true;
+            e.uint = true;
+        } else if (uintLoad(e.*)) {
+            const ty = e.ty;
+            const op = e.load.?;
+            const pool = try self.poolFor(tr.uintType(ty));
+            const mem = (try self.memory()).sym;
+            const addr = try self.loadAddress(e);
+            if (op == &loads.i32_load or op == &loads.i64_load) {
+                const sig = if (ty == .i32) "SystemBitConverter.__ToUInt32__SystemByteArray_SystemInt32__SystemUInt32" else "SystemBitConverter.__ToUInt64__SystemByteArray_SystemInt32__SystemUInt64";
+                e.* = try self.compute(ty, pool, sig, &.{ mem, addr });
+            } else {
+                const sig = if (op == &loads.i64_load32_u) "SystemConvert.__ToUInt64__SystemUInt32__SystemUInt64" else if (ty == .i32) "SystemConvert.__ToUInt32__SystemByte__SystemUInt32" else "SystemConvert.__ToUInt64__SystemByte__SystemUInt64";
+                e.* = try self.compute(ty, pool, sig, &.{try self.readRaw(op, mem, addr)});
+                e.nonneg = true;
+                e.fits_i32 = op.size == 1;
+            }
+            e.uint = true;
+        } else {
+            _ = try self.operand(e);
+            try self.changeDomain(e, true);
+        }
+        return e.sym;
+    }
+
+    fn changeDomain(self: *Lowerer, e: *Entry, want_uint: bool) Error!void {
+        const ty = e.ty;
+        const nonneg = e.nonneg;
+        const fits = e.fits_i32;
+        const wide = ty == .i64;
+        const pool = try self.poolFor(if (want_uint) tr.uintType(ty) else tr.udonType(ty));
+        const src = e.sym;
+        try self.release(e.*);
+        if (nonneg) {
+            const sig = if (want_uint) (if (wide) "SystemConvert.__ToUInt64__SystemInt64__SystemUInt64" else "SystemConvert.__ToUInt32__SystemInt32__SystemUInt32") else (if (wide) "SystemConvert.__ToInt64__SystemUInt64__SystemInt64" else "SystemConvert.__ToInt32__SystemUInt32__SystemInt32");
+            e.* = try self.compute(ty, pool, sig, &.{src});
+        } else {
+            const signed_array = try self.t.storeArray(ty);
+            const uint_array = try self.t.unsignedArray(ty);
+            const from = if (want_uint) signed_array else uint_array;
+            const to = if (want_uint) uint_array else signed_array;
+            const zero = try self.t.constI32(0);
+            const set = if (want_uint) (if (wide) "SystemInt64Array.__Set__SystemInt32_SystemInt64__SystemVoid" else "SystemInt32Array.__Set__SystemInt32_SystemInt32__SystemVoid") else (if (wide) "SystemUInt64Array.__Set__SystemInt32_SystemUInt64__SystemVoid" else "SystemUInt32Array.__Set__SystemInt32_SystemUInt32__SystemVoid");
+            const get = if (want_uint) (if (wide) "SystemUInt64Array.__Get__SystemInt32__SystemUInt64" else "SystemUInt32Array.__Get__SystemInt32__SystemUInt32") else (if (wide) "SystemInt64Array.__Get__SystemInt32__SystemInt64" else "SystemInt32Array.__Get__SystemInt32__SystemInt32");
+            try self.a.call(set, &.{ from, zero, src });
+            try self.a.call(block_copy, &.{ from, zero, to, zero, try self.t.constI32(Translator.byteSize(ty)) });
+            e.* = try self.compute(ty, pool, get, &.{ to, zero });
+        }
+        e.uint = want_uint;
+        e.nonneg = nonneg;
+        e.fits_i32 = fits;
+    }
+
+    fn unsignedBinary(self: *Lowerer, ty: ValType, op: UOp, a: *Entry, b: *Entry) Error!void {
+        const lhs = try self.uintOperand(a);
+        const shift = op == .LeftShift or op == .RightShift;
+        if (shift and b.ty == .i64) try self.shiftCount(b);
+        const rhs = if (shift) try self.operand(b) else try self.uintOperand(b);
+        try self.release(a.*);
+        try self.release(b.*);
+        var result_ = try self.compute(ty, try self.poolFor(tr.uintType(ty)), uintSig(ty, op), &.{ lhs, rhs });
+        result_.uint = true;
+        try self.push(result_);
     }
 
     /// Slot the entry's value can be read from, as its WASM type.
     fn operand(self: *Lowerer, e: *Entry) Error!Sym {
+        if (e.uint) try self.changeDomain(e, false);
         switch (e.kind) {
             .konst => return self.t.constSym(e.ty, e.bits),
             .local, .shared, .temp, .alias => return e.sym,
@@ -503,6 +644,16 @@ const Lowerer = struct {
             try self.a.call("SystemBoolean.__op_UnaryNegation__SystemBoolean__SystemBoolean", &.{ e.sym, d });
             e.* = .{ .ty = .i32, .kind = .cond, .sym = d, .owned = true, .pool = pool, .negated = !e.negated };
             return d;
+        }
+        if (e.uint) {
+            const op: UOp = if (want) .Inequality else .Equality;
+            const ty = e.ty;
+            const x = e.sym;
+            try self.release(e.*);
+            e.* = try self.compute(.i32, try self.poolFor("SystemBoolean"), uintSig(ty, op), &.{ x, try self.t.unsignedConst(ty, 0) });
+            e.kind = .cond;
+            e.negated = !want;
+            return e.sym;
         }
         if (e.kind == .mem and e.isByte(self.t.options.disable)) {
             // "Is this byte non-zero" is a single read.
@@ -581,6 +732,7 @@ const Lowerer = struct {
     /// write `dst` directly.
     fn store(self: *Lowerer, entry: Entry, dst: Sym) Error!void {
         var e = entry;
+        if (e.uint) try self.changeDomain(&e, false);
         if (e.kind == .mem) try self.loadNow(&e);
         switch (e.kind) {
             .temp => if (e.def != no_def and e.def_end == self.a.here()) {
@@ -599,6 +751,19 @@ const Lowerer = struct {
     }
 
     fn materialize(self: *Lowerer, e: *Entry) Error!void {
+        if (e.uint) {
+            if (e.owned) return;
+            const pool = try self.poolFor(tr.uintType(e.ty));
+            const dst = try self.newTemp(pool);
+            try self.a.copy(e.sym, dst);
+            e.kind = .temp;
+            e.owned = true;
+            e.sym = dst;
+            e.pool = pool;
+            e.def = no_def;
+            e.hoist_depth = null;
+            return;
+        }
         if (e.kind == .byte_local) {
             _ = try self.operand(e);
             return;
@@ -611,6 +776,7 @@ const Lowerer = struct {
             e.owned = true;
             e.pool = pool;
             e.flip = null;
+            e.hoist_depth = null;
             e.def = no_def;
             return;
         }
@@ -644,7 +810,7 @@ const Lowerer = struct {
     /// function but one, so use it at once.
     fn derive(self: *Lowerer, op: @FieldType(Derived, "op"), local: u32, local_sym: Sym, bits: u32) Error!Sym {
         const operation: Bin = if (op == .add) .add else .xor;
-        if (try self.invariantBinary(.i32, operation, .{ .ty = .i32, .kind = .local, .local = local, .sym = local_sym }, .{ .ty = .i32, .kind = .konst, .bits = bits })) |sym| return sym;
+        if (try self.invariantBinary(.i32, operation, .{ .ty = .i32, .kind = .local, .local = local, .sym = local_sym }, .{ .ty = .i32, .kind = .konst, .bits = bits })) |entry| return entry.sym;
         var free: ?usize = null;
         for (self.derived, 0..) |d, k| {
             if (d.op == op and d.local == local and d.bits == bits and !self.t.options.disable.derived) {
@@ -799,12 +965,369 @@ const Lowerer = struct {
         for (c.results, c.types) |s, ty| try self.push(.{ .ty = ty, .kind = .temp, .sym = s, .owned = true, .pool = try self.valPool(ty) });
     }
 
+    const StoreRun = struct {
+        base: ?u32,
+        offset: u64,
+        size: u8,
+        bits: u64 = 0,
+        source: ?u64 = null,
+        length: usize,
+    };
+
+    fn storePiece(body: []const Instruction) ?StoreRun {
+        if (body.len < 3) return null;
+        const base: ?u32 = switch (body[0]) {
+            .local_get => |i| i,
+            .i32_const => null,
+            else => return null,
+        };
+        var v: StoreRun = .{ .base = base, .offset = if (base == null) @as(u32, @bitCast(body[0].i32_const)) else 0, .size = 0, .length = 3 };
+        const copy_size: u8 = if (body.len >= 4 and body[1] == .i32_const) switch (body[2]) {
+            .i32_load, .f32_load => 4,
+            .i64_load, .f64_load => 8,
+            .i32_load8_u, .i32_load8_s, .i64_load8_u, .i64_load8_s => 1,
+            .i32_load16_u, .i32_load16_s, .i64_load16_u, .i64_load16_s => 2,
+            .i64_load32_s, .i64_load32_u => 4,
+            else => 0,
+        } else 0;
+        if (copy_size != 0) {
+            if (base != null) return null;
+            const m = switch (body[2]) {
+                inline else => |arg| if (@TypeOf(arg) == wasm.instruction.MemArg) arg else return null,
+            };
+            v.source = @as(u64, @as(u32, @bitCast(body[1].i32_const))) + m.offset;
+            v.length = 4;
+        } else v.bits = switch (body[1]) {
+            .i32_const => |n| @as(u32, @bitCast(n)),
+            .i64_const => |n| @bitCast(n),
+            .f32_const => |n| @as(u32, @bitCast(n)),
+            .f64_const => |n| @bitCast(n),
+            else => return null,
+        };
+        const store_op = body[v.length - 1];
+        v.size = switch (store_op) {
+            .i32_store8, .i64_store8 => 1,
+            .i32_store16, .i64_store16 => 2,
+            .i32_store, .f32_store, .i64_store32 => 4,
+            .i64_store, .f64_store => 8,
+            else => return null,
+        };
+        if (copy_size != 0 and copy_size != v.size) return null;
+        const m = switch (store_op) {
+            inline else => |arg| if (@TypeOf(arg) == wasm.instruction.MemArg) arg else return null,
+        };
+        v.offset += m.offset;
+        return v;
+    }
+
+    fn coalesce(self: *Lowerer, body: []const Instruction) Error!usize {
+        const first = storePiece(body) orelse return 0;
+        const bound: u64 = if (first.base != null) (if (self.flow.values.get(&body[0])) |f| f.u32_max else std.math.maxInt(u32)) else 0;
+        const memory_bytes = @as(u64, self.t.initial_pages) << 16;
+        var bytes: std.ArrayList(u8) = .empty;
+        defer bytes.deinit(self.t.gpa);
+        var used: usize = 0;
+        var count: usize = 0;
+        // Cap speculative scanning when overlapping copy runs cannot merge.
+        while (storePiece(body[used..])) |piece| {
+            if (count == 128) break;
+            if (piece.base != first.base or piece.offset != first.offset + bytes.items.len or
+                (first.source == null) != (piece.source == null)) break;
+            if (piece.source) |addr| {
+                if (addr != first.source.? + bytes.items.len or addr + piece.size > memory_bytes) break;
+            }
+            // Both BlockCopy and Clear validate their whole range before
+            // writing. Preserve the Wasm prefix on a later store's trap.
+            if (piece.offset + piece.size > memory_bytes) break;
+            var raw: [8]u8 = undefined;
+            std.mem.writeInt(u64, &raw, piece.bits, .little);
+            try bytes.appendSlice(self.t.gpa, raw[0..piece.size]);
+            used += piece.length;
+            count += 1;
+        }
+        if (count < 2) return 0;
+        if (first.source) |src| {
+            if (src < first.offset + bytes.items.len and first.offset < src + bytes.items.len) return 0;
+        }
+        const limit = memory_bytes - (first.offset + bytes.items.len);
+        const guarded = bound > limit;
+        if (guarded and count < 3) return 0;
+        try self.flushLoads();
+        const slow = if (guarded) try self.a.newLabel() else null;
+        if (slow) |label| {
+            try self.flushForBlock();
+            _ = try self.lowerInstr(.{ .local_get = first.base.? });
+            try self.pushI32(@intCast(limit));
+            try self.compare(.i32, .le, true);
+            var cond = try self.pop();
+            try self.branchIf(&cond, false, label);
+            try self.release(cond);
+        }
+        var base: Entry = .{ .ty = .i32, .kind = .konst };
+        if (first.base) |i| {
+            // The address may have a narrowed physical representation.
+            _ = try self.lowerInstr(.{ .local_get = i });
+            base = try self.pop();
+            base.nonneg = true;
+        }
+        const dst = try self.effectiveAddress(&base, @intCast(first.offset));
+        const mem = (try self.memory()).sym;
+        const n = try self.t.constI32(@intCast(bytes.items.len));
+        if (first.source) |src| {
+            try self.a.call(block_copy, &.{ mem, try self.t.constI32(@intCast(src)), mem, dst, n });
+        } else if (std.mem.allEqual(u8, bytes.items, 0)) {
+            try self.a.call("SystemArray.__Clear__SystemArray_SystemInt32_SystemInt32__SystemVoid", &.{ mem, dst, n });
+        } else {
+            const start = self.t.pool_bytes.items.len;
+            try self.t.pool_bytes.appendSlice(self.t.arena(), bytes.items);
+            try self.a.call(block_copy, &.{ try self.t.poolSym(), try self.t.constI32(@intCast(start)), mem, dst, n });
+        }
+        try self.release(base);
+        if (slow) |scalar| {
+            const end = try self.a.newLabel();
+            try self.a.jump(end);
+            self.bindJoin(scalar, null);
+            self.scalar_stores = true;
+            defer self.scalar_stores = false;
+            _ = try self.lowerBody(body[0..used]);
+            self.bindJoin(end, null);
+        }
+        return used;
+    }
+
+    fn sameValue(a: Entry, b: Entry) bool {
+        if (a.kind != b.kind or a.ty != b.ty or a.uint != b.uint) return false;
+        return switch (a.kind) {
+            .konst => a.bits == b.bits,
+            .local, .byte_local, .shared, .alias => a.sym == b.sym,
+            else => false,
+        };
+    }
+
+    fn minMax(self: *Lowerer, ins: Instruction) Error!bool {
+        const greater = switch (ins) {
+            .i32_lt_s, .i32_le_s, .i64_lt_s, .i64_le_s, .i32_lt_u, .i32_le_u, .i64_lt_u, .i64_le_u => false,
+            .i32_gt_s, .i32_ge_s, .i64_gt_s, .i64_ge_s, .i32_gt_u, .i32_ge_u, .i64_gt_u, .i64_ge_u => true,
+            else => return false,
+        };
+        const stack = self.stack.items;
+        if (stack.len < 4) return false;
+        const ops = stack[stack.len - 4 ..][0..4];
+        const swapped = if (sameValue(ops[0], ops[2]) and sameValue(ops[1], ops[3])) false else if (sameValue(ops[0], ops[3]) and sameValue(ops[1], ops[2])) true else return false;
+        const unsigned = switch (ins) {
+            .i32_lt_u, .i32_le_u, .i64_lt_u, .i64_le_u, .i32_gt_u, .i32_ge_u, .i64_gt_u, .i64_ge_u => !(ops[0].nonneg and ops[1].nonneg),
+            else => false,
+        };
+        if (unsigned and !(ops[0].uint or ops[1].uint)) return false;
+        const ty = ops[0].ty;
+        const repr = if (unsigned) tr.uintType(ty) else tr.udonType(ty);
+        const name = try self.t.name("SystemMath.__{s}__{s}_{s}__{s}", .{ if (swapped != greater) "Max" else "Min", repr, repr, repr });
+        const a = if (unsigned) try self.uintOperand(&ops[0]) else try self.operand(&ops[0]);
+        const b = if (unsigned) try self.uintOperand(&ops[1]) else try self.operand(&ops[1]);
+        for (ops) |v| try self.release(v);
+        self.stack.items.len -= 4;
+        var result_ = try self.compute(ty, try self.poolFor(repr), name, &.{ a, b });
+        result_.uint = unsigned;
+        try self.push(result_);
+        return true;
+    }
+
+    fn bigMulEnd(body: []const Instruction) ?usize {
+        var depth: usize = 0;
+        for (body, 0..) |op, i| switch (op) {
+            .i32_const, .local_get, .global_get => depth += 1,
+            .i32_load, .i32_load8_s, .i32_load8_u, .i32_load16_s, .i32_load16_u, .i32_eqz, .i32_clz, .i32_ctz, .i32_popcnt => if (depth == 0) return null,
+            .i32_add, .i32_mul, .i32_sub, .i32_and, .i32_or, .i32_xor, .i32_shl, .i32_shr_u, .i32_shr_s => {
+                if (depth < 2) return null;
+                depth -= 1;
+            },
+            .i64_extend_i32_s => return if (depth == 1 and i + 1 < body.len and body[i + 1] == .i64_mul) i else null,
+            else => return null,
+        };
+        return null;
+    }
+
+    const DivPair = struct { next: usize, value: Entry };
+
+    fn stableRead(ins: Instruction) bool {
+        return switch (ins) {
+            .i32_const, .i64_const, .local_get, .global_get => true,
+            else => false,
+        };
+    }
+
+    fn pairedDivision(self: *Lowerer, body: []const Instruction, pc: usize) Error!?DivPair {
+        const op = body[pc];
+        const other: std.meta.Tag(Instruction) = switch (op) {
+            .i32_div_s => .i32_rem_s,
+            .i64_div_s => .i64_rem_s,
+            .i32_rem_s => .i32_div_s,
+            .i64_rem_s => .i64_div_s,
+            else => return null,
+        };
+        if (pc < 2 or !stableRead(body[pc - 2]) or !stableRead(body[pc - 1]) or self.stack.items.len < 2) return null;
+        const operands = body[pc - 2 ..][0..2];
+        const rem_first = op == .i32_rem_s or op == .i64_rem_s;
+        const values = self.stack.items[self.stack.items.len - 2 ..][0..2];
+        // Wasm remainder succeeds for MIN % -1. Speculating the quotient
+        // there would move a trap before intervening side effects.
+        if (rem_first and !(values[0].nonneg or values[1].nonneg or
+            (values[1].kind == .konst and signed(values[1].ty, values[1].bits) != -1))) return null;
+        const limit = @min(body.len, pc + 129);
+        var end = pc + 1;
+        while (end < limit) : (end += 1) {
+            const current = body[end];
+            if (end >= pc + 3 and current == other and
+                std.meta.eql(operands[0], body[end - 2]) and std.meta.eql(operands[1], body[end - 1])) break;
+            switch (current) {
+                .block, .loop, .if_, .br, .br_if, .br_table, .call, .call_indirect, .return_, .unreachable_ => return null,
+                .local_set, .local_tee => |i| for (operands) |v| {
+                    if (v == .local_get and v.local_get == i) return null;
+                },
+                .global_set => |i| for (operands) |v| {
+                    if (v == .global_get and v.global_get == i) return null;
+                },
+                else => {},
+            }
+        }
+        if (end == limit) return null;
+        var b = try self.pop();
+        var a = try self.pop();
+        const ty = a.ty;
+        const x = try self.operand(&a);
+        const y = try self.operand(&b);
+        try self.release(a);
+        try self.release(b);
+        const pool = try self.valPool(ty);
+        const rem = try self.newTemp(pool);
+        const quot = try self.newTemp(pool);
+        const sig = if (ty == .i32) "SystemMath.__DivRem__SystemInt32_SystemInt32_SystemInt32Ref__SystemInt32" else "SystemMath.__DivRem__SystemInt64_SystemInt64_SystemInt64Ref__SystemInt64";
+        try self.a.call(sig, &.{ x, y, rem, quot });
+        try self.push(.{ .ty = ty, .kind = .temp, .pool = pool, .owned = true, .sym = if (rem_first) rem else quot });
+        return .{ .next = end, .value = .{ .ty = ty, .kind = .temp, .pool = pool, .owned = true, .sym = if (rem_first) quot else rem } };
+    }
+
+    fn neutralUnsigned(op: Instruction) bool {
+        return switch (op) {
+            .i32_add, .i64_add, .i32_sub, .i64_sub, .i32_mul, .i64_mul, .i32_and, .i64_and, .i32_or, .i64_or, .i32_xor, .i64_xor, .i32_shl, .i64_shl => true,
+            else => false,
+        };
+    }
+
+    // A raw load can enter either domain for the same cost. Look through
+    // single-operand extensions of its expression to the first unsigned use.
+    fn unsignedConsumer(self: *Lowerer, tail: []const Instruction) bool {
+        var i: usize = 0;
+        while (i < tail.len) {
+            switch (tail[i]) {
+                .local_set, .local_tee => |l| return l < self.f.unsigned.len and self.f.unsigned[l],
+                .i64_extend_i32_u, .i32_div_u, .i64_div_u, .i32_rem_u, .i64_rem_u, .i32_lt_u, .i32_le_u, .i32_gt_u, .i32_ge_u, .i64_lt_u, .i64_le_u, .i64_gt_u, .i64_ge_u => return true,
+                .i32_const, .i64_const, .local_get, .global_get => {
+                    if (i + 1 == tail.len) return false;
+                    switch (tail[i + 1]) {
+                        .i32_shr_u, .i64_shr_u, .i32_rotr, .i64_rotr, .i32_rotl, .i64_rotl, .i32_div_u, .i64_div_u, .i32_rem_u, .i64_rem_u, .i32_lt_u, .i32_le_u, .i32_gt_u, .i32_ge_u, .i64_lt_u, .i64_le_u, .i64_gt_u, .i64_ge_u => return true,
+                        else => {},
+                    }
+                    if ((tail[i] != .i32_const and tail[i] != .i64_const) or !neutralUnsigned(tail[i + 1])) return false;
+                    i += 2;
+                },
+                else => return false,
+            }
+        }
+        return false;
+    }
+
     /// Lower a block body. Returns whether control can reach its end.
     fn lowerBody(self: *Lowerer, body: []const Instruction) Error!bool {
-        for (body) |*ins| {
+        var pc: usize = 0;
+        var div_pair: ?DivPair = null;
+        while (pc < body.len) : (pc += 1) {
+            const ins = &body[pc];
             self.current = ins;
+            if (ins.* == .local_tee and ins.local_tee >= self.f.shadow_start and ins.local_tee < self.f.shadow_end and
+                pc != 0 and body[pc - 1] == .i32_add and self.stack.items.len != 0)
+            {
+                const v = self.stack.items[self.stack.items.len - 1];
+                if (v.kind == .alias and v.hoist_depth != null) {
+                    // narrow's shadow reads are dominated by this tee
+                    // within the same straight-line region.
+                    try self.invariant_shadows.put(self.t.gpa, ins.local_tee, v);
+                    continue;
+                }
+            }
+            if (!self.scalar_stores and !self.t.options.disable.store_coalescing) {
+                const consumed = try self.coalesce(body[pc..]);
+                if (consumed != 0) {
+                    pc += consumed - 1;
+                    continue;
+                }
+            }
+            if (!self.t.options.disable.extern_fusions) {
+                if (div_pair) |pair| {
+                    if (pc == pair.next) {
+                        try self.release(try self.pop());
+                        try self.release(try self.pop());
+                        try self.push(pair.value);
+                        div_pair = null;
+                        continue;
+                    }
+                } else {
+                    div_pair = try self.pairedDivision(body, pc);
+                    if (div_pair != null) continue;
+                }
+                if (pc + 1 < body.len and body[pc + 1] == .select and try self.minMax(ins.*)) {
+                    pc += 1;
+                    continue;
+                }
+                if (ins.* == .i64_extend_i32_s) {
+                    if (bigMulEnd(body[pc + 1 ..])) |n| {
+                        if (self.stack.items.len == 0) return error.Invalid;
+                        _ = try self.operand(&self.stack.items[self.stack.items.len - 1]);
+                        _ = try self.lowerBody(body[pc + 1 ..][0..n]);
+                        try self.simple(.i64, 2, "SystemMath.__BigMul__SystemInt32_SystemInt32__SystemInt64");
+                        pc += n + 2;
+                        continue;
+                    }
+                }
+                if (ins.* == .i32_sub and pc + 2 < body.len and body[pc + 1] == .i32_const and body[pc + 2] == .i32_and and
+                    self.stack.items.len >= 2 and self.stack.items[self.stack.items.len - 2].isZero() and self.stack.items[self.stack.items.len - 1].kind == .cond)
+                {
+                    const condition = try self.pop();
+                    _ = try self.pop();
+                    try self.pushI32(body[pc + 1].i32_const);
+                    try self.pushI32(0);
+                    try self.push(condition);
+                    try self.lowerSelect();
+                    pc += 2;
+                    continue;
+                }
+            }
+            if (!self.t.options.disable.unsigned_locals and neutralUnsigned(ins.*) and self.stack.items.len >= 2) {
+                const pair = self.stack.items[self.stack.items.len - 2 ..][0..2];
+                const shift = ins.* == .i32_shl or ins.* == .i64_shl;
+                if (uintLoad(pair[0]) and (shift or pair[1].kind == .konst or pair[1].uint or uintLoad(pair[1]))) {
+                    if (self.unsignedConsumer(body[pc + 1 ..])) _ = try self.uintOperand(&pair[0]);
+                } else if (!shift and pair[0].kind == .konst and uintLoad(pair[1]) and self.unsignedConsumer(body[pc + 1 ..])) {
+                    _ = try self.uintOperand(&pair[1]);
+                }
+            }
             const fact = self.flow.values.get(ins);
-            if (ins.* == .local_get and fact != null and fact.?.const_val != null) {
+            const to_uint64 = ins.* == .i64_extend_i32_u and pc + 1 < body.len and switch (body[pc + 1]) {
+                .local_set, .local_tee => |i| i < self.f.unsigned.len and self.f.unsigned[i],
+                else => false,
+            };
+            if (to_uint64 and self.stack.items.len > 0 and self.stack.items[self.stack.items.len - 1].kind == .konst) {
+                const v = try self.pop();
+                try self.pushConst(.i64, @as(u32, @truncate(v.bits)));
+            } else if (to_uint64) {
+                var v = try self.pop();
+                const sym = try self.uintOperand(&v);
+                try self.release(v);
+                var wide = try self.compute(.i64, try self.poolFor("SystemUInt64"), "SystemConvert.__ToUInt64__SystemUInt32__SystemUInt64", &.{sym});
+                wide.uint = true;
+                wide.nonneg = true;
+                try self.push(wide);
+            } else if (ins.* == .local_get and fact != null and fact.?.const_val != null) {
                 try self.pushConst(try self.localType(ins.local_get), fact.?.const_val.?);
             } else {
                 const elided = fact != null and (ins.* == .i32_and or ins.* == .i64_and) and self.redundantMask();
@@ -871,23 +1394,26 @@ const Lowerer = struct {
         return true;
     }
 
-    fn invariantBinary(self: *Lowerer, ty: ValType, op: Bin, a: Entry, b: Entry) Error!?Sym {
-        if (!isInt(ty) or op == .div_s or op == .rem_s or (ty == .i64 and (op == .shl or op == .shr_s))) return null;
+    fn invariantBinary(self: *Lowerer, ty: ValType, op: Bin, a: Entry, b: Entry) Error!?Entry {
+        if ((isInt(ty) and op == .div_s) or op == .rem_s or (ty == .i64 and (op == .shl or op == .shr_s))) return null;
+        return self.invariant(ty, tr.udonType(ty), binSig(ty, op), a, b);
+    }
+
+    fn invariant(self: *Lowerer, ty: ValType, repr: []const u8, sig: []const u8, a: Entry, b: ?Entry) Error!?Entry {
         for (self.loops.items, 0..) |*region, depth| {
-            if (region.calls or !region.immutable(a) or !region.immutable(b)) continue;
+            if (region.calls or !region.immutable(a, depth) or (b != null and !region.immutable(b.?, depth))) continue;
             const lhs = if (a.kind == .konst) try self.t.constSym(a.ty, a.bits) else a.sym;
-            const rhs = if (b.kind == .konst) try self.t.constSym(b.ty, b.bits) else b.sym;
-            const ext = try self.a.internExtern(binSig(ty, op));
-            for (region.expressions.items) |expr| {
-                if (expr.ext == ext and expr.lhs == lhs and expr.rhs == rhs) return expr.dst;
-            }
-            // Earlier instructions in this very loop may already use any
-            // slot in the ordinary temporary pool.
-            const slot = try self.invariant_slots.getOrPut(self.t.gpa, .{ .depth = depth, .index = region.expressions.items.len, .ty = ty });
-            if (!slot.found_existing) slot.value_ptr.* = try self.freshTemp(tr.udonType(ty));
-            const dst = slot.value_ptr.*;
-            try region.expressions.append(self.t.arena(), .{ .ext = ext, .lhs = lhs, .rhs = rhs, .dst = dst });
-            return dst;
+            const rhs = if (b) |v| (if (v.kind == .konst) try self.t.constSym(v.ty, v.bits) else v.sym) else null;
+            const ext = try self.a.internExtern(sig);
+            const dst = for (region.expressions.items) |expr| {
+                if (expr.ext == ext and expr.lhs == lhs and expr.rhs == rhs) break expr.dst;
+            } else blk: {
+                const slot = try self.invariant_slots.getOrPut(self.t.gpa, .{ .depth = depth, .index = region.expressions.items.len, .pool = try self.poolFor(repr) });
+                if (!slot.found_existing) slot.value_ptr.* = try self.freshTemp(repr);
+                try region.expressions.append(self.t.arena(), .{ .ext = ext, .lhs = lhs, .rhs = rhs, .dst = slot.value_ptr.* });
+                break :blk slot.value_ptr.*;
+            };
+            return .{ .ty = ty, .sym = dst, .kind = .alias, .hoist_depth = depth };
         }
         return null;
     }
@@ -895,13 +1421,20 @@ const Lowerer = struct {
     fn emitInvariants(self: *Lowerer, head: Label, region: LoopInvariants) Error!void {
         if (region.expressions.items.len == 0) return;
         const start = self.a.labels.items[head].pos;
-        const n: u32 = @intCast(4 * region.expressions.items.len);
+        var n: u32 = 0;
+        for (region.expressions.items) |expr| n += 3 + @as(u32, @intFromBool(expr.rhs != null));
         const preheader = try self.a.code.addManyAt(self.t.gpa, start, n);
-        for (region.expressions.items, 0..) |expr, i| {
-            preheader[i * 4 ..][0..4].* = .{
-                .{ .op = .push, .arg = expr.lhs }, .{ .op = .push, .arg = expr.rhs },
-                .{ .op = .push, .arg = expr.dst }, .{ .op = .extern_, .arg = expr.ext },
-            };
+        var pos: usize = 0;
+        for (region.expressions.items) |expr| {
+            preheader[pos] = .{ .op = .push, .arg = expr.lhs };
+            pos += 1;
+            if (expr.rhs) |rhs| {
+                preheader[pos] = .{ .op = .push, .arg = rhs };
+                pos += 1;
+            }
+            preheader[pos] = .{ .op = .push, .arg = expr.dst };
+            preheader[pos + 1] = .{ .op = .extern_, .arg = expr.ext };
+            pos += 2;
         }
         // Enclosing labels at the old loop entry enter the preheader.
         // The header and labels allocated inside this loop follow it.
@@ -928,7 +1461,7 @@ const Lowerer = struct {
         // A branch to a loop carries its parameters, of which MVP has none.
         _ = try self.blockTypes(b.bt);
         try self.ctrl.append(self.t.gpa, .{ .kind = .loop, .label = head, .types = &.{}, .height = height });
-        const hoist = b.bt == .empty and !self.t.options.disable.loop_invariants and
+        const hoist = !self.t.options.disable.loop_invariants and
             !wasm.instruction.any(b.body, {}, struct {
                 fn hasCall(_: void, ins: Instruction) bool {
                     return ins == .call or ins == .call_indirect;
@@ -939,7 +1472,7 @@ const Lowerer = struct {
             var region = LoopInvariants{ .writes = try std.DynamicBitSetUnmanaged.initEmpty(self.t.arena(), self.f.locals.len) };
             wasm.instruction.forEach(b.body, &region, LoopInvariants.inspect);
             if (loop_site) |site| if (self.flow.guards.get(site)) |base| {
-                if (!region.writes.isSet(base) and !self.f.byte_locals[base] and !self.f.bool_locals[base]) {
+                if (!region.writes.isSet(base) and !self.f.byte_locals[base] and !self.f.bool_locals[base] and !self.f.unsigned[base]) {
                     guarded_base = base;
                     const header = self.flow.headers.get(site).?;
                     if (!self.localNonneg(base) and !header[base].nonneg) try self.checkBase(self.f.locals[base]);
@@ -963,7 +1496,16 @@ const Lowerer = struct {
             };
             if (try @import("loop_paths.zig").optimize(self.a, head, DeadBools{ .pools = self.pools.items }, self, loop_site)) self.forgetDerived();
         }
-        if (hoist) try self.emitInvariants(head, self.loops.pop().?);
+        if (hoist) {
+            const depth = self.loops.items.len - 1;
+            // A result can outlive the slot that sibling preheaders reuse.
+            for (self.stack.items[height..]) |*e| if (e.hoist_depth == depth) {
+                if (e.kind == .mem) try self.loadNow(e) else try self.materialize(e);
+                e.hoist_depth = null;
+            };
+            self.invariant_shadows.clearRetainingCapacity();
+            try self.emitInvariants(head, self.loops.pop().?);
+        }
         return falls;
     }
 
@@ -980,21 +1522,23 @@ const Lowerer = struct {
         }
         const end = try self.a.newLabel();
         const else_label = if (b.else_body != null) try self.a.newLabel() else end;
-        try self.branchIf(&c, false, else_label);
+        const swap = !self.t.options.disable.extern_fusions and b.else_body != null and c.kind == .cond and
+            c.negated and (c.flip == null or !c.owned or c.def_end != self.a.here());
+        try self.branchIf(&c, swap, else_label);
         try self.release(c);
         try self.ctrl.append(self.t.gpa, .{ .kind = .if_, .label = end, .types = types, .height = self.stack.items.len, .targeted = true });
         const frame = self.ctrl.items.len - 1;
 
-        if (site) |key| self.restore(self.flow.then_entries.get(key));
-        var falls = try self.lowerBody(b.then_body);
+        if (site) |key| self.restore(if (swap) self.flow.else_entries.get(key) else self.flow.then_entries.get(key));
+        var falls = try self.lowerBody(if (swap) b.else_body.? else b.then_body);
         if (b.else_body) |else_body| {
             if (falls) {
                 try self.moveResults(&self.ctrl.items[frame]);
                 try self.a.jump(end);
             }
             try self.truncate(self.ctrl.items[frame].height);
-            self.bindJoin(else_label, if (site) |key| self.flow.else_entries.get(key) else null);
-            falls = try self.lowerBody(else_body);
+            self.bindJoin(else_label, if (site) |key| (if (swap) self.flow.then_entries.get(key) else self.flow.else_entries.get(key)) else null);
+            falls = try self.lowerBody(if (swap) b.then_body else else_body);
         }
         return self.endFrame(falls, site);
     }
@@ -1062,7 +1606,9 @@ const Lowerer = struct {
         }
         const default = try self.frameAt(bt.default);
         const arity = if (default.kind == .loop) 0 else default.types.len;
-        const bounded = !self.t.options.disable.dataflow and index.nonneg and index.u32_max < bt.labels.len;
+        const domain_max = index.u32_max;
+        const bounded = !self.t.options.disable.dataflow and index.nonneg and domain_max < bt.labels.len;
+        const small_domain = !self.t.options.disable.dataflow and index.nonneg and domain_max <= 255;
         const x = try self.operand(&index);
         // Each case below is code only its own path runs; the values the
         // branches carry are made ready before the paths part (see
@@ -1082,8 +1628,10 @@ const Lowerer = struct {
         }
         var cases: usize = 0;
         for (bt.labels) |d| cases += @intFromBool(d != bt.default);
-        if (cases >= jump_table_min and !self.t.options.disable.jump_tables) {
-            try self.jumpThroughTable(bt, &index, x, bounded);
+        const direct = !self.t.options.disable.direct_jump_tables and small_domain and bt.labels.len >= 3 and cases != 0;
+        if ((cases >= jump_table_min or direct) and !self.t.options.disable.jump_tables) {
+            const length = if (direct) @as(usize, domain_max) + 1 else bt.labels.len;
+            try self.jumpThroughTable(bt, &index, x, bounded or direct, length);
             return self.release(index);
         }
         const b = try self.newTemp(try self.poolFor("SystemBoolean"));
@@ -1103,13 +1651,14 @@ const Lowerer = struct {
 
     /// `br_table` as `if (index <u n) goto table[index]; else default`.
     /// The carried values are already where every target expects them.
-    fn jumpThroughTable(self: *Lowerer, bt: wasm.instruction.BrTable, index: *Entry, x: Sym, bounded: bool) Error!void {
+    fn jumpThroughTable(self: *Lowerer, bt: wasm.instruction.BrTable, index: *Entry, x: Sym, bounded: bool, length: usize) Error!void {
         const default = try self.frameAt(bt.default);
-        const labels = try self.t.arena().alloc(Label, bt.labels.len);
+        const labels = try self.t.arena().alloc(Label, length);
         // A case that leaves the function jumps to a return sequence
         // emitted below.
         var ret: ?Label = null;
-        for (labels, bt.labels) |*l, d| {
+        for (labels, 0..) |*l, i| {
+            const d = if (i < bt.labels.len) bt.labels[i] else bt.default;
             const c = try self.frameAt(d);
             if (c.kind == .func) {
                 if (ret == null) ret = try self.a.newLabel();
@@ -1194,6 +1743,33 @@ const Lowerer = struct {
     /// Lower one instruction. Returns false when control cannot continue to
     /// the next instruction of the enclosing body.
     fn lowerInstr(self: *Lowerer, ins: Instruction) Error!bool {
+        if (!self.t.options.disable.extern_fusions and self.stack.items.len != 0) {
+            const e = self.stack.items[self.stack.items.len - 1];
+            if (e.kind == .konst and (e.ty == .f32 or e.ty == .f64)) {
+                const bits = if (e.ty == .f32) floatUnary(f32, ins, e.bits) else floatUnary(f64, ins, e.bits);
+                if (bits) |v| {
+                    _ = try self.pop();
+                    try self.pushConst(e.ty, v);
+                    return true;
+                }
+            }
+            if (e.kind == .konst and e.bits != 0 and std.math.isPowerOfTwo(e.bits)) {
+                switch (ins) {
+                    .i32_div_u, .i64_div_u, .i32_rem_u, .i64_rem_u => {
+                        _ = try self.pop();
+                        if (ins == .i32_div_u or ins == .i64_div_u) {
+                            try self.pushConst(e.ty, @ctz(e.bits));
+                            try self.shrU(e.ty);
+                        } else {
+                            try self.pushConst(e.ty, e.bits - 1);
+                            try self.binary(e.ty, .and_);
+                        }
+                        return true;
+                    },
+                    else => {},
+                }
+            }
+        }
         switch (ins) {
             .nop => {},
             .unreachable_ => {
@@ -1237,20 +1813,29 @@ const Lowerer = struct {
             },
             .select => try self.lowerSelect(),
 
-            .local_get => |i| if (self.isBoolLocal(i)) {
+            .local_get => |i| if (self.invariant_shadows.get(i)) |v| {
+                try self.push(v);
+            } else if (self.isBoolLocal(i)) {
                 // The slot is the condition itself; like a global, it is
                 // copied out before anything overwrites it.
                 try self.push(.{ .ty = .i32, .kind = .cond, .sym = try self.localSym(i), .nonneg = true });
             } else if (i < self.f.byte_locals.len and self.f.byte_locals[i]) {
                 try self.push(.{ .ty = .i32, .kind = .byte_local, .sym = try self.localSym(i), .local = i, .nonneg = true });
-            } else try self.push(.{ .ty = try self.localType(i), .kind = .local, .sym = try self.localSym(i), .local = i, .nonneg = self.localNonneg(i), .fits_i32 = i < self.local_fits_i32.len and self.local_fits_i32[i] }),
+            } else try self.push(.{ .ty = try self.localType(i), .kind = .local, .sym = try self.localSym(i), .local = i, .uint = i < self.f.unsigned.len and self.f.unsigned[i], .nonneg = self.localNonneg(i), .fits_i32 = i < self.local_fits_i32.len and self.local_fits_i32[i] }),
             .local_set, .local_tee => |i| {
-                if (self.isBoolLocal(i)) return self.setBoolLocal(i);
+                _ = self.invariant_shadows.remove(i);
+                if (self.isBoolLocal(i)) {
+                    _ = try self.setBoolLocal(i);
+                    if (ins == .local_tee) try self.push(.{ .ty = .i32, .kind = .cond, .sym = try self.localSym(i), .nonneg = true });
+                    return true;
+                }
                 if (i < self.f.byte_locals.len and self.f.byte_locals[i]) {
                     var v = try self.pop();
                     try self.flushLocal(i);
                     const dst = try self.localSym(i);
-                    if (v.kind == .mem) {
+                    if (v.kind == .byte_local or v.isByteConst()) {
+                        try self.a.copy(try self.byteOperand(&v), dst);
+                    } else if (v.kind == .mem and v.load.? == &loads.i32_load8_u) {
                         try self.a.call(loads.byte_get, &.{ (try self.memory()).sym, try self.loadAddress(&v), dst });
                     } else {
                         // A load with a mutable address was materialized eagerly.
@@ -1264,7 +1849,16 @@ const Lowerer = struct {
                 const v = try self.pop();
                 const nonneg = v.nonneg;
                 try self.flushLocal(i);
-                try self.store(v, try self.localSym(i));
+                const is_uint = i < self.f.unsigned.len and self.f.unsigned[i];
+                if (is_uint) {
+                    var val = v;
+                    const src = try self.uintOperand(&val);
+                    const dst = try self.localSym(i);
+                    if (val.kind == .temp and val.def != no_def and val.def_end == self.a.here())
+                        self.a.code.items[val.def].arg = dst
+                    else if (src != dst) try self.a.copy(src, dst);
+                    try self.release(val);
+                } else try self.store(v, try self.localSym(i));
                 // The value stored may itself have been a pending load
                 // through this local — `p = p.next` — whose address was
                 // derived from the old value just now.
@@ -1274,7 +1868,7 @@ const Lowerer = struct {
                     self.local_fits_i32[i] = v.fits_i32;
                     self.local_constants[i] = if (v.kind == .konst) v.bits else null;
                 }
-                if (ins == .local_tee) try self.push(.{ .ty = try self.localType(i), .kind = .local, .sym = try self.localSym(i), .local = i, .nonneg = nonneg, .fits_i32 = v.fits_i32 });
+                if (ins == .local_tee) try self.push(.{ .ty = try self.localType(i), .kind = .local, .sym = try self.localSym(i), .local = i, .uint = is_uint, .nonneg = nonneg, .fits_i32 = v.fits_i32 });
             },
             .global_get => |i| {
                 const g = try self.global(i);
@@ -1294,13 +1888,19 @@ const Lowerer = struct {
             .f64_const => |x| try self.pushConst(.f64, @bitCast(x)),
 
             inline .i32_load, .i64_load, .f32_load, .f64_load, .i32_load8_u, .i32_load16_u, .i32_load16_s, .i64_load8_u, .i64_load16_u, .i64_load16_s, .i64_load32_u, .i64_load32_s => |m, tag| try self.load(m, &@field(loads, @tagName(tag))),
-            .i32_load8_s => |m| {
-                try self.load(m, &loads.i32_load8_u);
-                return self.lowerBody(&snippets.i32_extend8_s);
-            },
-            .i64_load8_s => |m| {
-                try self.load(m, &loads.i32_load8_u);
-                return self.lowerBody(&(snippets.i32_extend8_s ++ [_]Instruction{.i64_extend_i32_s}));
+            .i32_load8_s, .i64_load8_s => |m| {
+                if (self.t.options.disable.extern_fusions) {
+                    try self.load(m, &loads.i32_load8_u);
+                    _ = try self.lowerBody(&snippets.i32_extend8_s);
+                } else {
+                    var base = try self.pop();
+                    const raw = try self.readRaw(&loads.i32_load8_u, (try self.memory()).sym, try self.effectiveAddress(&base, m.offset));
+                    try self.release(base);
+                    try self.result(.i32, byteSig("LeftShift", "SystemInt32"), &.{ raw, try self.t.constByte(24) });
+                    try self.pushI32(24);
+                    try self.binary(.i32, .shr_s);
+                }
+                if (ins == .i64_load8_s) try self.extend(true);
             },
 
             .i32_store => |m| try self.storeMem(m, .i32, 4),
@@ -1358,8 +1958,39 @@ const Lowerer = struct {
             .i64_shr_u => try self.shrU(.i64),
             .i32_rem_s => try self.remS(.i32),
             .i64_rem_s => try self.remS(.i64),
-            .i32_div_u => try self.divRemU32(.div_s),
-            .i32_rem_u => try self.divRemU32(.rem_s),
+            .i32_div_u, .i64_div_u => {
+                var b = try self.pop();
+                var a = try self.pop();
+                if (!self.t.options.disable.unsigned_locals and (ins == .i64_div_u or a.uint or b.uint or uintLoad(a) or uintLoad(b)))
+                    try self.unsignedBinary(a.ty, .Division, &a, &b)
+                else {
+                    try self.push(a);
+                    try self.push(b);
+                    if (ins == .i32_div_u) try self.divRemU32(.div_s) else return self.lowerBody(&snippets.i64_div_u);
+                }
+            },
+            .i32_rem_u, .i64_rem_u => {
+                var b = try self.pop();
+                var a = try self.pop();
+                if (!self.t.options.disable.unsigned_locals and (ins == .i64_rem_u or a.uint or b.uint)) {
+                    const x = try self.uintOperand(&a);
+                    const y = try self.uintOperand(&b);
+                    const pool = try self.poolFor(tr.uintType(a.ty));
+                    const q = try self.compute(a.ty, pool, uintSig(a.ty, .Division), &.{ x, y });
+                    try self.a.call(uintSig(a.ty, .Multiplication), &.{ q.sym, y, q.sym });
+                    try self.a.call(uintSig(a.ty, .Subtraction), &.{ x, q.sym, q.sym });
+                    try self.release(a);
+                    try self.release(b);
+                    var r = q;
+                    r.def = no_def;
+                    r.uint = true;
+                    try self.push(r);
+                } else {
+                    try self.push(a);
+                    try self.push(b);
+                    if (ins == .i32_rem_u) try self.divRemU32(.rem_s) else return self.lowerBody(&snippets.i64_rem_u);
+                }
+            },
             .i32_rotl => try self.rotate(.i32, true),
             .i32_rotr => try self.rotate(.i32, false),
             .i64_rotl => try self.rotate(.i64, true),
@@ -1488,6 +2119,33 @@ const Lowerer = struct {
         return dataflow.fold(ty, operation, a_bits, b_bits);
     }
 
+    fn floatOp(comptime F: type, op: Bin, x: u64, y: u64) ?u64 {
+        const U = std.meta.Int(.unsigned, @bitSizeOf(F));
+        const a: F = @bitCast(@as(U, @truncate(x)));
+        const b: F = @bitCast(@as(U, @truncate(y)));
+        const r: F = switch (op) {
+            .add => a + b,
+            .sub => a - b,
+            .mul => a * b,
+            .div_s => a / b,
+            else => return null,
+        };
+        // Preserve the runtime's choice of NaN payload.
+        return if (std.math.isNan(r)) null else @as(U, @bitCast(r));
+    }
+
+    fn floatUnary(comptime F: type, op: Instruction, x: u64) ?u64 {
+        const U = std.meta.Int(.unsigned, @bitSizeOf(F));
+        const a: F = @bitCast(@as(U, @truncate(x)));
+        const value: F = switch (op) {
+            .f32_neg, .f64_neg => -a,
+            .f32_abs, .f64_abs => @abs(a),
+            .f32_sqrt, .f64_sqrt => @sqrt(a),
+            else => return null,
+        };
+        return if (std.math.isNan(value)) null else @as(U, @bitCast(value));
+    }
+
     fn binary(self: *Lowerer, ty: ValType, op: Bin) Error!void {
         var b = try self.pop();
         var a = try self.pop();
@@ -1506,6 +2164,10 @@ const Lowerer = struct {
                 return self.resultCond(name, null, &.{ lhs, rhs });
             }
         }
+        if (!self.t.options.disable.extern_fusions and !isInt(ty) and a.kind == .konst and b.kind == .konst) {
+            const v = if (ty == .f32) floatOp(f32, op, a.bits, b.bits) else floatOp(f64, op, a.bits, b.bits);
+            if (v) |bits| return self.pushConst(ty, bits);
+        }
         const shift = op == .shl or op == .shr_s;
         if (isInt(ty)) {
             if (a.kind == .konst and b.kind == .konst) {
@@ -1514,6 +2176,21 @@ const Lowerer = struct {
             // A constant goes second, where the patterns below look for it.
             const commutes = op == .add or op == .mul or op == .and_ or op == .or_ or op == .xor;
             if (commutes and a.kind == .konst) std.mem.swap(Entry, &a, &b);
+            if (!self.t.options.disable.extern_fusions) {
+                const annihilates = b.kind == .konst and switch (op) {
+                    .and_, .mul => b.bits == 0,
+                    .or_ => signed(ty, b.bits) == -1,
+                    else => false,
+                };
+                if (annihilates) {
+                    if (a.kind == .mem) try self.loadNow(&a);
+                    try self.release(a);
+                    return self.push(b);
+                }
+                if ((op == .sub or op == .xor) and a.kind == b.kind and
+                    (a.kind == .local or a.kind == .byte_local or a.kind == .shared or a.kind == .alias) and a.sym == b.sym)
+                    return self.pushConst(ty, 0);
+            }
             // Both additions are modular Wasm arithmetic. A memory immediate
             // has different overflow rules and is never reassociated here.
             if (!self.t.options.disable.scalar_addressing and op == .add and b.kind == .konst and a.addend != null and a.kind == .temp and a.def != no_def and a.def_end == self.a.here()) {
@@ -1548,6 +2225,19 @@ const Lowerer = struct {
             };
             if (a_ident) return self.push(b);
         }
+        if (a.uint or (b.uint and !shift)) {
+            const native: ?UOp = switch (op) {
+                .add => .Addition,
+                .sub => .Subtraction,
+                .mul => .Multiplication,
+                .and_ => .LogicalAnd,
+                .or_ => .LogicalOr,
+                .xor => .LogicalXor,
+                .shl => .LeftShift,
+                else => null,
+            };
+            if (native) |o| return self.unsignedBinary(ty, o, &a, &b);
+        }
         if (ty == .i32 and self.bothBytes(a, b)) {
             if (byteBinSig(op)) |sig| return self.result(.i32, sig, &try self.byteOperands(&a, &b));
         }
@@ -1565,8 +2255,11 @@ const Lowerer = struct {
             .shr_s => a.fits_i32 or (b.kind == .konst and b.bits >= 32),
             else => false,
         };
-        if (try self.invariantBinary(ty, op, a, b)) |sym| {
-            return self.push(.{ .kind = .alias, .ty = ty, .sym = sym, .nonneg = nonneg, .fits_i32 = fits_i32 });
+        if (try self.invariantBinary(ty, op, a, b)) |entry| {
+            var v = entry;
+            v.nonneg = nonneg;
+            v.fits_i32 = fits_i32;
+            return self.push(v);
         }
         const sa = try self.operand(&a);
         const sb = try self.operand(&b);
@@ -1637,8 +2330,10 @@ const Lowerer = struct {
             return;
         }
         try self.push(b.*);
-        try self.pushConst(.i64, 63);
-        try self.binary(.i64, .and_);
+        if (self.t.options.disable.extern_fusions or !b.fits_i32) {
+            try self.pushConst(.i64, 63);
+            try self.binary(.i64, .and_);
+        }
         try self.simple(.i32, 1, "SystemConvert.__ToInt32__SystemInt64__SystemInt32");
         b.* = try self.pop();
     }
@@ -1652,6 +2347,20 @@ const Lowerer = struct {
             k -= 1;
             entries[k] = try self.pop();
         }
+        if (n == 1 and self.loops.items.len != 0) {
+            for ([_][]const u8{
+                "SystemMath.__Abs__SystemSingle__SystemSingle",             "SystemSingle.__op_UnaryMinus__SystemSingle__SystemSingle",
+                "UnityEngineMathf.__Sqrt__SystemSingle__SystemSingle",      "SystemMath.__Abs__SystemDouble__SystemDouble",
+                "SystemDouble.__op_UnaryMinus__SystemDouble__SystemDouble", "SystemMath.__Sqrt__SystemDouble__SystemDouble",
+                "SystemConvert.__ToDouble__SystemSingle__SystemDouble",     "SystemConvert.__ToInt64__SystemInt32__SystemInt64",
+                "SystemConvert.__ToDouble__SystemInt32__SystemDouble",      "SystemConvert.__ToSingle__SystemInt32__SystemSingle",
+            }) |pure| {
+                if (std.mem.eql(u8, sig, pure)) {
+                    if (try self.invariant(ty, tr.udonType(ty), sig, entries[0], null)) |v| return self.push(v);
+                    break;
+                }
+            }
+        }
         for (&entries, &ins) |*e, *s| s.* = try self.operand(e);
         for (entries) |e| try self.release(e);
         try self.result(ty, sig, &ins);
@@ -1660,7 +2369,7 @@ const Lowerer = struct {
     fn eqz(self: *Lowerer, ty: ValType) Error!void {
         var a = try self.pop();
         if (a.kind == .konst) return self.pushI32(@intFromBool(a.bits == 0));
-        if (a.isByte(self.t.options.disable) or (!self.t.options.disable.boolean_ops and a.kind == .mem and a.load.? == &loads.i32_load16_u)) _ = try self.condBool(&a, true);
+        if (a.uint or a.isByte(self.t.options.disable) or (!self.t.options.disable.boolean_ops and a.kind == .mem and a.load.? == &loads.i32_load16_u)) _ = try self.condBool(&a, true);
         if (a.kind == .cond) {
             a.negated = !a.negated;
             return self.push(a);
@@ -1707,6 +2416,13 @@ const Lowerer = struct {
                 return self.push(a);
             }
         }
+        if (!self.t.options.disable.extern_fusions and !isInt(ty) and a.kind == .konst and b.kind == .konst) {
+            const value = if (ty == .f32)
+                holds(op, @as(f32, @bitCast(@as(u32, @truncate(a.bits)))), @as(f32, @bitCast(@as(u32, @truncate(b.bits)))))
+            else
+                holds(op, @as(f64, @bitCast(a.bits)), @as(f64, @bitCast(b.bits)));
+            return self.pushI32(@intFromBool(value));
+        }
         if (isInt(ty) and a.kind == .konst and b.kind == .konst)
             return self.pushI32(@intFromBool(foldCmp(ty, op, a.bits, b.bits, unsigned)));
         if (ty == .i32 and self.bothBytes(a, b)) {
@@ -1721,11 +2437,27 @@ const Lowerer = struct {
             // Bytes are 0..255: signed and unsigned order agree.
             return self.resultCond(byteCmpSig(op), byteCmpSig(inverse(op)), &try self.byteOperands(&a, &b));
         }
+        if (!self.t.options.disable.unsigned_locals and (unsigned or op == .eq or op == .ne) and
+            (a.uint or b.uint or ((uintLoad(a) or uintLoad(b)) and (uintLoad(a) or a.kind == .konst) and (uintLoad(b) or b.kind == .konst))))
+        {
+            const ops = [_]UOp{ .Equality, .Inequality, .LessThan, .LessThanOrEqual, .GreaterThan, .GreaterThanOrEqual };
+            const lhs = try self.uintOperand(&a);
+            const rhs = try self.uintOperand(&b);
+            try self.release(a);
+            try self.release(b);
+            return self.resultCond(uintSig(ty, ops[@intFromEnum(op)]), uintSig(ty, ops[@intFromEnum(inverse(op))]), &.{ lhs, rhs });
+        }
         // Unsigned order equals signed order once both sign bits are
         // flipped; operands known to be non-negative need no flip.
         if (unsigned and !(a.nonneg and b.nonneg)) {
             try self.flipSign(&a);
             try self.flipSign(&b);
+        }
+        if (try self.invariant(.i32, "SystemBoolean", cmpSig(ty, op), a, b)) |inv| {
+            var v = inv;
+            v.kind = .cond;
+            v.nonneg = true;
+            return self.push(v);
         }
         const sa = try self.operand(&a);
         const sb = try self.operand(&b);
@@ -1757,7 +2489,9 @@ const Lowerer = struct {
     /// Logical shift right, built from the arithmetic one.
     fn shrU(self: *Lowerer, ty: ValType) Error!void {
         var n = try self.pop();
-        const a = try self.pop();
+        var a = try self.pop();
+        if (!self.t.options.disable.unsigned_locals and (a.uint or (uintLoad(a) and !a.nonneg) or (a.kind == .konst and !a.nonneg and n.kind != .konst)))
+            return self.unsignedBinary(ty, .RightShift, &a, &n);
         const width: u64 = if (ty == .i32) 32 else 64;
         const all: u64 = if (ty == .i32) 0xFFFF_FFFF else 0xFFFF_FFFF_FFFF_FFFF;
         if (n.kind == .konst) {
@@ -1801,7 +2535,7 @@ const Lowerer = struct {
         var n = try self.pop();
         var a = try self.pop();
         const width: u64 = if (ty == .i32) 32 else 64;
-        const aa = try self.alias(&a);
+        const aa: Entry = if (!self.t.options.disable.unsigned_locals and (a.uint or uintLoad(a))) .{ .kind = .alias, .ty = ty, .sym = try self.uintOperand(&a), .uint = true } else try self.alias(&a);
         const an = try self.alias(&n);
         // rotl(a, n) = (a << n) | (a >>> (width - n)); rotr swaps the shifts.
         try self.push(aa);
@@ -1899,9 +2633,17 @@ const Lowerer = struct {
             return self.pushConst(.i64, @bitCast(x));
         }
         const nonneg = a.nonneg;
-        const s = try self.operand(&a);
-        try self.release(a);
-        try self.result(.i64, "SystemConvert.__ToInt64__SystemInt32__SystemInt64", &.{s});
+        if (!is_signed and !self.t.options.disable.unsigned_locals and (a.uint or uintLoad(a))) {
+            const src = try self.uintOperand(&a);
+            try self.release(a);
+            // Every UInt32 fits in Int64; a later unsigned local assignment
+            // can also convert this nonnegative result without a bit copy.
+            try self.result(.i64, "SystemConvert.__ToInt64__SystemUInt32__SystemInt64", &.{src});
+            self.stack.items[self.stack.items.len - 1].nonneg = true;
+            return;
+        }
+        try self.push(a);
+        try self.simple(.i64, 1, "SystemConvert.__ToInt64__SystemInt32__SystemInt64");
         if (!is_signed and !nonneg) {
             try self.pushConst(.i64, 0xFFFF_FFFF);
             try self.binary(.i64, .and_);
@@ -1961,8 +2703,30 @@ const Lowerer = struct {
             if (v1.bits == 0) c.negated = !c.negated;
             return self.push(c);
         }
+        if (!self.t.options.disable.extern_fusions and c.kind == .cond and c.negated and
+            (c.flip == null or !c.owned or c.def_end != self.a.here()))
+        {
+            c.negated = false;
+            std.mem.swap(Entry, &v1, &v2);
+        }
         const ty = v1.ty;
         const end = try self.a.newLabel();
+        if (!self.t.options.disable.boolean_ops and v1.kind == .cond and v2.kind == .cond) {
+            const first = try self.condBool(&v1, true);
+            const second = try self.condBool(&v2, true);
+            const pool = try self.poolFor("SystemBoolean");
+            const dst = try self.newTemp(pool);
+            try self.a.copy(second, dst);
+            try self.branchIf(&c, false, end);
+            try self.a.copy(first, dst);
+            self.a.bind(end);
+            try self.release(c);
+            try self.release(v1);
+            try self.release(v2);
+            return self.push(.{ .ty = .i32, .kind = .cond, .sym = dst, .pool = pool, .owned = true, .nonneg = true });
+        }
+        if (v1.uint) _ = try self.operand(&v1);
+        if (v2.uint) _ = try self.operand(&v2);
         // When one operand already sits in its own temporary, that
         // temporary becomes the result and only the other case copies.
         if (v1.kind == .temp or v2.kind == .temp) {
@@ -2022,6 +2786,7 @@ const Lowerer = struct {
 
     /// Replace the address entry by one for `address + offset`.
     fn effectiveAddress(self: *Lowerer, e: *Entry, offset: u32) Error!Sym {
+        if (e.uint) _ = try self.operand(e);
         if (offset == 0) {
             if (!self.t.options.disable.dataflow and e.kind == .local and e.local < self.local_nonneg.len) self.local_nonneg[e.local] = true;
             return self.operand(e);
@@ -2049,6 +2814,7 @@ const Lowerer = struct {
     fn load(self: *Lowerer, m: wasm.instruction.MemArg, op: *const Load) Error!void {
         _ = try self.memory();
         var addr = try self.pop();
+        if (addr.uint) _ = try self.operand(&addr);
         if (addr.kind == .mem) try self.loadNow(&addr);
         var e: Entry = .{ .ty = op.ty, .kind = .mem, .load = op, .offset = m.offset, .nonneg = op.nonneg, .fits_i32 = op.ty == .i64 and (op.size < 4 or op == &loads.i64_load32_s), .base = addr.kind, .base_nonneg = addr.nonneg };
         switch (addr.kind) {
@@ -2065,6 +2831,11 @@ const Lowerer = struct {
                 e.sym = addr.sym;
                 e.owned = addr.owned;
                 e.pool = addr.pool;
+            },
+            .alias => {
+                e.sym = addr.sym;
+                e.hoist_depth = addr.hoist_depth;
+                if (addr.hoist_depth == null) try self.loadNow(&e);
             },
             else => {
                 e.base = .alias;
@@ -2168,6 +2939,11 @@ const Lowerer = struct {
         } else if (v.kind == .konst) {
             const off = try self.t.poolOffset(size, if (size == 8) v.bits else v.bits & ((@as(u64, 1) << @intCast(@as(u32, size) * 8)) - 1));
             try self.a.call(block_copy, &.{ try self.t.poolSym(), try self.t.constI32(@intCast(off)), mem.sym, sa, n });
+        } else if (v.uint) {
+            const arr = try self.t.unsignedArray(ty);
+            const sig = if (ty == .i32) "SystemUInt32Array.__Set__SystemInt32_SystemUInt32__SystemVoid" else "SystemUInt64Array.__Set__SystemInt32_SystemUInt64__SystemVoid";
+            try self.a.call(sig, &.{ arr, c0, v.sym });
+            try self.a.call(block_copy, &.{ arr, c0, mem.sym, sa, n });
         } else {
             const set = switch (ty) {
                 .i32 => "SystemInt32Array.__Set__SystemInt32_SystemInt32__SystemVoid",
@@ -2260,7 +3036,7 @@ const Lowerer = struct {
             if (!pending and !self.t.options.disable.liveness and !self.live.liveAfter(call, i)) continue;
             if (!self.t.options.disable.frame_constants) {
                 if (self.local_constants[i]) |bits| {
-                    try constants.append(a, .{ .src = try self.t.constSym(self.f.local_types[i], bits), .dst = sym });
+                    try constants.append(a, .{ .src = if (self.f.unsigned[i]) try self.t.unsignedConst(self.f.local_types[i], bits) else try self.t.constSym(self.f.local_types[i], bits), .dst = sym });
                     continue;
                 }
             }
@@ -2324,6 +3100,7 @@ const Lowerer = struct {
         const below = self.stack.items.len - n;
         // The callee may write globals and return registers.
         try self.flushShared(null, below);
+        try self.protectBelow(below);
 
         const reenters = self.t.mayReenter(self.f_idx, callee_idx);
         if (callee_idx == self.f_idx) {
@@ -2347,6 +3124,7 @@ const Lowerer = struct {
         if (self.stack.items.len < n) return self.t.fail(error.Invalid, "operand stack underflow in function {s}", .{self.f.name});
         const below = self.stack.items.len - n;
         try self.flushShared(null, below);
+        try self.protectBelow(below);
 
         const reenters = self.t.mayReenterIndirect(self.f_idx, type_index);
         const frame: Frame = if (reenters) try self.frameSlots(below) else .{};
@@ -2462,6 +3240,7 @@ const Lowerer = struct {
         const a = self.t.arena();
         const below = self.stack.items.len - w;
         try self.flushShared(null, below);
+        try self.protectBelow(below);
         const in = try a.dupe(Entry, self.stack.items[below..]);
         self.stack.shrinkRetainingCapacity(below);
         var ops: std.ArrayList(Sym) = .empty;
@@ -2532,6 +3311,10 @@ const Lowerer = struct {
         // Operand temporaries can be reused for the result, unless an
         // address among them is still needed for a write-back.
         const keep_inputs = write_backs.items.len != 0 or cells.items.len != 0;
+        if (keep_inputs) {
+            for (in) |e| if (e.owned) try self.crossesCall(e.sym);
+            for (temps.items) |tmp| try self.crossesCall(tmp.sym);
+        }
         if (!keep_inputs) for (in) |e| try self.release(e);
         const ret = sig.ret;
         if (!sig.returnsValue()) {

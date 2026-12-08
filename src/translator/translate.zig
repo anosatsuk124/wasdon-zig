@@ -76,6 +76,11 @@ pub const Options = struct {
 };
 
 pub const Disable = struct {
+    unsigned_locals: bool = false,
+    shared_temps: bool = false,
+    store_coalescing: bool = false,
+    direct_jump_tables: bool = false,
+    extern_fusions: bool = false,
     /// Disable forward range and constant analysis and its lowering decisions.
     dataflow: bool = false,
     /// Spill even values that can be reconstructed from a literal.
@@ -106,7 +111,7 @@ pub const Disable = struct {
     loop_paths: bool = false,
     /// Save every local around a re-entrant call, not just the live ones.
     liveness: bool = false,
-    /// Keep recursive functions' return addresses in slots.
+    /// Keep multi-caller functions' return addresses in slots.
     stack_return: bool = false,
     /// Keep condition-only locals as `Int32`.
     bool_locals: bool = false,
@@ -155,6 +160,10 @@ pub fn udonType(vt: ValType) []const u8 {
 }
 
 /// Position of a value type in tables indexed by type.
+pub fn uintType(ty: ValType) []const u8 {
+    return if (ty == .i32) "SystemUInt32" else "SystemUInt64";
+}
+
 pub fn typeIndex(vt: ValType) usize {
     return switch (vt) {
         .i32 => 0,
@@ -210,6 +219,9 @@ pub const Func = struct {
     /// `SystemBoolean` (`liveness.boolLocals`).
     bool_locals: []bool = &.{},
     byte_locals: []bool = &.{},
+    unsigned: []bool = &.{},
+    shadow_start: usize = 0,
+    shadow_end: usize = 0,
     trampoline: Label = 0,
     dispatch_id: ?u32 = null,
 };
@@ -222,7 +234,7 @@ pub const FieldAccess = struct { sym: Sym, type_name: []const u8, is_setter: boo
 
 const PoolKey = struct { size: u8, bits: u64 };
 const TypedConst = struct { ty: ValType, bits: u64 };
-const PooledConst = struct { sym: Sym, ty: ValType, offset: u32 };
+const PooledConst = struct { sym: Sym, ty: ValType, offset: u32, unsigned: bool = false };
 const EventBinding = struct { label: []const u8, func: u32 };
 const SymbolField = struct { sym: Sym, type_name: []const u8, address: u32 };
 
@@ -247,6 +259,9 @@ pub const Translator = struct {
 
     // ---- constants ----
     consts: std.AutoHashMapUnmanaged(TypedConst, Sym) = .empty,
+    shared_temp_slots: std.StringHashMapUnmanaged(std.ArrayList(Sym)) = .empty,
+    unsigned_consts: std.AutoHashMapUnmanaged(TypedConst, Sym) = .empty,
+    unsigned_arrays: [2]?Sym = @splat(null),
     pooled: std.ArrayList(PooledConst) = .empty,
     pool_bytes: std.ArrayList(u8) = .empty,
     pool_offsets: std.AutoHashMapUnmanaged(PoolKey, u32) = .empty,
@@ -399,12 +414,20 @@ pub const Translator = struct {
             self.mod.codes = try callgraph.directTableCalls(self.arena(), self.mod, self.table, self.num_imported_funcs);
         if (!self.options.disable.narrowing or !self.options.disable.projection_cse or !self.options.disable.address_cse or !self.options.disable.local_projections) {
             const codes = try self.arena().dupe(wasm.module.Code, self.mod.codes);
-            for (codes, self.mod.funcs) |*code, i| {
+            for (codes, self.mod.funcs, self.funcs[self.num_imported_funcs..]) |*code, i, *func| {
                 const params = self.mod.types_[i].params;
+                func.shadow_start = params.len;
+                for (code.locals) |g| func.shadow_start += g.count;
                 if (!self.options.disable.narrowing or !self.options.disable.projection_cse or !self.options.disable.address_cse)
                     code.* = try @import("narrow.zig").optimize(self.arena(), code.*, params.len, !self.options.disable.narrowing, !self.options.disable.projection_cse, !self.options.disable.address_cse);
-                if (!self.options.disable.local_projections)
+                func.shadow_end = params.len;
+                for (code.locals) |g| func.shadow_end += g.count;
+                if (!self.options.disable.local_projections) {
+                    const previous_body = code.body;
                     code.* = try @import("projections.zig").optimize(self.arena(), code.*, params);
+                    if (!self.options.disable.narrowing and code.body.ptr != previous_body.ptr)
+                        code.* = try @import("narrow.zig").optimize(self.arena(), code.*, params.len, true, false, false);
+                }
             }
             self.mod.codes = codes;
         }
@@ -635,7 +658,23 @@ pub const Translator = struct {
             self.dispatch_expected = try self.a.declare(.{ .name = "__ind_type", .type_name = "SystemInt32", .init = .{ .int32 = 0 } });
     }
 
+    // A managed reference can travel untouched through a Wasm i32, a
+    // global, or another function. Reinterpreting it in a numeric array
+    // at a copy boundary would change the host ABI.
+    fn hasHandleResults(self: *const Translator) bool {
+        for (self.funcs[0..self.num_imported_funcs], 0..) |f, i| {
+            if (f.ty.results.len == 0 or f.ty.results[0] != .i32) continue;
+            if (self.field_access.get(@intCast(i))) |field| {
+                if (nodes.AbiType.of(field.type_name) == .handle) return true;
+            } else if (nodes.parseSignature(f.import.?.name)) |sig| {
+                if (sig.returnsValue() and nodes.AbiType.of(sig.ret) == .handle) return true;
+            }
+        }
+        return false;
+    }
+
     fn planFunctions(self: *Translator) Error!void {
+        const handles = self.hasHandleResults();
         const a = self.arena();
         for (self.funcs, 0..) |*f, i| {
             if (f.import != null or !f.reachable) continue;
@@ -654,11 +693,17 @@ pub const Translator = struct {
             if (self.options.disable.bool_locals) @memset(f.bool_locals, false);
             f.byte_locals = try @import("liveness.zig").byteLocals(a, f.ty.params.len, f.local_types, code.body);
             if (self.options.disable.byte_operators or self.options.disable.pending_loads) @memset(f.byte_locals, false);
+            f.unsigned = if (self.options.disable.unsigned_locals) blk: {
+                const disabled = try a.alloc(bool, n_locals);
+                @memset(disabled, false);
+                break :blk disabled;
+            } else try @import("unsigned_locals.zig").select(a, f.ty.params.len, f.local_types, code.body, handles, f.bool_locals, f.byte_locals);
             for (f.locals, f.local_types, f.bool_locals, f.byte_locals, 0..) |*s, ty, is_bool, is_byte, li| {
+                const repr = if (is_bool) "SystemBoolean" else if (is_byte) "SystemByte" else if (f.unsigned[li]) uintType(ty) else udonType(ty);
                 s.* = try self.a.declare(.{
                     .name = try self.name("__{s}_{c}{d}__", .{ f.name, @as(u8, if (li < f.ty.params.len) 'P' else 'L'), li }),
-                    .type_name = if (is_bool) "SystemBoolean" else if (is_byte) "SystemByte" else udonType(ty),
-                    .init = if (is_bool or is_byte) .null_ else zeroInit(ty),
+                    .type_name = repr,
+                    .init = zeroOf(repr),
                 });
             }
             f.entry = try self.a.newLabel();
@@ -669,7 +714,7 @@ pub const Translator = struct {
                 f.ret_label = try self.a.newLabel();
             } else if (!f.in_table and f.direct_callers == 0 and !is_start) {
                 f.ret = .halt;
-            } else if (!self.options.disable.stack_return and self.cg.recursive[i] and !f.in_table and self.mayReenter(@intCast(i), @intCast(i))) {
+            } else if (!self.options.disable.stack_return and !f.in_table) {
                 f.ret = .stack;
             } else {
                 f.ret = .indirect;
@@ -1019,6 +1064,32 @@ pub const Translator = struct {
         return sym;
     }
 
+    pub fn sharedTemp(self: *Translator, repr: []const u8, index: usize) Error!Sym {
+        const pool = try self.shared_temp_slots.getOrPut(self.arena(), repr);
+        if (!pool.found_existing) pool.value_ptr.* = .empty;
+        if (index < pool.value_ptr.items.len) return pool.value_ptr.items[index];
+        var name_ = try self.name("__tmp_{s}_{d}", .{ repr, index });
+        while (self.a.find(name_) != null) name_ = try self.name("{s}_", .{name_});
+        const sym = try self.a.declare(.{ .name = name_, .type_name = repr, .init = zeroOf(repr) });
+        try pool.value_ptr.append(self.arena(), sym);
+        return sym;
+    }
+
+    pub fn unsignedConst(self: *Translator, ty: ValType, bits: u64) Error!Sym {
+        const g = try self.unsigned_consts.getOrPut(self.arena(), .{ .ty = ty, .bits = bits });
+        if (g.found_existing) return g.value_ptr.*;
+        const sym = try self.a.declare(.{ .name = try self.name("__c_u{d}_{x}", .{ byteSize(ty) * 8, bits }), .type_name = uintType(ty), .init = if (ty == .i32) .{ .uint32 = @truncate(bits) } else .null_ });
+        g.value_ptr.* = sym;
+        if (ty == .i64 and bits != 0)
+            try self.pooled.append(self.arena(), .{ .sym = sym, .ty = ty, .unsigned = true, .offset = try self.poolOffset(8, bits) });
+        return sym;
+    }
+
+    pub fn unsignedArray(self: *Translator, ty: ValType) Error!Sym {
+        const slot = &self.unsigned_arrays[typeIndex(ty)];
+        return self.once(slot, if (ty == .i32) .{ .name = "__st_u32", .type_name = "SystemUInt32Array" } else .{ .name = "__st_u64", .type_name = "SystemUInt64Array" });
+    }
+
     pub fn byteSize(ty: ValType) u8 {
         return switch (ty) {
             .i32, .f32 => 4,
@@ -1347,7 +1418,7 @@ pub const Translator = struct {
             const text = try encodeBase64(self.arena(), self.pool_bytes.items);
             const src = try a.declare(.{ .name = "__kpool_b64", .type_name = "SystemString", .init = .{ .string = text } });
             try a.call(from_b64, &.{ src, pool });
-            for (self.pooled.items) |k| try a.call(switch (k.ty) {
+            for (self.pooled.items) |k| try a.call(if (k.unsigned) "SystemBitConverter.__ToUInt64__SystemByteArray_SystemInt32__SystemUInt64" else switch (k.ty) {
                 .i32 => unreachable,
                 .i64 => "SystemBitConverter.__ToInt64__SystemByteArray_SystemInt32__SystemInt64",
                 .f32 => "SystemBitConverter.__ToSingle__SystemByteArray_SystemInt32__SystemSingle",
@@ -1366,6 +1437,7 @@ pub const Translator = struct {
             "SystemSingleArray.__ctor__SystemInt32__SystemSingleArray",
             "SystemDoubleArray.__ctor__SystemInt32__SystemDoubleArray",
         };
+        for (self.unsigned_arrays, [_][]const u8{ "SystemUInt32Array.__ctor__SystemInt32__SystemUInt32Array", "SystemUInt64Array.__ctor__SystemInt32__SystemUInt64Array" }) |slot, ctor| if (slot) |sym| try a.call(ctor, &.{ c1, sym });
         for (self.store_arrays, array_ctors) |slot, ctor| if (slot) |s| try a.call(ctor, &.{ c1, s });
         if (self.utf8) |s| try a.call("SystemTextEncoding.__get_UTF8__SystemTextEncoding", &.{s});
         if (self.bool_true) |s| try a.call("SystemInt32.__op_Equality__SystemInt32_SystemInt32__SystemBoolean", &.{ c0, c0, s });

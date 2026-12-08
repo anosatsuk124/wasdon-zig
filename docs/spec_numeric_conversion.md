@@ -14,11 +14,26 @@ last written with (`docs/udon_vm.md` §3).
 | `f32` | `SystemSingle` |
 | `f64` | `SystemDouble` |
 
-There are no unsigned slots. WASM integers are sign-agnostic bit patterns;
-keeping them all in the signed .NET types means no value ever has to be
-moved between `Int32` and `UInt32` (which would need `BitConverter.GetBytes`
-plus `BitConverter.ToUInt32` — two externs and an allocation — per
-operand). Unsigned operations are computed in the signed domain (§3).
+The table gives the call ABI and default representations. The lowerer can
+keep a declared integer local and its intermediate values in `SystemUInt32`
+or `SystemUInt64`. It estimates extern savings across connected assignments
+and arithmetic, weighting loop uses more heavily. Logical shifts and
+unsigned comparisons use native unsigned operators. The model charges
+conversions at signed boundaries and selects webs with a positive balance.
+Locals that can transport an opaque host reference retain their ABI. The
+model charges conversions where an expression meets a fixed representation,
+including a Boolean, a byte, or a possible host reference.
+`--without unsigned_locals` selects the signed lowering.
+
+Unsigned constants and full-width loads can enter this representation
+directly. A load followed by modular arithmetic can stay unsigned through
+constant operands to a logical shift, ordering comparison or unsigned assignment.
+A known nonnegative value crosses the signed boundary with one
+checked conversion. An arbitrary bit pattern crosses through two reusable
+single-element arrays with a set, a `Buffer.BlockCopy`, and a get. Integer
+division by zero traps in either representation. The catalog supplies native
+unsigned division at both widths. A remainder can use
+`a - (a / b) * b` in the unsigned representation.
 
 Comparison results are `SystemBoolean` and stay that way until used as a
 number (`docs/spec_call_return_conversion.md` §5).
@@ -50,6 +65,18 @@ operand width — both as WASM requires. `Math.Round` rounds half to even, as
 Integer operations on two constants are folded, and operations with an
 identity operand (`x + 0`, `x * 1`, `x & -1`, shifts by 0) emit nothing.
 
+With `extern_fusions` enabled, a widened signed 32-bit product uses
+`Math.BigMul`. A signed quotient and remainder on the same stable inputs
+can share a `Math.DivRem` in straight-line code. If the remainder comes
+first, the lowering requires proof that computing the quotient cannot
+introduce a signed overflow trap. An integer comparison selecting its two
+operands can use `Math.Min` or `Math.Max` in the matching representation.
+Power-of-two unsigned divisors use a shift or mask. Integer absorbing
+identities evaluate outstanding loads before dropping their values.
+Float constant arithmetic preserves signed zero and leaves arithmetic
+with a NaN result to the runtime. A signed-fit proof lets a 64-bit shift
+count convert to `Int32` directly because the shift masks its own count.
+
 ## 3. Unsigned operations in the signed domain
 
 Each stack entry carries a *non-negative* flag: set for non-negative
@@ -60,7 +87,7 @@ unchanged.
 
 The forward analysis in `src/translator/dataflow.zig` starts parameters
 with unknown values and declared locals at zero. It tracks exact integer
-bits, bits known to be zero, signed non-negativity, unsigned upper bounds
+bits, bits known to be zero, signed non-negativity, unsigned intervals
 for `i32`, and whether an `i64` fits in a signed `i32`. A literal initializer
 of a private immutable global supplies an exact value. Imported and exported
 globals and globals aliased by host fields retain their runtime reads.
@@ -71,6 +98,12 @@ takes the larger upper bound. For example, the true edge of
 `x <u 16` bounds the same local by 15. The fall-through edge of
 `br_if (x <s 0)` establishes that `x` is non-negative. Assigning to
 `x` invalidates comparisons still on the stack that refer to its old value.
+Comparisons between two locals also refine both incoming intervals. For
+example, on the true edge of `x <u y`, the maximum of `x` is at most
+the maximum of `y` minus one. A write to either local invalidates the
+relationship. A constant left shift preserves a bound when its maximum
+cannot overflow, and subtraction preserves a bound when the smallest
+minuend is at least the largest subtrahend.
 Loop headers meet the initial entry with all backedges until stable.
 From the third iteration, a growing upper bound widens to the maximum
 allowed by the surviving sign fact. Lowering uses the resulting facts at
@@ -218,14 +251,17 @@ of a basic block. Each entry records which numeric comparisons were
 true or false on the incoming edge. Writing either operand invalidates
 the fact. A repeated comparison can disappear only when its Boolean
 result is a dead scratch slot and the branch is its sole consumer.
-Only direct control flow and known numeric operators and array accessors
-are eligible. Array accesses retain their order. Unknown calls, escaping
-edges or exceeding the code-size budget leave the original loop intact.
+Eligible loops can also call scalar math and conversion methods, byte-array
+readers, and `Buffer.BlockCopy`. Array reads and writes retain their order.
+Unknown calls, escaping edges or exceeding the code-size budget leave the
+original loop intact.
 
-Nontrapping integer arithmetic on constants and unmodified locals can
-execute once in a loop preheader. This includes the sign-bit flip for
-unsigned order and constant address offsets. The outermost call-free
-loop in which both operands are invariant owns the result. Divisions,
+Nontrapping integer and floating-point operations on constants, unmodified
+locals, and earlier hoisted values can execute once in a loop preheader.
+These include float arithmetic, negation, absolute value, square root,
+comparisons, selected numeric conversions, the sign-bit flip for unsigned
+order, and constant address offsets. The outermost call-free
+loop in which both operands are invariant owns the result. Integer divisions,
 remainders and loads retain their execution order. A backedge skips the
 preheader, while entry from an enclosing block executes it. Sibling
 loops may share result slots, and nested loops use distinct slots.

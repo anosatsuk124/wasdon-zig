@@ -66,9 +66,9 @@ Each heap address identifies a slot with a current type.
 Two consequences shape the translator:
 
 1. A slot must only ever be read as the type it was last written with, so
-   WASM `i32` values are kept in `SystemInt32` slots for their whole life and
-   unsigned operations are synthesized in the signed domain instead of being
-   routed through `SystemUInt32`.
+   each integer local has one physical representation. Selected computation
+   uses unsigned slots. Conversions at representation boundaries preserve
+   the original Wasm bits.
 2. Writing a different type into a slot allocates. Every slot the translator
    declares is therefore used at one type only (the checker enforces this for
    primitive types), which keeps steady-state execution allocation-free.
@@ -105,7 +105,7 @@ An event that ends inside such calls — a trap, `proc_exit`, a host call
 bound to `halt` — leaves their parked return addresses where they are. The
 real VM's stack is not cleared between events, so they stay below
 everything pushed later, unused; it grows by the depth of the abandoned
-recursion each time that happens. The emulator accepts this (and discards
+call chain each time that happens. The emulator accepts this (and discards
 them); any *other* entry left at the end of an event is still a fault.
 
 Udon Assembly from other compilers can be run with the check off. That is
@@ -176,7 +176,8 @@ on. Three facilities narrow it down:
   function — including through indirect calls.
 - **Switching optimizations off.** `wasdon-zig translate in.wasm --without
   derived,pending_loads` disables the named lowering optimizations
-  (`translate.Disable`: `frame_constants`, `typed_frames`,
+  (`translate.Disable`: `unsigned_locals`, `dataflow`, `direct_jump_tables`,
+  `extern_fusions`, `store_coalescing`, `shared_temps`, `frame_constants`, `typed_frames`,
   `direct_table_calls`, `narrowing`, `local_projections`, `projection_cse`,
   `boolean_ops`, `address_cse`, `scalar_addressing`, `induction`,
   `loop_invariants`, `loop_strip_mining`, `loop_paths`, `liveness`,

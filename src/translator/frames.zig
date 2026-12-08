@@ -6,12 +6,12 @@ const std = @import("std");
 const udon = @import("udon");
 const tr = @import("translate.zig");
 const Sym = udon.asm_.Sym;
-const Kind = enum { object, int32, int64, single, double, uint32, boolean, byte };
+const Kind = enum { object, int32, int64, single, double, uint32, uint64, boolean, byte };
 const kinds = std.enums.values(Kind);
 const Signature = struct { scalar: []const u8, array: []const u8, get: []const u8, set: []const u8, ctor: []const u8 };
 const signatures = table: {
     var table: [kinds.len]Signature = undefined;
-    for ([_][]const u8{ "SystemObject", "SystemInt32", "SystemInt64", "SystemSingle", "SystemDouble", "SystemUInt32", "SystemBoolean", "SystemByte" }, &table) |t, *sig| {
+    for ([_][]const u8{ "SystemObject", "SystemInt32", "SystemInt64", "SystemSingle", "SystemDouble", "SystemUInt32", "SystemUInt64", "SystemBoolean", "SystemByte" }, &table) |t, *sig| {
         const a = t ++ "Array";
         sig.* = .{ .scalar = t, .array = a, .get = a ++ ".__Get__SystemInt32__" ++ t, .set = a ++ ".__Set__SystemInt32_" ++ t ++ "__SystemVoid", .ctor = a ++ ".__ctor__SystemInt32__" ++ a };
     }
@@ -96,7 +96,20 @@ pub fn initialize(t: *tr.Translator, depth: Sym) tr.Error!void {
             // back into an argument. A conservative superset is sufficient.
             if (e.by_ref) {
                 var j = i;
-                while (j > 0 and code[j - 1].op == .push) : (j -= 1) mixed[code[j - 1].arg] = true;
+                while (j > 0 and code[j - 1].op == .push) j -= 1;
+                const sig = udon.nodes.parseSignature(t.a.externs.items[ins.arg]);
+                if (sig) |signature| {
+                    const args = signature.args();
+                    const results: usize = @intFromBool(signature.returnsValue());
+                    if (!signature.isGeneric() and i - j == args.len + results + @intFromBool(signature.receiver != null)) {
+                        const start = i - results - args.len;
+                        for (args, code[start..][0..args.len]) |arg, push| {
+                            if (arg.is_ref and kind(arg.type_name) != types[push.arg]) mixed[push.arg] = true;
+                        }
+                        continue;
+                    }
+                }
+                for (code[j..i]) |push| mixed[push.arg] = true;
             }
         },
         else => {},
