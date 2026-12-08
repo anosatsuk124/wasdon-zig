@@ -138,9 +138,10 @@ Externs (`src/udon/externs.zig`):
   the result type's default (or a fresh placeholder object). Tests drive a
   mock scene and assert on what the program did to it.
 
-Statistics: `Vm.stats` counts executed instructions and `EXTERN`s (total and
-per opcode); `Vm.profile()` lists signatures by execution count. These are
-the "dynamic" numbers in `docs/benchmarks.md`.
+Statistics from `Vm.stats` include total instructions and an execution
+count for each opcode. `Vm.profile()` lists EXTERN signatures by execution
+count. The [benchmark methodology](benchmark_methodology.md) defines how
+the statistics harness reports and weights these counts.
 
 CLI:
 

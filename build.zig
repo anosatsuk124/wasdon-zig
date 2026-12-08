@@ -33,6 +33,23 @@ const zig_examples = [_]struct {
     .{ .name = "julia-reference", .root = "sdk/conformance/reference/julia.zig", .optimize = .ReleaseFast, .meta = "sdk/conformance/reference/julia.meta.json" },
 };
 
+const std_bench_workloads = [_][]const u8{
+    "poly-matmul",
+    "poly-stencil",
+    "embench-crc32",
+    "embench-sha256",
+    "embench-fsm",
+    "coremark-list",
+    "algo-sort",
+    "algo-dijkstra",
+    "clbg-nbody",
+    "clbg-bintree",
+    "int64-mont",
+    "vm-dispatch",
+    "lz-codec",
+    "kmp-search",
+};
+
 /// Rust examples (Cargo workspace members). Only built with `-Drust`.
 const rust_examples = [_]struct {
     name: []const u8,
@@ -186,6 +203,37 @@ pub fn build(b: *std.Build) void {
             fixtures.addImport(b.fmt("{s}-core", .{ex.name}), core_mod);
             core_tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = core_mod })).step);
         }
+    }
+
+    const wasm_input = b.createModule(.{ .root_source_file = b.path("examples/std-bench/input.zig") });
+    const native_input = b.createModule(.{ .root_source_file = b.path("examples/std-bench/input.zig") });
+    for (std_bench_workloads) |workload| {
+        const name = b.fmt("bench-{s}", .{workload});
+        const core = b.path(b.fmt("examples/std-bench/{s}/core.zig", .{workload}));
+        const wasm_exe = b.addExecutable(.{
+            .name = name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("examples/std-bench/main.zig"),
+                .target = wasm_target,
+                .optimize = .ReleaseSmall,
+                .imports = &.{
+                    .{ .name = "udon", .module = udon_api },
+                    .{ .name = "core", .module = b.createModule(.{
+                        .root_source_file = core,
+                        .imports = &.{.{ .name = "input", .module = wasm_input }},
+                    }) },
+                },
+            }),
+        });
+        wasm_exe.entry = .disabled;
+        wasm_exe.rdynamic = true;
+        wasm_exe.stack_size = 32 * 1024;
+        examples_step.dependOn(&b.addInstallArtifact(wasm_exe, .{ .dest_dir = .{ .override = .{ .custom = "wasm" } } }).step);
+        fixtures.addAnonymousImport(b.fmt("{s}.wasm", .{name}), .{ .root_source_file = wasm_exe.getEmittedBin() });
+        fixtures.addImport(b.fmt("{s}-core", .{name}), b.createModule(.{
+            .root_source_file = core,
+            .imports = &.{.{ .name = "input", .module = native_input }},
+        }));
     }
 
     if (with_rust) {

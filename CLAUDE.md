@@ -103,6 +103,7 @@ Rule of thumb: if a file appears only because of *your* tool / editor / OS, it's
 - `docs/producer_guide.md` — producer-side guide: target features, host imports, sharing state, events, recursion, memory, and the build → translate → check → run pipeline.
 - `docs/fuzzing.md` — the fuzz and property tests (parsers, checker, emulator, translator vs a reference interpreter), how to run them, how to reproduce a failure, and the bugs they found.
 - `docs/supply-chain.md` — the seven-day minimum release age for every tool and dependency, its security exception, and where each is enforced.
+- `docs/benchmark_methodology.md` — benchmark workload coverage, measurement phases, Udon cost model, and reproducible baseline and ablation comparisons.
 - `docs/benchmarks.md` — the running record of output size and executed-instruction counts per example, including the comparison with UdonSharp.
 - `docs/language-pack-manifest.md` — interface-2 manifest, Mustache, template context, toolchains and build steps.
 - `docs/language-packs.md` — SDK host, enriched catalog, conformance suite, scaffolds, bundled/example packs, skills distribution and release verification.

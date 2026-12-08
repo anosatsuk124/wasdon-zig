@@ -874,10 +874,74 @@ arrays at the same instruction count (avoiding CLR boxing and GC allocation on
 Unity's `UdonVM`), and `i64`-heavy workloads benefit further from narrowing,
 low-word shadows, and the opt-in `--target-int64-xor-hash` flag.
 
+## Standard WebAssembly suite baseline
+
+Zig 0.16.0 built the guests at `-OReleaseSmall`. These measurements use the
+portable translator defaults and count the `Run` event. All 14 results
+matched the native kernels byte for byte. The [methodology](benchmark_methodology.md)
+defines the workload inputs, weighting model, and baseline comparison.
+
+| Benchmark | Wasm bytes | Heap slots | Static instr | Static EXTERNs | Code bytes | UASM bytes | Run instr | Run EXTERNs | Weighted cost |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `bench-poly-matmul` | 1158 | 90 | 364 | 69 | 2844 | 16381 | 276031 | 64609 | 724937 |
+| `bench-poly-stencil` | 1079 | 82 | 293 | 54 | 2284 | 13687 | 365340 | 86098 | 994816 |
+| `bench-embench-crc32` | 1997 | 70 | 237 | 45 | 1856 | 12522 | 722991 | 165895 | 1747064 |
+| `bench-embench-sha256` | 7213 | 373 | 12232 | 3023 | 97764 | 493041 | 189324 | 46391 | 486106 |
+| `bench-embench-fsm` | 1356 | 123 | 634 | 120 | 4948 | 26637 | 605378 | 119239 | 1427773 |
+| `bench-coremark-list` | 1377 | 77 | 508 | 83 | 3920 | 20564 | 125959 | 24084 | 306490 |
+| `bench-algo-sort` | 1376 | 386 | 3972 | 666 | 30488 | 148373 | 767452 | 152390 | 1951147 |
+| `bench-algo-dijkstra` | 1517 | 130 | 888 | 180 | 6988 | 37068 | 479708 | 107627 | 1238351 |
+| `bench-clbg-nbody` | 2275 | 171 | 993 | 198 | 7844 | 44838 | 706753 | 161911 | 1982945 |
+| `bench-clbg-bintree` | 1155 | 1001 | 8745 | 1540 | 67572 | 340228 | 363065 | 66025 | 944376 |
+| `bench-int64-mont` | 1205 | 127 | 507 | 98 | 3948 | 22985 | 417280 | 90123 | 978020 |
+| `bench-vm-dispatch` | 1083 | 83 | 286 | 43 | 2188 | 12377 | 190164 | 36121 | 450429 |
+| `bench-lz-codec` | 1702 | 116 | 791 | 141 | 6152 | 32067 | 879877 | 178381 | 2126281 |
+| `bench-kmp-search` | 1434 | 97 | 532 | 100 | 4144 | 22407 | 616854 | 140200 | 1527580 |
+
+Per-opcode execution counts for the same `Run` events.
+
+| Benchmark | NOP | PUSH | POP | JUMP_IF_FALSE | JUMP | EXTERN | ANNOTATION | JUMP_INDIRECT | COPY |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `bench-poly-matmul` | 0 | 201353 | 0 | 4642 | 4369 | 64609 | 0 | 0 | 1058 |
+| `bench-poly-stencil` | 0 | 270722 | 0 | 4242 | 4058 | 86098 | 0 | 0 | 220 |
+| `bench-embench-crc32` | 0 | 516129 | 0 | 20482 | 18434 | 165895 | 0 | 0 | 2051 |
+| `bench-embench-sha256` | 0 | 141471 | 0 | 703 | 681 | 46391 | 0 | 9 | 69 |
+| `bench-embench-fsm` | 0 | 418109 | 0 | 34964 | 12032 | 119239 | 0 | 3072 | 17962 |
+| `bench-coremark-list` | 0 | 89243 | 0 | 6037 | 2399 | 24084 | 0 | 0 | 4196 |
+| `bench-algo-sort` | 0 | 545671 | 0 | 26737 | 20508 | 152390 | 0 | 3422 | 18724 |
+| `bench-algo-dijkstra` | 0 | 348289 | 0 | 12359 | 4577 | 107627 | 0 | 418 | 6438 |
+| `bench-clbg-nbody` | 0 | 529019 | 0 | 5608 | 4407 | 161911 | 0 | 0 | 5808 |
+| `bench-clbg-bintree` | 0 | 262768 | 0 | 5098 | 6342 | 66025 | 0 | 2560 | 20272 |
+| `bench-int64-mont` | 0 | 297988 | 0 | 6146 | 7682 | 90123 | 0 | 3072 | 12269 |
+| `bench-vm-dispatch` | 0 | 129367 | 0 | 5354 | 4705 | 36121 | 0 | 4560 | 10057 |
+| `bench-lz-codec` | 0 | 625124 | 0 | 55875 | 4771 | 178381 | 0 | 0 | 15726 |
+| `bench-kmp-search` | 0 | 424600 | 0 | 32612 | 17360 | 140200 | 0 | 0 | 2082 |
+
+The `Load` event includes first-event initialization. Each `Read` event
+executed 13 instructions, including one EXTERN.
+
+| Benchmark | Load instr | Load EXTERNs |
+| --- | ---: | ---: |
+| `bench-poly-matmul` | 32172 | 7239 |
+| `bench-poly-stencil` | 37489 | 8649 |
+| `bench-embench-crc32` | 84006 | 18438 |
+| `bench-embench-sha256` | 21013 | 4612 |
+| `bench-embench-fsm` | 138334 | 30741 |
+| `bench-coremark-list` | 5289 | 1159 |
+| `bench-algo-sort` | 8495 | 1801 |
+| `bench-algo-dijkstra` | 39344 | 8328 |
+| `bench-clbg-nbody` | 613 | 129 |
+| `bench-clbg-bintree` | 52 | 12 |
+| `bench-int64-mont` | 34393 | 8211 |
+| `bench-vm-dispatch` | 1643 | 347 |
+| `bench-lz-codec` | 103602 | 21384 |
+| `bench-kmp-search` | 93029 | 20664 |
+
 ## How the numbers are produced
 
 ```sh
-zig build stats -Drust                       # the tables above (Markdown)
+zig build stats -- --suite std-bench         # standard-suite baseline (Markdown)
+zig build stats -Drust -- --suite examples   # existing examples
 zig build stats -Drust -Drhai -Dmruby        # … with the Rhai and mruby interpreters
 zig build stats -Dlinux=vmlinux.wasm         # … with a Linux kernel (examples/linux)
 zig build stats -Drust -- --profile wasm-bench   # plus an extern profile
@@ -885,10 +949,11 @@ zig build stats -- --emit zig-out            # also write each .uasm
 ```
 
 `test/fixtures.zig` defines each example's scenario; `test/stats.zig` runs
-exactly what `test/examples_test.zig` verifies. Static columns come from the
-translator (`Asm.Stats`) and are cross-checked against an independent parse
-of the output; dynamic columns are `Vm.stats` from the emulator
-(`docs/udon_vm.md` §5).
+the same scenarios that `test/examples_test.zig` verifies. Static columns
+come from the checker's independent count of the output. Integration tests
+cross-check heap slots, instruction count, and code bytes with the
+translator's `Asm.Stats`. Dynamic columns come from the emulator's
+`Vm.stats`.
 
 Baseline rows were measured by running the output of the translator at
 commit `7d44799` through the same emulator.

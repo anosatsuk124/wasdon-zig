@@ -39,14 +39,21 @@ pub const Call = struct { sig: []const u8, args: []const Value };
 
 pub const Fault = struct { pc: u32, message: []const u8 };
 
+/// Decoded VM operations. Invalid cells can only be reached by faulting code.
+pub const Opcode = enum(u8) { nop, push, pop, jump_if_false, jump, extern_, annotation, jump_indirect, copy, invalid };
+
 pub const Stats = struct {
     /// Instructions executed.
     instrs: u64 = 0,
     /// `EXTERN` instructions executed (also counted in `instrs`).
     externs: u64 = 0,
 
+    ops: [std.meta.fields(Opcode).len]u64 = @splat(0),
+
     pub fn sub(a: Stats, b: Stats) Stats {
-        return .{ .instrs = a.instrs - b.instrs, .externs = a.externs - b.externs };
+        var diff: Stats = .{ .instrs = a.instrs - b.instrs, .externs = a.externs - b.externs };
+        for (&diff.ops, a.ops, b.ops) |*count, after, before| count.* = after - before;
+        return diff;
     }
 };
 
@@ -105,10 +112,8 @@ pub const Resolved = struct {
 };
 
 const Cell = struct {
-    op: Op,
+    op: Opcode,
     param: u32 = 0,
-
-    const Op = enum(u8) { nop, push, pop, jump_if_false, jump, extern_, annotation, jump_indirect, copy, invalid };
 };
 
 pub const Host = struct {
@@ -199,7 +204,7 @@ pub const Vm = struct {
         @memset(self.cells, .{ .op = .invalid });
         for (prog.code) |ins| {
             var cell: Cell = .{ .op = switch (ins.op) {
-                inline else => |op| @field(Cell.Op, @tagName(op)),
+                inline else => |op| @field(Opcode, @tagName(op)),
             } };
             switch (ins.param) {
                 .none => {},
@@ -595,8 +600,9 @@ pub const Vm = struct {
         while ((pc >> 2) < cells.len) {
             if (pc & 3 != 0) return self.raise("jump to 0x{X:0>8}, which is not an instruction address", .{pc});
             const c = cells[pc >> 2];
+            if (self.stats.instrs >= self.options.max_steps) return error.StepLimit;
             self.stats.instrs += 1;
-            if (self.stats.instrs > self.options.max_steps) return error.StepLimit;
+            self.stats.ops[@intFromEnum(c.op)] += 1;
             switch (c.op) {
                 .nop => {
                     pc += 4;
@@ -754,6 +760,50 @@ test "hello world logs through Debug.Log" {
     try testing.expectEqualStrings("Hello, world!", r.vm.logs.items[0].text);
     try testing.expectEqual(@as(u64, 3), r.vm.stats.instrs);
     try testing.expectEqual(@as(u64, 1), r.vm.stats.externs);
+}
+
+test "opcode counters cover each dispatch and subtract per event" {
+    const r = try runSource(
+        \\.data_start
+        \\    message: %SystemString, "opcode profile"
+        \\    cond: %SystemBoolean, null
+        \\    dst: %SystemString, null
+        \\    ret: %SystemUInt32, 4294967292u
+        \\.data_end
+        \\.code_start
+        \\    .export go
+        \\    go:
+        \\        NOP
+        \\        ANNOTATION, 0
+        \\        PUSH, message
+        \\        POP
+        \\        PUSH, message
+        \\        PUSH, dst
+        \\        COPY
+        \\        PUSH, cond
+        \\        JUMP_IF_FALSE, log
+        \\        JUMP, log
+        \\    log:
+        \\        PUSH, dst
+        \\        EXTERN, "UnityEngineDebug.__Log__SystemObject__SystemVoid"
+        \\        JUMP_INDIRECT, ret
+        \\.code_end
+    , "missing");
+    defer finish(r);
+    try testing.expect(r.vm.setVar("cond", .{ .boolean = true }));
+    try testing.expect(try r.vm.runEvent("go"));
+    const first = r.vm.stats;
+    try testing.expectEqualSlices(u64, &.{ 1, 5, 1, 1, 1, 1, 1, 1, 1, 0 }, &first.ops);
+    try testing.expect(r.vm.setVar("cond", .{ .boolean = false }));
+    try testing.expect(try r.vm.runEvent("go"));
+    const second = r.vm.stats.sub(first);
+    try testing.expectEqualSlices(u64, &.{ 1, 5, 1, 1, 0, 1, 1, 1, 1, 0 }, &second.ops);
+    for ([_]Stats{ first, second, r.vm.stats }) |stats| {
+        var sum: u64 = 0;
+        for (stats.ops) |count| sum += count;
+        try testing.expectEqual(stats.instrs, sum);
+        try testing.expectEqual(stats.externs, stats.ops[@intFromEnum(Opcode.extern_)]);
+    }
 }
 
 test "arithmetic, COPY direction, and conditional jump" {

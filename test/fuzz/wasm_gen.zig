@@ -124,26 +124,26 @@ const float_bin = [_][]const u8{ "add", "sub", "mul", "div", "min", "max", "copy
 pub const ops = blk: {
     @setEvalBranchQuota(100_000);
     break :blk family("i32", &.{"eqz"}, 0x45, .test_) ++ family("i32", &int_cmp, 0x46, .compare) ++
-    family("i64", &.{"eqz"}, 0x50, .test_) ++ family("i64", &int_cmp, 0x51, .compare) ++
-    family("f32", &float_cmp, 0x5B, .compare) ++ family("f64", &float_cmp, 0x61, .compare) ++
-    family("i32", &int_un, 0x67, .unary) ++ family("i32", &int_bin, 0x6A, .binary) ++
-    family("i64", &int_un, 0x79, .unary) ++ family("i64", &int_bin, 0x7C, .binary) ++
-    family("f32", &float_un, 0x8B, .unary) ++ family("f32", &float_bin, 0x92, .binary) ++
-    family("f64", &float_un, 0x99, .unary) ++ family("f64", &float_bin, 0xA0, .binary) ++
-    conversions(&.{
-        "i32.wrap_i64",        "i32.trunc_f32_s",     "i32.trunc_f32_u",     "i32.trunc_f64_s",
-        "i32.trunc_f64_u",     "i64.extend_i32_s",    "i64.extend_i32_u",    "i64.trunc_f32_s",
-        "i64.trunc_f32_u",     "i64.trunc_f64_s",     "i64.trunc_f64_u",     "f32.convert_i32_s",
-        "f32.convert_i32_u",   "f32.convert_i64_s",   "f32.convert_i64_u",   "f32.demote_f64",
-        "f64.convert_i32_s",   "f64.convert_i32_u",   "f64.convert_i64_s",   "f64.convert_i64_u",
-        "f64.promote_f32",     "i32.reinterpret_f32", "i64.reinterpret_f64", "f32.reinterpret_i32",
-        "f64.reinterpret_i64",
-    }, 0xA7, false) ++
-    conversions(&.{ "i32.extend8_s", "i32.extend16_s", "i64.extend8_s", "i64.extend16_s", "i64.extend32_s" }, 0xC0, false) ++
-    conversions(&.{
-        "i32.trunc_sat_f32_s", "i32.trunc_sat_f32_u", "i32.trunc_sat_f64_s", "i32.trunc_sat_f64_u",
-        "i64.trunc_sat_f32_s", "i64.trunc_sat_f32_u", "i64.trunc_sat_f64_s", "i64.trunc_sat_f64_u",
-    }, 0x00, true);
+        family("i64", &.{"eqz"}, 0x50, .test_) ++ family("i64", &int_cmp, 0x51, .compare) ++
+        family("f32", &float_cmp, 0x5B, .compare) ++ family("f64", &float_cmp, 0x61, .compare) ++
+        family("i32", &int_un, 0x67, .unary) ++ family("i32", &int_bin, 0x6A, .binary) ++
+        family("i64", &int_un, 0x79, .unary) ++ family("i64", &int_bin, 0x7C, .binary) ++
+        family("f32", &float_un, 0x8B, .unary) ++ family("f32", &float_bin, 0x92, .binary) ++
+        family("f64", &float_un, 0x99, .unary) ++ family("f64", &float_bin, 0xA0, .binary) ++
+        conversions(&.{
+            "i32.wrap_i64",        "i32.trunc_f32_s",     "i32.trunc_f32_u",     "i32.trunc_f64_s",
+            "i32.trunc_f64_u",     "i64.extend_i32_s",    "i64.extend_i32_u",    "i64.trunc_f32_s",
+            "i64.trunc_f32_u",     "i64.trunc_f64_s",     "i64.trunc_f64_u",     "f32.convert_i32_s",
+            "f32.convert_i32_u",   "f32.convert_i64_s",   "f32.convert_i64_u",   "f32.demote_f64",
+            "f64.convert_i32_s",   "f64.convert_i32_u",   "f64.convert_i64_s",   "f64.convert_i64_u",
+            "f64.promote_f32",     "i32.reinterpret_f32", "i64.reinterpret_f64", "f32.reinterpret_i32",
+            "f64.reinterpret_i64",
+        }, 0xA7, false) ++
+        conversions(&.{ "i32.extend8_s", "i32.extend16_s", "i64.extend8_s", "i64.extend16_s", "i64.extend32_s" }, 0xC0, false) ++
+        conversions(&.{
+            "i32.trunc_sat_f32_s", "i32.trunc_sat_f32_u", "i32.trunc_sat_f64_s", "i32.trunc_sat_f64_u",
+            "i64.trunc_sat_f32_s", "i64.trunc_sat_f32_u", "i64.trunc_sat_f64_s", "i64.trunc_sat_f64_u",
+        }, 0x00, true);
 };
 
 pub const Op = u8;

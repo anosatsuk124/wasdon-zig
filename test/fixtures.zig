@@ -14,8 +14,12 @@ const udon = wasdon.udon;
 const Vm = udon.vm.Vm;
 const Value = udon.vm.Value;
 
+pub const Category = enum { dense_numeric, bit_manipulation, control_flow, data_structures, bytes };
+
 pub const Example = struct {
     name: []const u8,
+    /// Standard benchmark category, or null for the Unity and host examples.
+    category: ?Category = null,
     /// The module to translate; empty when `uasm` is given.
     wasm: []const u8 = "",
     /// `__udon_meta` JSON kept beside the module instead of in it.
@@ -690,7 +694,63 @@ fn linuxVerify(vm: *Vm) !void {
     try std.testing.expectEqual(udon.vm.LogLevel.err, vm.logs.items[vm.logs.items.len - 1].level);
 }
 
-pub const examples = zig_examples ++ bench_examples ++ rust_examples ++ rhai_examples ++ mruby_examples ++ linux_examples;
+const bench_seed: u32 = 0x6a09e667;
+pub const bench_load = "Load";
+pub const bench_run = "Run";
+pub const bench_read = "Read";
+
+const std_bench_examples = [_]Example{
+    standardBenchmark("bench-poly-matmul", .dense_numeric, @embedFile("bench-poly-matmul.wasm"), @import("bench-poly-matmul-core").State),
+    standardBenchmark("bench-poly-stencil", .dense_numeric, @embedFile("bench-poly-stencil.wasm"), @import("bench-poly-stencil-core").State),
+    standardBenchmark("bench-embench-crc32", .bit_manipulation, @embedFile("bench-embench-crc32.wasm"), @import("bench-embench-crc32-core").State),
+    standardBenchmark("bench-embench-sha256", .bit_manipulation, @embedFile("bench-embench-sha256.wasm"), @import("bench-embench-sha256-core").State),
+    standardBenchmark("bench-embench-fsm", .control_flow, @embedFile("bench-embench-fsm.wasm"), @import("bench-embench-fsm-core").State),
+    standardBenchmark("bench-coremark-list", .data_structures, @embedFile("bench-coremark-list.wasm"), @import("bench-coremark-list-core").State),
+    standardBenchmark("bench-algo-sort", .data_structures, @embedFile("bench-algo-sort.wasm"), @import("bench-algo-sort-core").State),
+    standardBenchmark("bench-algo-dijkstra", .data_structures, @embedFile("bench-algo-dijkstra.wasm"), @import("bench-algo-dijkstra-core").State),
+    standardBenchmark("bench-clbg-nbody", .dense_numeric, @embedFile("bench-clbg-nbody.wasm"), @import("bench-clbg-nbody-core").State),
+    standardBenchmark("bench-clbg-bintree", .data_structures, @embedFile("bench-clbg-bintree.wasm"), @import("bench-clbg-bintree-core").State),
+    standardBenchmark("bench-int64-mont", .bit_manipulation, @embedFile("bench-int64-mont.wasm"), @import("bench-int64-mont-core").State),
+    standardBenchmark("bench-vm-dispatch", .control_flow, @embedFile("bench-vm-dispatch.wasm"), @import("bench-vm-dispatch-core").State),
+    standardBenchmark("bench-lz-codec", .bytes, @embedFile("bench-lz-codec.wasm"), @import("bench-lz-codec-core").State),
+    standardBenchmark("bench-kmp-search", .bytes, @embedFile("bench-kmp-search.wasm"), @import("bench-kmp-search-core").State),
+};
+
+fn standardBenchmark(name: []const u8, category: Category, wasm: []const u8, comptime State: type) Example {
+    return .{
+        .name = name,
+        .category = category,
+        .wasm = wasm,
+        .scenario = bench_load ++ "," ++ bench_run ++ "," ++ bench_read,
+        .setup = Bench(State).setup,
+        .verify = Bench(State).verify,
+    };
+}
+
+fn Bench(comptime State: type) type {
+    return struct {
+        fn setup(vm: *Vm) !void {
+            const output = try vm.newArray("SystemByteArray", @sizeOf(@FieldType(State, "output")));
+            try std.testing.expect(vm.setVar("seed", .{ .int32 = @bitCast(bench_seed) }));
+            try std.testing.expect(vm.setVar("output", .{ .array = output }));
+        }
+
+        fn verify(vm: *Vm) !void {
+            var native: State = undefined;
+            native.init(bench_seed);
+            native.run();
+            if (@hasDecl(State, "valid")) try std.testing.expect(native.valid());
+            // Wasm linear memory is little-endian. Output arrays use integer
+            // elements, including the raw bit patterns of floating results.
+            if (@import("builtin").cpu.arch.endian() == .big) {
+                for (&native.output) |*word| word.* = std.mem.nativeToLittle(@TypeOf(word.*), word.*);
+            }
+            try std.testing.expectEqualSlices(u8, std.mem.asBytes(&native.output), vm.getVar("output").?.array.bytes);
+        }
+    };
+}
+
+pub const examples = zig_examples ++ bench_examples ++ rust_examples ++ rhai_examples ++ mruby_examples ++ linux_examples ++ std_bench_examples;
 
 pub fn find(name: []const u8) ?Example {
     for (examples) |e| if (std.mem.eql(u8, e.name, name)) return e;
@@ -711,6 +771,8 @@ pub const Result = struct {
     prog: *udon.program.Program,
     vm: *Vm,
     steps: []const udon.vm.EventStat,
+    /// Extern deltas for the standard benchmark Run event, in resolved order.
+    work_externs: ?[]const u64 = null,
     /// Set when the scenario stopped on a fault.
     fault: ?udon.vm.Fault = null,
 
@@ -728,7 +790,7 @@ pub const Result = struct {
 
 /// The shipped Unity assets (`unity/Wasdon/Examples/`).
 pub fn hasUnityAsset(ex: Example) bool {
-    if (juliaLane(ex) != null) return false;
+    if (ex.category != null or juliaLane(ex) != null) return false;
     return ex.uasm == null and (!ex.optional or std.mem.eql(u8, ex.name, "sort-bench-rs") or std.mem.eql(u8, ex.name, "grid-bench-rs"));
 }
 
@@ -783,12 +845,25 @@ pub fn run(gpa: std.mem.Allocator, ex: Example, options: wasdon.Options) !Result
 
     if (ex.setup) |f| try f(vm);
     var steps: std.ArrayList(udon.vm.EventStat) = .empty;
-    vm.runScenario(ex.scenario, &steps) catch |e| switch (e) {
+    runScenario(&result, ex, &steps) catch |e| switch (e) {
         error.OutOfMemory => return e,
         else => result.fault = vm.fault orelse .{ .pc = 0, .message = @errorName(e) },
     };
     result.steps = steps.items;
     return result;
+}
+
+fn runScenario(result: *Result, ex: Example, steps: *std.ArrayList(udon.vm.EventStat)) !void {
+    const vm = result.vm;
+    if (ex.category == null) return vm.runScenario(ex.scenario, steps);
+
+    try vm.runScenario(bench_load, steps);
+    const counts = try result.arena.allocator().alloc(u64, vm.resolved.len);
+    for (counts, vm.resolved) |*saved, ext| saved.* = ext.count;
+    try vm.runScenario(bench_run, steps);
+    for (counts, vm.resolved) |*saved, ext| saved.* = ext.count - saved.*;
+    result.work_externs = counts;
+    try vm.runScenario(bench_read, steps);
 }
 
 // ---------------------------------------------------------------------

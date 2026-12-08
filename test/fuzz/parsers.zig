@@ -79,7 +79,6 @@ test "parser: counts larger than the input are rejected before allocating" {
     // A type section claiming 2^32-1 entries in a few bytes.
     const bytes = empty_module ++ [_]u8{ 0x01, 0x05, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F };
     try parseModuleBytes(&bytes);
-
 }
 
 fn nestedModule(a: std.mem.Allocator, depth: usize) !std.ArrayList(u8) {
@@ -167,12 +166,12 @@ test "fuzz: __udon_meta JSON" {
 // ----------------------------------------------------------------------
 
 const name_parts = [_][]const u8{
-    "System",      "SystemInt32",   "SystemString", "SystemObject",  "SystemVoid",     "SystemSingle",
-    "UnityEngine", "Debug",         "Log",          "VRCSDKBase",    "SystemBoolean",  "Array",
-    "T",           "TArray",        "ListT",        "IEnumerableT",  "op_Addition",    "ctor",
-    "get_",        "set_",          "Type_",        "Event_",        "__",             ".__",
-    "_",           "SystemString_", "Ref",          "Out",           "SystemInt32Array", "VRCUdonCommonInterfacesIUdonEventReceiver",
-    "",            "Interact",      "_start",       "_update",       "\x00",           "\xff",
+    "System",      "SystemInt32",   "SystemString", "SystemObject", "SystemVoid",       "SystemSingle",
+    "UnityEngine", "Debug",         "Log",          "VRCSDKBase",   "SystemBoolean",    "Array",
+    "T",           "TArray",        "ListT",        "IEnumerableT", "op_Addition",      "ctor",
+    "get_",        "set_",          "Type_",        "Event_",       "__",               ".__",
+    "_",           "SystemString_", "Ref",          "Out",          "SystemInt32Array", "VRCUdonCommonInterfacesIUdonEventReceiver",
+    "",            "Interact",      "_start",       "_update",      "\x00",             "\xff",
 };
 
 fn namesOne(src: *Src) anyerror!void {
