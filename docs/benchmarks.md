@@ -1007,7 +1007,7 @@ instruction and EXTERN counts. The Rhai interpreter executes the full
 ## Unsigned representations, bounded dispatch and shared temporaries
 
 Across 35 workloads, the geometric mean speedup in weighted Udon instruction
-cost was **1.0167×** against `aa81320`. Each workload contributes one
+cost was **1.0168×** against `aa81320`. Each workload contributes one
 baseline-to-current ratio. These are deterministic emulator counts. The
 comparison uses the same compiled Wasm files, catalog and event scenarios
 on both revisions, with Zig 0.16.0 and Rust 1.94.0. Standard kernels measure
@@ -1015,11 +1015,11 @@ on both revisions, with Zig 0.16.0 and Rust 1.94.0. Standard kernels measure
 
 | Comparison | Instructions | EXTERNs | Weighted cost | Code bytes | Heap slots |
 |---|---:|---:|---:|---:|---:|
-| All workloads, including Rust and Rhai (35) | 1.0179× | 1.0197× | 1.0167× | 1.0196× | 1.0937× |
+| All workloads, including Rust and Rhai (35) | 1.0179× | 1.0198× | 1.0168× | 1.0196× | 1.0932× |
 | Standard kernels (14) | 1.0405× | 1.0465× | 1.0400× | 1.0191× | 1.0474× |
-| Default suite (27) | 1.0223× | 1.0244× | 1.0213× | 1.0180× | 1.0662× |
+| Default suite (27) | 1.0224× | 1.0245× | 1.0213× | 1.0180× | 1.0661× |
 | Rhai interpreter (1) | 1.0167× | 1.0131× | 1.0128× | 1.0135× | 1.3288× |
-| Original snapshot to this revision (27) | 1.0337× | 1.0399× | 1.0331× | 1.0249× | 1.0730× |
+| Original snapshot to this revision (27) | 1.0337× | 1.0400× | 1.0331× | 1.0249× | 1.0730× |
 
 VM dispatch executed 4,560 fewer EXTERNs.
 CRC32 eliminated 16,384 and KMP search eliminated 16,432.
@@ -1030,7 +1030,7 @@ EXTERN count. The largest relative increase in weighted cost was 0.25% for
 
 | Workload | Executed instructions | Executed EXTERNs | Weighted cost | Code bytes | Heap slots |
 |---|---:|---:|---:|---:|---:|
-| `wasm-bench` | 41,029 → 40,038 | 7,402 → 7,374 | 96,565 → 95,629 | 92,760 → 88,492 | 997 → 797 |
+| `wasm-bench` | 41,029 → 39,960 | 7,402 → 7,348 | 96,565 → 95,421 | 92,760 → 88,492 | 997 → 798 |
 | `udon-orbit` | 8,123 → 8,123 | 1,926 → 1,926 | 22,536 → 22,536 | 1,484 → 1,484 | 68 → 71 |
 | `pi` | 316,043 → 315,803 | 65,317 → 65,257 | 807,724 → 807,124 | 4,908 → 4,832 | 106 → 107 |
 | `mandelbrot` | 4,173,716 → 4,173,460 | 866,655 → 866,591 | 9,712,342 → 9,711,702 | 7,680 → 7,636 | 208 → 202 |
@@ -1048,7 +1048,7 @@ EXTERN count. The largest relative increase in weighted cost was 0.25% for
 | `udon-orbit-rs` | 6,928 → 6,917 | 1,628 → 1,626 | 18,661 → 18,627 | 1,320 → 1,232 | 66 → 67 |
 | `bench-rs` | 1,125,963 → 1,125,963 | 149,492 → 149,492 | 2,219,903 → 2,219,903 | 93,028 → 92,404 | 1,357 → 940 |
 | `sort-bench-rs` | 3,504 → 3,504 | 665 → 665 | 8,377 → 8,377 | 16,180 → 16,180 | 130 → 122 |
-| `grid-bench-rs` | 545,067 → 545,069 | 122,265 → 122,265 | 1,314,234 → 1,314,260 | 44,800 → 42,980 | 293 → 293 |
+| `grid-bench-rs` | 545,067 → 545,069 | 122,265 → 122,265 | 1,314,234 → 1,314,260 | 44,800 → 42,980 | 293 → 297 |
 | `bench-wasi-rs` | 560,986 → 561,012 | 94,273 → 94,291 | 1,196,379 → 1,196,655 | 538,036 → 524,340 | 3,295 → 2,555 |
 | `rhai-bench-rs` | 636,999,583 → 626,558,604 | 114,107,853 → 112,633,153 | 1,571,968,748 → 1,552,037,528 | 10,096,180 → 9,961,924 | 67,867 → 51,072 |
 | `bench-poly-matmul` | 276,031 → 276,031 | 64,609 → 64,609 | 724,937 → 724,937 | 2,844 → 2,844 | 90 → 86 |
@@ -1077,7 +1077,7 @@ above controls for input differences.
 
 | Workload | Executed instructions | Executed EXTERNs | Weighted cost | Code bytes | Heap slots |
 |---|---:|---:|---:|---:|---:|
-| `wasm-bench` | 41,949 → 40,038 | 7,669 → 7,374 | 98,939 → 95,629 | 94,280 → 88,492 | 998 → 797 |
+| `wasm-bench` | 41,949 → 39,960 | 7,669 → 7,348 | 98,939 → 95,421 | 94,280 → 88,492 | 998 → 798 |
 | `udon-orbit` | 8,123 → 8,123 | 1,926 → 1,926 | 22,536 → 22,536 | 1,484 → 1,484 | 68 → 71 |
 | `pi` | 316,043 → 315,803 | 65,317 → 65,257 | 807,724 → 807,124 | 4,908 → 4,832 | 106 → 107 |
 | `mandelbrot` | 4,173,722 → 4,173,460 | 866,657 → 866,591 | 9,712,358 → 9,711,702 | 7,704 → 7,636 | 208 → 202 |

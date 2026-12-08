@@ -3445,3 +3445,21 @@ test "a concrete DivRem reference keeps the live recursion parameter in an Int32
         try testing.expectEqual(@as(u64, if (off) 4 else 0), externCount(&p, "SystemObjectArray.__Set__SystemInt32_SystemObject__SystemVoid"));
     }
 }
+
+test "a widened signed invariant feeds an Int64 multiply in the preheader" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const mod = try simpleModule(arena.allocator(), &.{ .i32, .i64 }, &.{.{ .ty = .i32, .count = 2 }}, &.{
+        .{ .global_get = 0 },                                                                                                                                                                              .{ .local_set = 0 }, .{ .i32_const = 3 }, .{ .local_set = 1 },
+        loop(&.{ .{ .local_get = 0 }, .i64_extend_i32_s, .{ .i64_const = 3 }, .i64_mul, .{ .global_set = 1 }, .{ .local_get = 1 }, .{ .i32_const = 1 }, .i32_sub, .{ .local_tee = 1 }, .{ .br_if = 0 } }),
+    });
+    for ([_]bool{ false, true }) |off| {
+        var p = try loadWith(mod, null, .{ .loop_invariants = off });
+        defer p.deinit();
+        _ = p.vm.setVar("__G__g0", .{ .int32 = -17 });
+        _ = try p.vm.runEvent("run");
+        try testing.expectEqual(Value{ .int64 = -51 }, p.global("__G__g1"));
+        try testing.expectEqual(@as(u64, if (off) 3 else 1), externCount(&p, "SystemConvert.__ToInt64__SystemInt32__SystemInt64"));
+        try testing.expectEqual(@as(u64, if (off) 3 else 1), externCount(&p, "SystemInt64.__op_Multiplication__SystemInt64_SystemInt64__SystemInt64"));
+    }
+}

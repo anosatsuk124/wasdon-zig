@@ -2642,9 +2642,8 @@ const Lowerer = struct {
             self.stack.items[self.stack.items.len - 1].nonneg = true;
             return;
         }
-        const s = try self.operand(&a);
-        try self.release(a);
-        try self.result(.i64, "SystemConvert.__ToInt64__SystemInt32__SystemInt64", &.{s});
+        try self.push(a);
+        try self.simple(.i64, 1, "SystemConvert.__ToInt64__SystemInt32__SystemInt64");
         if (!is_signed and !nonneg) {
             try self.pushConst(.i64, 0xFFFF_FFFF);
             try self.binary(.i64, .and_);
