@@ -73,6 +73,7 @@ pub const Census = struct {
     imports: std.ArrayList(ImportEntry) = .empty,
 
     atomics: [@typeInfo(wasm.instruction.Atomic.Kind).@"enum".fields.len]u64 = @splat(0),
+    cooperative: bool = false,
     memory_init: u64 = 0,
     data_drop: u64 = 0,
     multi_value_blocks: u64 = 0,
@@ -107,6 +108,7 @@ pub fn boundByMetaField(fields: []const wasm.udon_meta.Field, imp: wasm.module.I
 
 pub fn census(arena: std.mem.Allocator, mod: wasm.Module, meta: ?wasm.UdonMeta) !Census {
     var c: Census = .{ .functions = mod.codes.len, .globals = mod.globals.len, .exports = mod.exports.len, .tags = mod.tags.len };
+    c.cooperative = @import("wasi.zig").cooperative(mod, meta);
 
     var func_types: std.ArrayList(u32) = .empty;
     for (mod.imports) |imp| switch (imp.desc) {
@@ -116,7 +118,7 @@ pub fn census(arena: std.mem.Allocator, mod: wasm.Module, meta: ?wasm.UdonMeta) 
             const wasi = @import("wasi.zig");
             const from_wasi = std.mem.eql(u8, imp.module, wasi.module_name);
             var status: ImportStatus = .unknown;
-            if (from_wasi and wasi.support(imp.name) == .implemented) {
+            if (wasi.isSpawn(imp) or (c.cooperative and wasi.matches("wasi_snapshot_preview1.sched_yield", imp)) or (from_wasi and wasi.support(imp.name) == .implemented)) {
                 c.wasi_implemented += 1;
                 status = .wasi_implemented;
             } else if (from_wasi and wasi.support(imp.name) == .stubbed) {
@@ -339,6 +341,8 @@ pub fn reportJson(c: *const Census, w: *std.Io.Writer) !void {
     try json.write(c.multi_value_blocks);
     try json.objectField("atomicInstructions");
     try json.write(c.atomicTotal());
+    try json.objectField("threadMode");
+    try json.write(if (c.cooperative) "cooperative" else "single");
     try json.objectField("unknownImports");
     try json.beginArray();
     for (c.unknown_imports.items) |name| try json.write(name);
@@ -393,12 +397,11 @@ pub fn report(c: *const Census, w: *std.Io.Writer) !void {
     try w.print("globals, exports     {d}, {d} ({d} exported functions could be events)\n", .{ c.globals, c.exports, c.event_candidates });
     try w.print("imports              {d} Udon externs, {d} bound by __udon_meta, {d} unknown\n", .{ c.extern_imports, c.bound_imports, c.unknown_imports.items.len });
     if (c.wasi_implemented + c.wasi_stubbed != 0)
-        try w.print("WASI preview 1       {d} functions implemented, {d} answered \"not available\"\n", .{ c.wasi_implemented, c.wasi_stubbed });
+        try w.print("WASI imports         {d} functions implemented, {d} answered \"not available\"\n", .{ c.wasi_implemented, c.wasi_stubbed });
 
     const shared = if (c.memory) |m| m.shared else false;
-    if (shared or c.atomicTotal() != 0) {
-        // Translated, but as one thread executes them: say so.
-        try w.print("threads              {s}{d} atomic instructions, run as the one thread there is:", .{ if (shared) "shared memory, " else "", c.atomicTotal() });
+    if (shared or c.cooperative or c.atomicTotal() != 0) {
+        try w.print("threads              {s}{d} atomic instructions, {s}:", .{ if (shared) "shared memory, " else "", c.atomicTotal(), if (c.cooperative) "cooperative scheduler" else "run as the one thread there is" });
         inline for (@typeInfo(wasm.instruction.Atomic.Kind).@"enum".fields, 0..) |f, i| {
             if (c.atomics[i] != 0) try w.print(" {s} {d}", .{ f.name, c.atomics[i] });
         }

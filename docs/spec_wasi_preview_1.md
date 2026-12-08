@@ -17,7 +17,8 @@ program.
 The WASI functions are not special cases in the lowering. Before
 translation, `src/translator/wasi.zig` *links* them into the module:
 
-1. Every function import from `wasi_snapshot_preview1` is removed.
+1. Each ordinary preview 1 function import is removed. Cooperative
+   `sched_yield` is linked by the threading runtime.
 2. In its place the module gets a **defined function** of the same type,
    whose body is WebAssembly — written in `wasi.zig` as instruction arrays —
    over a handful of Udon externs.
@@ -62,6 +63,7 @@ One import is the translator's own: `wasdon.halt`, lowered to `JUMP,
 | `random_get(buf, len)` | One `UnityEngine.Random.Range(0, 256)` per byte. Not cryptographic. |
 | `fd_fdstat_get(fd, stat)` | fds 0–2: a zeroed `fdstat` with file type `character_device` (2) and no rights. Others: `badf`. |
 | `fd_seek(fd, offset, whence, newoffset)` | `*newoffset = 0`, `spipe`. |
+| `sched_yield()` | Gives other runnable cooperative threads a turn and returns `success`. In single-thread mode it immediately returns `success`. |
 
 The line buffering exists because the Unity console has no notion of a
 partial line: `printf("a"); printf("b\n");` must be one entry, and a
@@ -77,7 +79,7 @@ it at every newline instead of at exit.
 
 | Result | Functions | Why |
 |---|---|---|
-| `success` | `fd_close`, `fd_sync`, `fd_datasync`, `fd_fdstat_set_flags`, `sched_yield` | harmless |
+| `success` | `fd_close`, `fd_sync`, `fd_datasync`, `fd_fdstat_set_flags` | harmless |
 | `badf` | `fd_prestat_get`, `fd_prestat_dir_name`, `fd_filestat_get` | "no such descriptor" is how libc learns there are no preopened directories |
 | `spipe` | `fd_tell`, `fd_pread`, `fd_pwrite` | "cannot seek": callers that try positional I/O first (Zig's `std` does) fall back to `fd_read` / `fd_write` |
 | `nosys` | every other function of the interface: `path_*`, `sock_*`, `poll_oneoff`, `fd_readdir`, `clock_res_get`, `proc_raise`, … | there are no files, sockets or signals |
@@ -115,9 +117,9 @@ as they are. Nothing runs again unless the module exports other events.
 | `std::process::exit`; returning from `main` | `proc_exit` |
 | panics | the message goes to stderr (a warning in the console), then `unreachable` traps |
 
-What does not: anything that opens a file, a socket, or a thread. The
-calls fail with an error the program can handle; they do not stop the
-translation.
+File and socket opens return errors. Programs targeting wasi-threads can
+spawn cooperative workers using the separate `wasi.thread-spawn` ABI.
+[WASI thread support](spec_multithreading.md)
 
 Measured examples: `examples/wasi-hello` (Zig `std`),
 `examples/bench/wasi-rs` (Rust `std`), `examples/rhai-bench` — the Rhai
@@ -167,7 +169,7 @@ better possible:
 ## 8. Limits
 
 - stdout and stderr only; no standard input, files, directories, sockets,
-  polling, signals or threads.
+  polling or signals.
 - No arguments and no environment variables.
 - Output is decoded per buffer: a multi-byte UTF-8 character split across
   two `fd_write` buffers is decoded as two invalid sequences.

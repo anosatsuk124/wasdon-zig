@@ -109,6 +109,7 @@ const Inliner = struct {
     pub fn visit(p: *Inliner, a: A, site: ast.Site, op: I, out: *List) !bool {
         if (op != .call) return false;
         const g = op.call;
+        if (p.t.scheduler) |s| if (s.isBuiltin(g)) return false;
         if (g == p.caller or g < p.t.num_imported_funcs or g >= p.t.funcs.len or p.t.cg.recursive[g]) return false;
         const f = p.t.funcs[g];
         if (f.ty.results.len > 1) return false;

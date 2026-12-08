@@ -27,6 +27,17 @@ const Module = wasm.Module;
 
 pub const module_name = "wasi_snapshot_preview1";
 
+pub fn isSpawn(imp: wasm.module.Import) bool {
+    return imp.desc == .func and
+        (matches("wasi.thread-spawn", imp) or matches("wasdon.thread_spawn", imp));
+}
+
+pub fn cooperative(mod: Module, meta: ?wasm.UdonMeta) bool {
+    if (meta) |m| if (m.options.threads) |mode| return mode == .cooperative;
+    for (mod.imports) |imp| if (isSpawn(imp)) return true;
+    return false;
+}
+
 /// `errno` values the shims return.
 pub const errno = struct {
     pub const success = 0;
@@ -438,6 +449,7 @@ pub fn matches(pattern: []const u8, imp: wasm.module.Import) bool {
 fn how(
     imp: wasm.module.Import,
     ty: FuncType,
+    threaded: bool,
     bindings: []const Binding,
     existing_fields: []const Field,
     strict: bool,
@@ -445,6 +457,14 @@ fn how(
     offender: *[]const u8,
 ) LinkError!How {
     offender.* = imp.name;
+    if (isSpawn(imp)) {
+        if (!sameTypes(ty.params, &.{.i32}) or !sameTypes(ty.results, &.{.i32})) return error.WasiSignatureMismatch;
+        return if (threaded) .keep else .{ .constant = -1 };
+    }
+    if (threaded and matches("wasi_snapshot_preview1.sched_yield", imp)) {
+        if (ty.params.len != 0 or !sameTypes(ty.results, &.{.i32})) return error.WasiSignatureMismatch;
+        return .keep;
+    }
     if (std.mem.eql(u8, imp.module, module_name)) {
         const known = find(imp.name) orelse return if (strict) error.WasiUnknownImport else .{ .constant = errno.nosys };
         const s = known.shim orelse return .{ .constant = known.result };
@@ -487,6 +507,20 @@ pub fn link(
     offender: *[]const u8,
     stubbed_count: ?*u32,
 ) LinkError!Module {
+    return linkWithThreads(arena, mod, cooperative(mod, null), bindings, strict, stub_unknown, fields_out, offender, stubbed_count);
+}
+
+pub fn linkWithThreads(
+    arena: std.mem.Allocator,
+    mod: Module,
+    threaded: bool,
+    bindings: []const Binding,
+    strict: bool,
+    stub_unknown: bool,
+    fields_out: *std.ArrayList(Field),
+    offender: *[]const u8,
+    stubbed_count: ?*u32,
+) LinkError!Module {
     var old_func_imports: u32 = 0;
     for (mod.imports) |imp| old_func_imports += @intFromBool(imp.desc == .func);
 
@@ -500,7 +534,7 @@ pub fn link(
         var k: u32 = 0;
         for (mod.imports) |imp| {
             if (imp.desc != .func) continue;
-            hows[k] = try how(imp, mod.types_[imp.desc.func], bindings, existing_fields, strict, stub_unknown, offender);
+            hows[k] = try how(imp, mod.types_[imp.desc.func], threaded, bindings, existing_fields, strict, stub_unknown, offender);
             switch (hows[k]) {
                 .keep, .constant => {},
                 .shim => |s| collect(s.body, &needed),

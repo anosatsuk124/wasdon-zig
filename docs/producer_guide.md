@@ -38,11 +38,19 @@ two `i64` words or an address into linear memory. Udon executes the lane
 operations through scalar externs, so profile the translated event when
 choosing between vector and scalar kernels. [SIMD representation and costs](spec_simd.md)
 
-A module built with threads — shared memory, atomic instructions — is
-translated as the one thread the Udon VM has executes it: atomics become
-ordinary accesses, and a wait that nothing could end is a trap
-(`docs/spec_linear_memory.md` §12). There is no reason to build for
-threads on purpose; this is for modules that already are.
+To run workers, import `wasi.thread-spawn(i32) -> i32` and export
+`wasi_thread_start(i32 tid, i32 arg)` with no result. Pass a pointer to
+the worker's startup record in shared memory. Give each worker its own
+linear-memory stack and TLS region. Check for a negative spawn result
+before joining. The default pool accommodates main and seven workers.
+Use naturally aligned futex words in shared memory, publish the completion
+flag, and notify waiters on that word. Loop on the flag when joining.
+The workers run during the current Udon event and share its time budget.
+[Thread options and scheduling](spec_multithreading.md)
+
+Shared memory or atomic instructions alone use the single-thread lowering.
+Explicitly select `"threads": "cooperative"` under `options` to use the
+scheduler in a module without a spawn import. [Linear memory §12](spec_linear_memory.md#12-shared-memory-and-atomics)
 
 Exception tags may be defined, imported or exported. Both handler formats can
 catch a throw from a direct or indirect callee. An exception escaping an event

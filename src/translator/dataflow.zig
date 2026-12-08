@@ -540,7 +540,7 @@ const Pass = struct {
                     };
                     if (p.call_facts and ins == .call and ty.params.len != 0 and stack.items.len >= ty.params.len) {
                         const callee = &p.t.funcs[i];
-                        if (callee.import == null and !callee.tail_target and !callee.in_table and callee.event_uses == 0 and !p.t.cg.recursive[i]) {
+                        if (callee.import == null and !p.t.schedulerEntry(i) and !callee.tail_target and !callee.in_table and callee.event_uses == 0 and !p.t.cg.recursive[i]) {
                             const first = callee.parameter_facts == null;
                             if (first) callee.parameter_facts = try p.t.arena().alloc(Fact, ty.params.len);
                             for (callee.parameter_facts.?, stack.items[stack.items.len - ty.params.len ..]) |*dst, v| {

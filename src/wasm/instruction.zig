@@ -298,9 +298,8 @@ pub const Instruction = union(enum) {
     memory_copy,
     memory_fill,
 
-    /// Any instruction of the threads proposal (prefix 0xFE). Decoded so
-    /// that a module using them can be parsed and reported on; they are
-    /// not translated.
+    /// Any instruction of the threads proposal (prefix 0xFE). The
+    /// translator rewrites these before function-body lowering.
     atomic: Atomic,
     simd: Simd,
     /// Translator-internal: consume low and high i64 words and form a v128.
@@ -438,23 +437,39 @@ pub fn rewrite(
     ctx: anytype,
     comptime replace: fn (@TypeOf(ctx), Instruction, *std.ArrayList(Instruction), std.mem.Allocator) error{OutOfMemory}!void,
 ) error{OutOfMemory}![]const Instruction {
+    return rewriteWithLoopPrefix(arena, body, ctx, replace, null);
+}
+
+/// Also insert an instruction at the entry of each loop, including when
+/// reached from a backedge. Inserted instructions are not rewritten.
+pub fn rewriteWithLoopPrefix(
+    arena: std.mem.Allocator,
+    body: []const Instruction,
+    ctx: anytype,
+    comptime replace: fn (@TypeOf(ctx), Instruction, *std.ArrayList(Instruction), std.mem.Allocator) error{OutOfMemory}!void,
+    loop_prefix: ?Instruction,
+) error{OutOfMemory}![]const Instruction {
     var out: std.ArrayList(Instruction) = try .initCapacity(arena, body.len);
     for (body) |ins| switch (ins) {
-        .block => |b| try out.append(arena, .{ .block = .{ .bt = b.bt, .body = try rewrite(arena, b.body, ctx, replace) } }),
-        .loop => |b| try out.append(arena, .{ .loop = .{ .bt = b.bt, .body = try rewrite(arena, b.body, ctx, replace) } }),
+        .block => |b| try out.append(arena, .{ .block = .{ .bt = b.bt, .body = try rewriteWithLoopPrefix(arena, b.body, ctx, replace, loop_prefix) } }),
+        .loop => |b| {
+            var inner = try rewriteWithLoopPrefix(arena, b.body, ctx, replace, loop_prefix);
+            if (loop_prefix) |prefix| inner = try std.mem.concat(arena, Instruction, &.{ &.{prefix}, inner });
+            try out.append(arena, .{ .loop = .{ .bt = b.bt, .body = inner } });
+        },
         .if_ => |b| try out.append(arena, .{ .if_ = .{
             .bt = b.bt,
-            .then_body = try rewrite(arena, b.then_body, ctx, replace),
-            .else_body = if (b.else_body) |e| try rewrite(arena, e, ctx, replace) else null,
+            .then_body = try rewriteWithLoopPrefix(arena, b.then_body, ctx, replace, loop_prefix),
+            .else_body = if (b.else_body) |e| try rewriteWithLoopPrefix(arena, e, ctx, replace, loop_prefix) else null,
         } }),
         inline .try_, .try_table => |b, tag| {
             const catches = try arena.dupe(Catch, b.catches);
             for (catches) |*c| if (c.target == .body) {
-                c.target.body = try rewrite(arena, c.target.body, ctx, replace);
+                c.target.body = try rewriteWithLoopPrefix(arena, c.target.body, ctx, replace, loop_prefix);
             };
             try out.append(arena, @unionInit(Instruction, @tagName(tag), Try{
                 .bt = b.bt,
-                .body = try rewrite(arena, b.body, ctx, replace),
+                .body = try rewriteWithLoopPrefix(arena, b.body, ctx, replace, loop_prefix),
                 .catches = catches,
                 .delegate = b.delegate,
             }));

@@ -406,10 +406,10 @@ Measured effect on whole programs is in `docs/benchmarks.md`.
 
 A module built for threads (`-matomics`; in Rust and C, any target with
 `+atomics`) declares its memory `shared` and uses the instructions of the
-0xFE prefix. The Udon VM runs one thread, and on one thread an atomic
-access is an ordinary one: nothing can come between its read and its
-write. `src/translator/threads.zig` rewrites those instructions into plain
-WebAssembly before translation, so the lowering never sees them:
+0xFE prefix. The default for a module without a spawn import is the
+single-thread fast path. Nothing can come between an atomic read and its
+write. `threads.singleThread` rewrites the instructions into plain
+WebAssembly before translation.
 
 | Instruction | Becomes |
 |---|---|
@@ -426,14 +426,15 @@ needs them. The address local matches the memory index type. Atomic
 accesses check the natural alignment of the effective address as well as
 the full width of the access. The page limit in §13 also applies to shared memory.
 
-What this does not give a threaded program is its other threads. Code
-that only protects its data with atomics runs as it would with no
-contention; code that waits for another thread traps, or reaches a host
-call that would have started one
-(`docs/spec_host_import_conversion.md` §8, `examples/linux`).
+Importing `wasi.thread-spawn` or `wasdon.thread_spawn`, or selecting
+`options.threads = "cooperative"`, enables the scheduler. All workers
+address the same byte array, including after `memory.grow`. Each atomic
+operation checks natural alignment and completes before another thread
+can run. Waits block on effective addresses, and notifications wake
+matching threads. [Cooperative threading](spec_multithreading.md)
 
 ## 13. Limits
 
 - One linear memory with `i32` or `i64` addresses and at most 32767 pages
   (2 GiB minus 64 KiB).
-- Shared memory uses the single-thread lowering in §12.
+- Shared memory supports both execution modes described in §12.

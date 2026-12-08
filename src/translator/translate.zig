@@ -18,6 +18,8 @@ const wasm = @import("wasm");
 const udon = @import("udon");
 const callgraph = @import("callgraph.zig");
 const lower = @import("lower.zig");
+const threads = @import("threads.zig");
+const Scheduler = @import("scheduler.zig").Scheduler;
 
 const Asm = udon.asm_.Asm;
 const Sym = udon.asm_.Sym;
@@ -334,6 +336,8 @@ pub const Translator = struct {
     /// `br_table`s lowered as an indexed jump: the array and its targets.
     jump_tables: std.ArrayList(struct { sym: Sym, labels: []const Label }) = .empty,
     frame_depth: ?Sym = null,
+    scheduler: ?Scheduler = null,
+    may_suspend: []const bool = &.{},
     return_slot: ?Sym = null,
     /// Passive data segments that some `memory.init` reads, as `byte[]`
     /// variables indexed by segment; and the empty array a dropped segment
@@ -414,21 +418,26 @@ pub const Translator = struct {
                 return self.fail(error.Invalid, "memory32 offset exceeds u32", .{});
         };
         self.mod = try @import("simd.zig").expand(self.arena(), self.mod);
-        const threads = @import("threads.zig");
-        if (threads.used(self.mod)) self.mod = try threads.singleThread(self.arena(), self.mod);
-
         const wasi = @import("wasi.zig");
+        const threaded = wasi.cooperative(self.mod, self.meta);
+        if (!threaded and threads.used(self.mod)) self.mod = try threads.singleThread(self.arena(), self.mod);
+
         var offender: []const u8 = "";
         var fields: std.ArrayList(wasm.udon_meta.Field) = .empty;
         if (self.meta) |m| try fields.appendSlice(self.arena(), m.fields);
         const before = fields.items.len;
         const bindings: []const wasm.udon_meta.ImportBinding = if (self.meta) |m| m.imports else &.{};
         var stubbed: u32 = 0;
-        self.mod = wasi.link(self.arena(), self.mod, bindings, self.strict(), self.options.stub_unknown_imports, &fields, &offender, &stubbed) catch |e| switch (e) {
+        self.mod = wasi.linkWithThreads(self.arena(), self.mod, threaded, bindings, self.strict(), self.options.stub_unknown_imports, &fields, &offender, &stubbed) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.WasiUnknownImport => return self.fail(error.Unsupported, "'{s}' is not a function of " ++ wasi.module_name, .{offender}),
             error.WasiSignatureMismatch => return self.fail(error.Invalid, "import '{s}' does not have the type of the host function it is bound to", .{offender}),
         };
+        if (threaded) {
+            const linked = try threads.cooperative(self.arena(), self.mod);
+            self.mod = linked.mod;
+            self.scheduler = try Scheduler.create(self, linked.first);
+        }
         if (stubbed != 0) try self.warn("stubbed {d} unknown import(s) as halting shims (--stub-unknown-imports)", .{stubbed});
         if (fields.items.len == before) return;
         var meta: wasm.UdonMeta = self.meta orelse .{ .version = 1 };
@@ -466,6 +475,15 @@ pub const Translator = struct {
         try self.collectTable();
         if (!self.options.disable.direct_table_calls)
             self.mod.codes = try callgraph.directTableCalls(self.arena(), self.mod, self.num_imported_funcs);
+        if (self.scheduler) |*s| {
+            for (self.mod.imports) |imp| if (@import("wasi.zig").isSpawn(imp)) {
+                const worker = self.findExportedFunc("wasi_thread_start") orelse return self.fail(error.Invalid, "thread-spawn requires an exported wasi_thread_start(i32, i32)", .{});
+                if (worker >= self.funcs.len or self.funcs[worker].import != null or !callgraph.sameFuncType(self.funcs[worker].ty, .{ .params = &.{ .i32, .i32 }, .results = &.{} }))
+                    return self.fail(error.Invalid, "wasi_thread_start must be a defined (i32, i32) -> () function", .{});
+                s.worker = worker;
+                break;
+            };
+        }
         try self.collectEvents();
         try self.analyzeCalls();
         try self.optimizeWasm();
@@ -494,9 +512,15 @@ pub const Translator = struct {
         }
         for (self.funcs, 0..) |*f, i| {
             if (f.import != null or !f.reachable) continue;
+            if (self.scheduler) |s| if (s.isBuiltin(i)) continue;
             try lower.lowerFunction(self, @intCast(i));
         }
         try self.emitTrampolines();
+        if (self.scheduler) |*s| {
+            try s.planGlobals();
+            for (self.funcs[s.first..][0..std.enums.values(threads.Builtin).len], 0..) |*f, i| if (f.reachable) try s.emitBuiltin(@enumFromInt(i), f);
+            try s.emitDispatcher();
+        }
         try self.emitEvents();
         try self.emitRuntime();
         // A function returns `.direct` to the label after its one call site.
@@ -518,6 +542,7 @@ pub const Translator = struct {
             f.direct_callers = 0;
         }
         self.cg = try callgraph.analyze(self.arena(), self.mod, self.num_imported_funcs, self.table_funcs);
+        if (self.scheduler) |s| self.may_suspend = try self.cg.suspending(self.arena(), &.{ s.index(.tick), s.index(.yield), s.index(.wait32), s.index(.wait64) });
         try self.markReachable();
     }
 
@@ -527,12 +552,12 @@ pub const Translator = struct {
         const inliner = @import("inline.zig");
         var codes = try a.dupe(wasm.module.Code, self.mod.codes);
         self.mod.codes = codes;
-        if (!self.memory64 and !disable.sroa) for (codes, self.funcs[self.num_imported_funcs..]) |*code, f| {
+        if (self.scheduler == null and !self.memory64 and !disable.sroa) for (codes, self.funcs[self.num_imported_funcs..]) |*code, f| {
             if (f.reachable and !@import("wasm_pass.zig").hasExceptions(code.body)) code.* = try @import("sroa.zig").optimize(a, code.*, f.ty.params.len);
         };
         const tail_converted = try a.alloc(bool, codes.len);
         @memset(tail_converted, false);
-        if (!disable.tail_rec) {
+        if (self.scheduler == null and !disable.tail_rec) {
             var changed = false;
             for (codes, self.num_imported_funcs..) |*code, i| {
                 if (!self.funcs[i].reachable or !self.cg.recursive[i]) continue;
@@ -545,10 +570,10 @@ pub const Translator = struct {
         }
         if (!disable.inlining and try inliner.inlineFunctions(self, codes)) try self.analyzeCalls();
 
-        if (!disable.recursion_peel and try inliner.peelRecursion(self, codes, tail_converted)) try self.analyzeCalls();
+        if (self.scheduler == null and !disable.recursion_peel and try inliner.peelRecursion(self, codes, tail_converted)) try self.analyzeCalls();
 
         const recursion = if (self.meta) |m| m.options.recursion else .stack;
-        if (!disable.unroll and recursion == .stack) {
+        if (self.scheduler == null and !disable.unroll and recursion == .stack) {
             const clones = @import("unroll.zig");
             var opts: clones.Options = .{};
             if (self.meta) |m| if (m.options.recursion_unroll) |depth| {
@@ -758,6 +783,7 @@ pub const Translator = struct {
         const sig_visited = try a.alloc(bool, self.cg.sig_scc.len);
         @memset(sig_visited, false);
         for (self.events.items) |ev| try work.append(a, ev.func);
+        if (self.scheduler) |s| if (s.worker) |worker| try work.append(a, worker);
         if (self.mod.start) |s| try work.append(a, s);
         while (work.pop()) |f| {
             if (self.funcs[f].reachable) continue;
@@ -850,7 +876,7 @@ pub const Translator = struct {
             f.entry = try self.a.newLabel();
             const is_start = if (self.mod.start) |s| s == i else false;
             const starts: u32 = @intFromBool(is_start);
-            const needs_ra = f.in_table or f.tail_target;
+            const needs_ra = self.scheduler != null or f.in_table or f.tail_target;
             if (!needs_ra and f.event_uses == 0 and f.direct_callers + starts == 1) {
                 f.ret = .direct;
                 f.ret_label = try self.a.newLabel();
@@ -875,8 +901,14 @@ pub const Translator = struct {
         };
     }
 
+    pub fn schedulerEntry(self: *const Translator, i: usize) bool {
+        const s = self.scheduler orelse return false;
+        return s.isBuiltin(i) or (s.worker != null and s.worker.? == i);
+    }
+
     /// Whether calls from `caller` to `callee` must save `caller`'s frame.
     pub fn mayReenter(self: *const Translator, caller: u32, callee: u32) bool {
+        if (self.scheduler != null) return self.may_suspend[callee] or self.cg.mayReenter(caller, callee);
         if (self.meta) |m| if (m.options.recursion == .disabled) return false;
         return self.cg.mayReenter(caller, callee);
     }
@@ -884,6 +916,7 @@ pub const Translator = struct {
     /// Whether an indirect call of `type_index` from `caller` must save
     /// `caller`'s frame.
     pub fn mayReenterIndirect(self: *const Translator, caller: u32, type_index: u32) bool {
+        if (self.scheduler != null) return self.may_suspend[self.funcs.len + self.cg.canonical_type[type_index]] or self.cg.mayReenterIndirect(caller, type_index);
         if (self.meta) |m| if (m.options.recursion == .disabled) return false;
         return self.cg.mayReenterIndirect(caller, type_index);
     }
@@ -1572,10 +1605,17 @@ pub const Translator = struct {
         for (self.events.items) |ev| {
             const f = &self.funcs[ev.func];
             try self.a.exportHere(ev.label);
+            if (self.scheduler) |*s| try s.enterEvent();
             const stub: Stub = .{ .label = try self.a.newLabel(), .body = try self.a.newLabel() };
             try stubs.append(a, stub);
             try self.a.jumpIfFalse(inited, stub.label);
             self.a.bind(stub.body);
+            if (self.scheduler) |*s| {
+                try s.beginMain();
+                try self.a.copy(try self.newRac(s.done), f.ra);
+                try self.a.jump(f.entry);
+                continue;
+            }
             switch (f.ret) {
                 .halt => {},
                 .indirect, .stack => {
@@ -1625,11 +1665,12 @@ pub const Translator = struct {
                 // A passive segment is copied by `memory.init`, if at all.
                 if (d.passive) continue;
                 const off = wasm.const_eval.evalOffset(self.mod, d.offset, self.memory64) catch unreachable;
+                // Worker instantiation replays the entire segment over
+                // shared memory, including bytes that were initially zero.
+                const replay = if (self.scheduler) |s| s.activeSegment(i) else null;
                 var start: usize = 0;
                 var end: usize = d.init.len;
-                // Only fresh bytes are known zero. A later segment can clear
-                // nonzero bytes that an earlier segment placed here.
-                if (off >= initialized_end) {
+                if (replay == null and off >= initialized_end) {
                     while (start < end and d.init[start] == 0) start += 1;
                     while (end > start and d.init[end - 1] == 0) end -= 1;
                 }
@@ -1637,14 +1678,20 @@ pub const Translator = struct {
                 initialized_end = @max(initialized_end, off + end);
                 const text = try encodeBase64(self.arena(), d.init[start..end]);
                 const src = try a.declare(.{ .name = try self.name("__data_{d}", .{i}), .type_name = "SystemString", .init = .{ .string = text } });
-                if (scratch == null) scratch = try a.declare(.{ .name = "__data_bytes", .type_name = "SystemByteArray" });
-                try a.call(from_b64, &.{ src, scratch.? });
-                try a.call(block_copy, &.{ scratch.?, c0, mem, try self.constI32(@intCast(off + start)), try self.constI32(@intCast(end - start)) });
+                const bytes = if (replay) |r| r.bytes else try self.once(&scratch, .{ .name = "__data_bytes", .type_name = "SystemByteArray" });
+                try a.call(from_b64, &.{ src, bytes });
+                try a.call(block_copy, &.{ bytes, c0, mem, try self.constI32(@intCast(off + start)), try self.constI32(@intCast(end - start)) });
             }
         }
 
         // Passive segments some `memory.init` uses: decoded once, kept.
         for (self.segments.keys(), self.segments.values()) |index, sym| {
+            if (self.scheduler != null and !self.mod.datas[index].passive) {
+                // Instantiation drops active segments after the copy. A
+                // later memory.init sees an empty source.
+                try a.call("SystemByteArray.__ctor__SystemInt32__SystemByteArray", &.{ c0, sym });
+                continue;
+            }
             const text = try encodeBase64(self.arena(), self.mod.datas[index].init);
             const src = try a.declare(.{ .name = try self.name("__data_{d}", .{index}), .type_name = "SystemString", .init = .{ .string = text } });
             try a.call(from_b64, &.{ src, sym });
@@ -1698,12 +1745,13 @@ pub const Translator = struct {
         }
 
         for (global_inits) |copy| try a.copy(copy.src, copy.dst);
-        try tables.initialize(self);
+        if (self.scheduler) |*s| try s.initializeTables() else try tables.initialize(self);
         if (self.frame_columns.items.len != 0) {
-            const depth: u32 = if (self.meta) |m| m.options.call_stack_size orelse 1024 else 1024;
+            const depth: u32 = if (self.scheduler) |s| s.stride * s.count else if (self.meta) |m| m.options.call_stack_size orelse 1024 else 1024;
             try @import("frames.zig").initialize(self, try self.constI32(@intCast(depth)));
         }
 
+        if (self.scheduler) |*s| try s.initialize();
         // Publish the instance after segment bounds checks, and before
         // the start function can enter an event through a host call.
         try a.call("SystemInt32.__op_Equality__SystemInt32_SystemInt32__SystemBoolean", &.{ c0, c0, inited });
@@ -1788,7 +1836,7 @@ pub const Translator = struct {
         self.a.bind(self.trap_label.?);
         const msg = try self.a.declare(.{ .name = "__trap_msg", .type_name = "SystemString", .init = .{ .string = "wasdon: WebAssembly trap (unreachable executed or invalid function reference)" } });
         try self.a.call("UnityEngineDebug.__LogError__SystemObject__SystemVoid", &.{msg});
-        try self.a.jump(halt);
+        try self.a.jump(if (self.scheduler) |s| s.abort else halt);
     }
 
     fn emitRuntime(self: *Translator) Error!void {

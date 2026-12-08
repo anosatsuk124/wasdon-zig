@@ -316,9 +316,9 @@ const Lowerer = struct {
             const zero = if (self.f.bool_locals[i]) try self.t.constBool(false) else if (self.f.byte_locals[i]) try self.t.constByte(0) else if (self.f.unsigned[i]) try self.t.unsignedConst(self.f.local_types[i], 0) else try self.t.constSym(self.f.local_types[i], 0);
             try self.t.copyValue(self.f.local_types[i], zero, self.f.locals[i]);
         }
-        // Only recursive functions can ever save a frame across a call.
+        // Suspension and recursive re-entry both require live caller slots.
         const recursion_enabled = self.t.meta == null or self.t.meta.?.options.recursion != .disabled;
-        if (recursion_enabled and self.t.cg.recursive[self.f_idx] and !self.t.options.disable.liveness) {
+        if ((self.t.scheduler != null or (recursion_enabled and self.t.cg.recursive[self.f_idx])) and !self.t.options.disable.liveness) {
             self.live = try @import("liveness.zig").analyzeAt(self.t.arena(), self.f.locals.len, code.body, false, &self.t.cg);
         }
 
@@ -3849,7 +3849,7 @@ const Lowerer = struct {
     }
 
     fn recordFrame(self: *Lowerer, frame: Frame, save: u32, args: u32, transfer: u32) void {
-        if (!self.t.options.disable.frame_coalescing and frame.slots.len != 0)
+        if (self.t.scheduler == null and !self.t.options.disable.frame_coalescing and frame.slots.len != 0)
             self.call_site = .{ .slots = frame.slots, .save = save, .args = args, .transfer = transfer, .restore_end = self.a.here() };
     }
 
@@ -3900,6 +3900,7 @@ const Lowerer = struct {
     fn saveFrame(self: *Lowerer, slots: []const Sym) Error!void {
         if (slots.len == 0) return;
         const depth = try self.t.frameDepth();
+        if (self.t.scheduler) |*s| try s.checkDepth(depth);
         for (slots, 0..) |s, k| {
             try self.a.call("SystemObjectArray.__Set__SystemInt32_SystemObject__SystemVoid", &.{ try self.t.frameColumn(k), depth, s });
         }
@@ -3983,6 +3984,13 @@ const Lowerer = struct {
             try self.flushShared(null, below);
             try self.protectBelow(below);
         }
+
+        const skip_tick = if (self.t.scheduler) |*s| skip: {
+            if (callee_idx != s.index(.tick)) break :skip null;
+            const label = try self.a.newLabel();
+            try s.tick(label);
+            break :skip @as(?Label, label);
+        } else null;
         if (callee_idx == self.f_idx) {
             // Arguments of a self call are written over our own parameters;
             // any argument that still reads one must be detached first.
@@ -4002,6 +4010,7 @@ const Lowerer = struct {
         const transfer = self.a.here();
         try self.t.emitCall(callee);
         try self.restoreFrame(frame);
+        if (skip_tick) |label| self.a.bind(label);
         if (self.t.cg.can_throw[callee_idx]) try self.checkException() else self.recordFrame(frame, save, args, transfer);
         if (callee.unsigned_return) |dst| {
             try self.push(.{ .ty = callee.ty.results[0], .kind = .shared, .sym = dst, .uint = true });
@@ -4064,6 +4073,7 @@ const Lowerer = struct {
         const wasi = @import("wasi.zig");
         if (std.mem.eql(u8, imp.module, wasi.halt_module) and std.mem.eql(u8, imp.name, wasi.halt_name)) {
             // End the event. Used by the WASI `proc_exit` shim.
+            if (self.t.scheduler) |s| return self.a.jump(s.abort);
             return self.a.jump(udon.asm_.halt);
         }
         const sig = nodes.parseSignature(imp.name) orelse

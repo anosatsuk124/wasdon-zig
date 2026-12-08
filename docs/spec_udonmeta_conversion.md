@@ -339,6 +339,12 @@ This is not treated as a direct `.sync` line in Udon Assembly itself. Instead, i
   get slots of their own and save no frame (default 64; 0 turns it off).
   More levels are more code; see `docs/spec_call_return_conversion.md` §6.
 - `memory` — see below.
+- `threads` accepts `"single"` or `"cooperative"`. The spawn import
+  selects cooperative mode automatically.
+- `maxThreads` sizes the cooperative pool including main (1–64, default 8).
+- `threadQuantum` sets checkpoints per turn (1–2,147,483,647, default 64).
+  In cooperative mode `callStackSize` applies to each thread.
+  [Scheduler and stack limits](spec_multithreading.md)
 
 ### `options.memory`
 

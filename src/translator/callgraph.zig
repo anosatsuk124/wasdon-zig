@@ -78,6 +78,35 @@ pub const Info = struct {
         return type_index < self.canonical_type.len and self.can_throw[self.scc.len + self.canonical_type[type_index]];
     }
 
+    /// Reverse reachability from runtime functions that can suspend. An
+    /// indirect signature is one extra node, as in the forward graph.
+    pub fn suspending(self: *const Info, arena: std.mem.Allocator, roots: []const u32) ![]bool {
+        const n: u32 = @intCast(self.scc.len);
+        const callers = try arena.alloc(std.ArrayList(u32), n + self.sig_scc.len);
+        @memset(callers, .empty);
+        for (0..n) |i| {
+            const f: u32 = @intCast(i);
+            for (self.directCallees(f)) |callee| if (callee < n) {
+                try callers[callee].append(arena, f);
+            };
+            for (self.indirectSigs(f)) |sig| try callers[n + sig].append(arena, f);
+        }
+        for (0..self.sig_scc.len) |i| {
+            const sig: u32 = @intCast(i);
+            for (self.sigFuncs(sig)) |f| try callers[f].append(arena, n + sig);
+        }
+        const seen = try arena.alloc(bool, callers.len);
+        @memset(seen, false);
+        var work: std.ArrayList(u32) = .empty;
+        try work.appendSlice(arena, roots);
+        while (work.pop()) |node| {
+            if (seen[node]) continue;
+            seen[node] = true;
+            try work.appendSlice(arena, callers[node].items);
+        }
+        return seen;
+    }
+
     /// A direct call from `caller` to `callee` can re-enter `caller` before
     /// it returns.
     pub fn mayReenter(self: *const Info, caller: u32, callee: u32) bool {

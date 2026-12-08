@@ -1,24 +1,158 @@
-//! The threads proposal, for a machine with one thread.
+//! Atomic lowering for the single-thread and cooperative execution modes.
 //!
-//! A module built with atomics (`-matomics`, shared memory) expects other
-//! threads to exist. The Udon VM runs one. On one thread an atomic access
-//! is an ordinary access: nothing can come between its read and its write.
-//! `singleThread` rewrites every instruction of the 0xFE prefix into plain
-//! WebAssembly before translation, so the lowering never sees one
-//! (`docs/spec_linear_memory.md` §12).
-//!
-//! The two instructions that are about *other* threads keep the only
-//! meaning they can have here: `memory.atomic.notify` wakes nobody and
-//! returns 0; `memory.atomic.wait` returns "not equal" or "timed out", and
-//! traps where it would wait forever — nobody is there to wake it.
+//! `singleThread` rewrites the 0xFE prefix into ordinary Wasm operations
+//! without scheduling overhead. `cooperative` reuses the same RMW
+//! expansions, checks alignment, and represents blocking operations and
+//! preemption checkpoints as calls into the emitted scheduler.
 
 const std = @import("std");
 const wasm = @import("wasm");
 
 const I = wasm.Instruction;
-const ValType = wasm.types.ValType;
 const MemArg = wasm.instruction.MemArg;
 const Module = wasm.Module;
+const wasi = @import("wasi.zig");
+
+/// Real call sites make suspension visible to operand flushing, liveness,
+/// indirect dispatch and the frame planner. Their bodies are emitted by
+/// scheduler.zig. The linker appends them after the original functions.
+pub const Builtin = enum(u32) {
+    tick,
+    yield,
+    spawn,
+    wait32,
+    wait64,
+    notify,
+
+    fn signature(b: Builtin) wasm.types.FuncType {
+        return .{
+            .params = switch (b) {
+                .tick, .yield => &.{},
+                .spawn => &.{.i32},
+                .notify => &.{ .i32, .i32 },
+                .wait32 => &.{ .i32, .i32, .i64 },
+                .wait64 => &.{ .i32, .i64, .i64 },
+            },
+            .results = if (b == .tick) &.{} else &.{.i32},
+        };
+    }
+};
+
+pub const Linked = struct { mod: Module, first: u32 };
+
+pub fn cooperative(arena: std.mem.Allocator, mod: Module) !Linked {
+    var imports: u32 = 0;
+    for (mod.imports) |imp| imports += @intFromBool(imp.desc == .func);
+    const first: u32 = imports + @as(u32, @intCast(mod.codes.len));
+    const remap = try arena.alloc(u32, imports);
+    var index: u32 = 0;
+    for (mod.imports) |imp| {
+        if (imp.desc != .func) continue;
+        const builtin: ?Builtin = if (wasi.isSpawn(imp)) .spawn else if (wasi.matches("wasi_snapshot_preview1.sched_yield", imp)) .yield else null;
+        remap[index] = if (builtin) |b| first + @intFromEnum(b) else index;
+        index += 1;
+    }
+    const builtins = std.enums.values(Builtin);
+    const types = try arena.alloc(wasm.types.FuncType, mod.types_.len + builtins.len);
+    const funcs = try arena.alloc(u32, mod.funcs.len + builtins.len);
+    const codes = try arena.alloc(wasm.module.Code, mod.codes.len + builtins.len);
+    @memcpy(types[0..mod.types_.len], mod.types_);
+    @memcpy(funcs[0..mod.funcs.len], mod.funcs);
+    for (builtins, 0..) |b, i| {
+        types[mod.types_.len + i] = b.signature();
+        funcs[mod.funcs.len + i] = @intCast(mod.types_.len + i);
+        codes[mod.codes.len + i] = .{ .locals = &.{}, .body = &.{} };
+    }
+    const groups = scratchGroups(mod.usesMemory64());
+    for (mod.codes, mod.funcs, codes[0..mod.codes.len]) |code, f, *dst| {
+        var n: u32 = @intCast(types[f].params.len);
+        for (code.locals) |g| n += g.count;
+        dst.locals = if (has(code.body)) try std.mem.concat(arena, wasm.module.LocalGroup, &.{ code.locals, &groups }) else code.locals;
+        const ctx: Rewrite = .{ .arena = arena, .first = first, .memory64 = mod.usesMemory64(), .remap = remap, .s = Scratch.at(n) };
+        dst.body = try wasm.instruction.rewriteWithLoopPrefix(arena, code.body, &ctx, Rewrite.instruction, ctx.call(.tick));
+    }
+    var out = mod;
+    out.types_ = types;
+    out.codes = codes;
+    out.funcs = funcs;
+    const exports = try arena.dupe(wasm.module.Export, mod.exports);
+    for (exports) |*e| if (e.desc == .func and e.desc.func < imports) {
+        e.desc.func = remap[e.desc.func];
+    };
+    out.exports = exports;
+    const elements = try arena.dupe(wasm.module.Element, mod.elements);
+    for (elements) |*e| e.init = try wasm.instruction.mapFunctionIndices(arena, e.init, @as([]const u32, remap), true, mapped);
+    const globals = try arena.dupe(wasm.module.Global, mod.globals);
+    for (globals) |*g| g.init = try wasm.instruction.mapFunctionIndices(arena, g.init, @as([]const u32, remap), true, mapped);
+    out.globals = globals;
+    out.elements = elements;
+    return .{ .mod = out, .first = first };
+}
+
+fn mapped(remap: []const u32, f: u32) u32 {
+    return if (f < remap.len) remap[f] else f;
+}
+
+const Rewrite = struct {
+    memory64: bool,
+    arena: std.mem.Allocator,
+    first: u32,
+    remap: []const u32,
+    s: Scratch,
+
+    fn call(r: *const Rewrite, b: Builtin) I {
+        return .{ .call = r.first + @intFromEnum(b) };
+    }
+
+    fn instruction(r: *const Rewrite, ins: I, out: *std.ArrayList(I), arena: std.mem.Allocator) error{OutOfMemory}!void {
+        switch (ins) {
+            .atomic => |a| try r.atomic(a, out),
+            inline .call, .return_call, .ref_func => |f, tag| try out.append(arena, @unionInit(I, @tagName(tag), mapped(r.remap, f))),
+            else => try out.append(arena, ins),
+        }
+    }
+
+    fn atomic(r: *const Rewrite, a: wasm.instruction.Atomic, out: *std.ArrayList(I)) !void {
+        if (a.op == 3) return; // fence
+        if (a.op >= 0x10) {
+            try out.append(r.arena, r.call(.tick));
+            return expand(r.arena, out, a, r.s);
+        }
+        const size: i32 = if (a.op == 2) 8 else 4;
+        const w = @intFromBool(a.op == 2);
+        const args: []const u32 = if (a.op == 0) &.{r.s.value[0]} else &.{ r.s.expected[w], r.s.old[1] };
+        var i = args.len;
+        while (i > 0) {
+            i -= 1;
+            try out.append(r.arena, .{ .local_set = args[i] });
+        }
+        const trap: I = .{ .if_ = .{ .bt = .empty, .then_body = &.{.unreachable_}, .else_body = null } };
+        // A futex key is a byte-array index. Prove that the entire sum
+        // fits before narrowing a memory64 base or adding the offset.
+        if (a.memarg.offset > std.math.maxInt(i32)) {
+            try out.append(r.arena, .unreachable_);
+            return;
+        }
+        const offset: i32 = @intCast(a.memarg.offset);
+        if (r.memory64 or offset != 0) {
+            const limit = std.math.maxInt(i32) - offset;
+            try out.appendSlice(r.arena, &.{ .{ .local_tee = r.s.addr }, if (r.memory64) .{ .i64_const = limit } else .{ .i32_const = limit }, if (r.memory64) .i64_gt_u else .i32_gt_u, trap, .{ .local_get = r.s.addr } });
+        }
+        if (r.memory64) try out.append(r.arena, .i32_wrap_i64);
+        if (offset != 0) try out.appendSlice(r.arena, &.{ .{ .i32_const = offset }, .i32_add });
+        try out.appendSlice(r.arena, &.{ .{ .local_tee = r.s.old[0] }, .{ .i32_const = size - 1 }, .i32_and, trap, .{ .local_get = r.s.old[0] } });
+        for (args) |arg| try out.append(r.arena, .{ .local_get = arg });
+        try out.append(r.arena, r.call(switch (a.op) {
+            0 => .notify,
+            1 => .wait32,
+            else => .wait64,
+        }));
+    }
+};
+
+fn scratchGroups(memory64: bool) [3]wasm.module.LocalGroup {
+    return .{ .{ .count = 1, .ty = if (memory64) .i64 else .i32 }, .{ .count = 3, .ty = .i32 }, .{ .count = 3, .ty = .i64 } };
+}
 
 /// Scratch locals appended to a function that uses atomics.
 const Scratch = struct {
@@ -106,8 +240,7 @@ pub fn used(mod: Module) bool {
 /// one thread.
 pub fn singleThread(arena: std.mem.Allocator, mod: Module) error{OutOfMemory}!Module {
     const codes = try arena.dupe(wasm.module.Code, mod.codes);
-    const addr_type: ValType = if (mod.usesMemory64()) .i64 else .i32;
-    const groups = [_]wasm.module.LocalGroup{ .{ .count = 1, .ty = addr_type }, .{ .count = 3, .ty = .i32 }, .{ .count = 3, .ty = .i64 } };
+    const groups = scratchGroups(mod.usesMemory64());
     for (codes, mod.funcs) |*code, type_index| {
         if (!has(code.body)) continue;
         var first: u32 = @intCast(mod.types_[type_index].params.len);
