@@ -217,3 +217,52 @@ It also reports the heap size the program needs.
 ```sh
 wasdon-zig check program.uasm
 ```
+
+## 7. Optimization before address layout
+
+The translator runs `Asm.optimize` after binding return addresses, jump
+tables and event entries. At this stage the optimizer can shorten code and
+update every symbolic address before the assembler assigns byte offsets.
+
+**Stack operations.** Each basic block groups a consumer with its preceding
+`PUSH` instructions. The SDK catalog identifies receiver, input, output and
+reference operands. A parked return address and its `JUMP` stay together,
+including when the callee immediately follows the call. A one-operand
+`COPY` still consumes the caller's parked address. Assembly with an
+unrecognized stack layout passes through in its original form.
+
+**Values and traps.** Within a block, a copy between identical declared types
+can supply a later input directly. A private result used only by a later
+copy can be written to the copy's destination when intervening operations
+cannot observe that write. Arithmetic on known primitive types can share an
+earlier result while its operands and result retain their values. Integer
+addition and multiplication can share results with reversed operands.
+Floating-point arithmetic retains operand order to preserve signed zero and
+observable NaN bits.
+
+The first checked conversion or array read still executes when its result is
+dead. Its successful completion allows a duplicate guard or read on the same
+values to reuse the earlier result. A successful element store can likewise
+supply a later read. Writes invalidate cached reads of arrays that could
+alias the destination. For example, copying an integer scratch buffer into
+linear byte memory changes the bytes while preserving the integer in the
+scratch buffer. Unclassified externs discard the block's cached values.
+
+**Control flow and heap lifetime.** Reachability starts at exported events
+and includes labels whose addresses are used by reachable code or retained
+heap initializers. Direct jumps, return-address constants and address-table
+entries can bypass chains of jumps. Conditional branch inversion preserves
+the unordered case for floating-point comparisons. Liveness connects each
+indirect jump to every symbolic indirect target. An event return can reach
+any exported event, and an opaque extern can re-enter a handler that reads a
+value before assigning it. Module globals, synchronized fields, exports and
+shared runtime state remain observable.
+
+The optimizer computes backward liveness with bitsets of private slots.
+When the three block-by-slot matrices would exceed 24 MiB, a slot read
+before its first assignment in any reachable block is conservatively live
+at every block exit. Both modes retain the local passes. Assembly that
+looks up program variables by name preserves the named heap, including
+slots whose only use is through reflection. Remaining read-only address
+constants for the same byte offset can share a slot, and the optimizer
+renumbers surviving heap references before rendering.

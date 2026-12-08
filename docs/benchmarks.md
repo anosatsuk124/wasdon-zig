@@ -1004,6 +1004,61 @@ cost fell from 1,527,580 to 1,379,852. The VM dispatch kernel retained the same
 instruction and EXTERN counts. The Rhai interpreter executes the full
 `_start` scenario, including initialization and script evaluation.
 
+## Post-lowering assembly optimization
+
+Across all 35 scenarios the assembly pass reduced executed instructions by a geometric mean factor of **1.0045×** and heap slots by **1.0340×**. All five metrics improved or held steady on every row. The unmodified UdonSharp assembly is included as a control.
+
+The parent comparison isolates this pass against `aa81320`. Both builds used Zig 0.16.0, Rust 1.94.0, the same node catalog and the portable Int64 contract. Four Zig guests contained different build paths in their DWARF sections. Their executable sections matched byte for byte. Ratios divide the earlier count by the optimized count, weighting each workload equally.
+
+| Comparison | Executed instructions | Executed EXTERNs | Weighted cost | Code bytes | Heap slots |
+|---|---:|---:|---:|---:|---:|
+| Parent, all 35 | 1.0045× | 1.0008× | 1.0030× | 1.0123× | 1.0340× |
+| Parent, default 27 | 1.0034× | 1.0006× | 1.0023× | 1.0101× | 1.0190× |
+| Original snapshot, default 27 | 1.0146× | 1.0158× | 1.0139× | 1.0169× | 1.0255× |
+| Parent, Rhai | 1.0118× | 1.0097× | 1.0096× | 1.0210× | 1.0930× |
+
+Rhai fell from 1,306,223 to 1,279,105 static instructions and from 230,144 to 225,987 static EXTERNs. End-to-end translation of its 1,162,355-byte guest took **0.348 s before and 0.445 s after**. These are medians from seven timed ReleaseFast CLI processes per build, after one warm-up per build. The measurements alternate builds and include loading the catalog, translating, and rendering assembly to `/dev/null`.
+
+The table gives parent and optimized counts for each scenario. These are emulator operation counts and assembled sizes. The 27 original snapshot rows include changes from earlier translator passes. Their starting counts appear in [Forward dataflow and address guards](#forward-dataflow-and-address-guards).
+
+| Workload | Executed instructions | Executed EXTERNs | Weighted cost | Code bytes | Heap slots |
+|---|---:|---:|---:|---:|---:|
+| `wasm-bench` | 41,029 → 40,384 | 7,402 → 7,358 | 96,565 → 95,500 | 92,760 → 86,924 | 997 → 912 |
+| `udon-orbit` | 8,123 → 8,122 | 1,926 → 1,926 | 22,536 → 22,535 | 1,484 → 1,484 | 68 → 66 |
+| `pi` | 316,043 → 316,040 | 65,317 → 65,317 | 807,724 → 807,720 | 4,908 → 4,872 | 106 → 105 |
+| `mandelbrot` | 4,173,716 → 4,173,705 | 866,655 → 866,653 | 9,712,342 → 9,712,319 | 7,680 → 7,632 | 208 → 205 |
+| `image-codec` | 1,762,652 → 1,762,648 | 377,654 → 377,654 | 4,351,890 → 4,351,886 | 24,352 → 24,328 | 292 → 290 |
+| `ragdoll` | 10,277,167 → 10,276,752 | 2,367,142 → 2,367,142 | 28,704,160 → 28,703,676 | 21,484 → 21,432 | 304 → 301 |
+| `blockfall` | 583,715 → 583,106 | 119,697 → 119,557 | 1,485,856 → 1,484,439 | 24,460 → 24,292 | 375 → 362 |
+| `sort-bench-zig` | 3,473 → 3,472 | 652 → 652 | 8,268 → 8,267 | 16,124 → 16,124 | 127 → 127 |
+| `grid-bench` | 543,844 → 543,829 | 125,555 → 125,555 | 1,326,081 → 1,326,062 | 36,988 → 36,872 | 260 → 260 |
+| `julia-reference` | 2,517,399 → 2,517,385 | 584,464 → 584,463 | 6,169,217 → 6,169,191 | 9,992 → 9,884 | 175 → 169 |
+| `wasi-hello` | 50,142 → 49,978 | 9,580 → 9,561 | 113,707 → 113,398 | 285,008 → 277,904 | 2,321 → 2,049 |
+| `bench-usharp` | 3,656,398 → 3,656,398 | 686,199 → 686,199 | 8,863,942 → 8,863,942 | 8,396 → 8,396 | 171 → 171 |
+| `bench-zig` | 1,204,697 → 1,165,714 | 153,673 → 153,673 | 2,341,962 → 2,289,985 | 90,216 → 86,876 | 1,297 → 1,122 |
+| `wasm-bench-rs` | 39,576 → 39,421 | 7,777 → 7,775 | 99,716 → 99,502 | 36,980 → 36,388 | 659 → 576 |
+| `wasm-bench-alloc-rs` | 613,192 → 606,104 | 117,689 → 117,662 | 1,533,164 → 1,523,651 | 74,620 → 73,088 | 713 → 663 |
+| `udon-orbit-rs` | 6,928 → 6,927 | 1,628 → 1,628 | 18,661 → 18,660 | 1,320 → 1,320 | 66 → 65 |
+| `bench-rs` | 1,125,963 → 1,086,980 | 149,492 → 149,492 | 2,219,903 → 2,167,926 | 93,028 → 89,608 | 1,357 → 1,174 |
+| `sort-bench-rs` | 3,504 → 3,503 | 665 → 665 | 8,377 → 8,376 | 16,180 → 16,180 | 130 → 130 |
+| `grid-bench-rs` | 545,067 → 545,041 | 122,265 → 122,265 | 1,314,234 → 1,314,202 | 44,800 → 42,832 | 293 → 256 |
+| `bench-wasi-rs` | 560,986 → 560,757 | 94,273 → 94,246 | 1,196,379 → 1,195,925 | 538,036 → 530,012 | 3,295 → 3,072 |
+| `rhai-bench-rs` | 637,466,335 → 630,040,682 | 114,202,618 → 113,100,627 | 1,573,235,628 → 1,558,225,799 | 10,096,180 → 9,888,504 | 67,867 → 62,095 |
+| `bench-poly-matmul` | 276,031 → 276,031 | 64,609 → 64,609 | 724,937 → 724,937 | 2,844 → 2,844 | 90 → 90 |
+| `bench-poly-stencil` | 365,340 → 365,340 | 86,098 → 86,098 | 994,816 → 994,816 | 2,284 → 2,252 | 82 → 82 |
+| `bench-embench-crc32` | 710,703 → 710,703 | 161,799 → 161,799 | 1,714,296 → 1,714,296 | 1,808 → 1,808 | 68 → 68 |
+| `bench-embench-sha256` | 189,258 → 189,258 | 46,374 → 46,374 | 485,940 → 485,940 | 97,620 → 97,620 | 371 → 370 |
+| `bench-embench-fsm` | 596,162 → 595,397 | 116,167 → 116,167 | 1,403,197 → 1,402,432 | 4,924 → 4,876 | 121 → 121 |
+| `bench-coremark-list` | 125,927 → 125,918 | 24,076 → 24,076 | 306,410 → 306,398 | 3,888 → 3,828 | 77 → 77 |
+| `bench-algo-sort` | 767,446 → 765,145 | 152,389 → 152,389 | 1,951,134 → 1,948,066 | 30,440 → 30,340 | 386 → 384 |
+| `bench-algo-dijkstra` | 472,805 → 470,751 | 105,326 → 104,502 | 1,219,943 → 1,212,129 | 6,964 → 6,908 | 130 → 130 |
+| `bench-clbg-nbody` | 700,753 → 700,750 | 159,911 → 159,911 | 1,966,945 → 1,966,941 | 7,820 → 7,780 | 169 → 169 |
+| `bench-clbg-bintree` | 359,318 → 355,478 | 64,776 → 64,776 | 934,384 → 929,264 | 66,204 → 64,964 | 944 → 944 |
+| `bench-int64-mont` | 417,280 → 414,208 | 90,123 → 90,123 | 978,020 → 973,924 | 3,948 → 3,928 | 127 → 127 |
+| `bench-vm-dispatch` | 190,164 → 190,020 | 36,121 → 36,121 | 450,429 → 450,237 | 2,188 → 2,168 | 83 → 83 |
+| `bench-lz-codec` | 878,453 → 878,447 | 178,025 → 178,025 | 2,122,721 → 2,122,713 | 6,088 → 6,048 | 114 → 114 |
+| `bench-kmp-search` | 559,402 → 553,264 | 123,788 → 123,788 | 1,379,852 → 1,371,668 | 4,032 → 3,992 | 96 → 96 |
+
 ## How the numbers are produced
 
 ```sh

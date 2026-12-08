@@ -71,12 +71,16 @@ pub const Asm = struct {
     labels: std.ArrayList(LabelInfo) = .empty,
     externs: std.ArrayList([]const u8) = .empty,
     extern_ids: std.StringHashMapUnmanaged(u32) = .empty,
+    // Optimized copies of otherwise borrowed address-table initializers.
+    owned_tables: std.ArrayList([]Label) = .empty,
 
     pub fn init(gpa: std.mem.Allocator) Asm {
         return .{ .gpa = gpa };
     }
 
     pub fn deinit(self: *Asm) void {
+        for (self.owned_tables.items) |table| self.gpa.free(table);
+        self.owned_tables.deinit(self.gpa);
         self.vars.deinit(self.gpa);
         self.var_names.deinit(self.gpa);
         self.code.deinit(self.gpa);
@@ -156,6 +160,7 @@ pub const Asm = struct {
     pub fn internExtern(self: *Asm, sig: []const u8) !u32 {
         const gop = try self.extern_ids.getOrPut(self.gpa, sig);
         if (!gop.found_existing) {
+            errdefer _ = self.extern_ids.remove(sig);
             gop.value_ptr.* = @intCast(self.externs.items.len);
             try self.externs.append(self.gpa, sig);
         }
@@ -217,89 +222,9 @@ pub const Asm = struct {
         return op == .jump or op == .jump_if_false;
     }
 
-    /// Follow `label` through chains of unconditional jumps.
-    fn thread(self: *const Asm, label: Label) Label {
-        var l = label;
-        var hops: u32 = 0;
-        while (l != halt and hops < 16) : (hops += 1) {
-            const pos = self.labels.items[l].pos;
-            if (pos >= self.code.items.len) break;
-            const ins = self.code.items[pos];
-            if (ins.op != .jump or ins.arg == l) break;
-            l = ins.arg;
-        }
-        return l;
-    }
-
-    /// Control-flow cleanups that need no knowledge of what the code means:
-    /// jump threading, removal of jumps to the next instruction, and removal
-    /// of code no jump or fall-through can reach. Safe to run once all code
-    /// is emitted and every label is bound.
+    /// Optimize the complete program while addresses still refer to labels.
     pub fn optimize(self: *Asm) !void {
-        const code = self.code.items;
-        const n = code.len;
-
-        for (code) |*ins| if (isJump(ins.op)) {
-            ins.arg = self.thread(ins.arg);
-        };
-
-        // Positions something can jump to. Address-holding variables keep
-        // their labels alive too.
-        const target = try self.gpa.alloc(bool, n + 1);
-        defer self.gpa.free(target);
-        @memset(target, false);
-        const mark = struct {
-            fn f(a: *const Asm, t: []bool, l: Label) void {
-                if (l != halt) t[a.labels.items[l].pos] = true;
-            }
-        }.f;
-        for (self.labels.items) |l| if (l.export_name.len != 0) {
-            target[l.pos] = true;
-        };
-        for (self.vars.items) |v| switch (v.init) {
-            .address => |l| mark(self, target, l),
-            .address_table => |ls| for (ls) |l| mark(self, target, l),
-            else => {},
-        };
-        for (code) |ins| if (isJump(ins.op)) mark(self, target, ins.arg);
-
-        const keep = try self.gpa.alloc(bool, n);
-        defer self.gpa.free(keep);
-        var reachable = true;
-        for (code, 0..) |ins, i| {
-            if (target[i]) reachable = true;
-            keep[i] = reachable;
-            if (ins.op == .jump or ins.op == .jump_indirect) reachable = false;
-        }
-        try self.compact(keep);
-
-        // With the dead code gone, a jump may now target the instruction
-        // right after it.
-        const after = self.code.items;
-        for (after, 0..) |ins, i| {
-            keep[i] = !(ins.op == .jump and ins.arg != halt and self.labels.items[ins.arg].pos == i + 1);
-        }
-        try self.compact(keep[0..after.len]);
-    }
-
-    /// Remove the instructions whose `keep` flag is false, moving labels
-    /// bound to a removed instruction to the next one kept.
-    fn compact(self: *Asm, keep: []const bool) !void {
-        const code = self.code.items;
-        const new_index = try self.gpa.alloc(u32, code.len + 1);
-        defer self.gpa.free(new_index);
-        var out: u32 = 0;
-        for (code, 0..) |ins, i| {
-            new_index[i] = out;
-            if (!keep[i]) continue;
-            code[out] = ins;
-            out += 1;
-        }
-        new_index[code.len] = out;
-        self.code.shrinkRetainingCapacity(out);
-        for (self.labels.items) |*l| if (l.pos != unbound) {
-            l.pos = new_index[l.pos];
-        };
+        try @import("opt.zig").optimize(self);
     }
 
     /// True once `bind` placed the label.
@@ -535,10 +460,10 @@ test "optimize threads jumps and drops dead code" {
     try a.jump(halt);
 
     try a.optimize();
-    // go: JUMP l3 is a jump to a later instruction that is now adjacent.
+    // Both self-copies disappear and the event jumps straight to halt.
     const out = try renderOwned(&a);
     defer testing.allocator.free(out);
-    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "COPY"));
+    try testing.expectEqual(@as(usize, 0), std.mem.count(u8, out, "COPY"));
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "JUMP,"));
 }
 

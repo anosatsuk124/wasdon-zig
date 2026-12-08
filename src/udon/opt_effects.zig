@@ -1,0 +1,144 @@
+//! SDK signatures and operand effects used by the assembly optimizer.
+const std = @import("std");
+const nodes = @import("nodes.zig");
+
+const eq = std.mem.eql;
+fn one(name: []const u8, names: []const []const u8) bool {
+    for (names) |n| if (eq(u8, name, n)) return true;
+    return false;
+}
+
+const numbers = &.{ "SystemInt32", "SystemUInt32", "SystemInt64", "SystemUInt64", "SystemSingle", "SystemDouble", "SystemBoolean", "SystemByte" };
+const floats = &.{ "SystemSingle", "SystemDouble" };
+
+pub const Effect = enum { unknown, pure, guard, read, get, set, write_array, block_copy };
+
+pub const Family = enum {
+    unknown,
+    byte,
+    i32_,
+    u32_,
+    i64_,
+    f32_,
+    f64_,
+    boolean,
+    object,
+
+    pub fn of(t: []const u8) Family {
+        const names = std.StaticStringMap(Family).initComptime(.{
+            .{ "SystemByteArray", .byte },       .{ "SystemInt32Array", .i32_ },
+            .{ "SystemUInt32Array", .u32_ },     .{ "SystemInt64Array", .i64_ },
+            .{ "SystemSingleArray", .f32_ },     .{ "SystemDoubleArray", .f64_ },
+            .{ "SystemBooleanArray", .boolean }, .{ "SystemObjectArray", .object },
+        });
+        return names.get(t) orelse .unknown;
+    }
+};
+
+pub const Info = struct {
+    argc: u8 = 255,
+    reads: u32 = 0,
+    writes: u32 = 0,
+    types: [nodes.Signature.max_args + 2][]const u8 = undefined,
+    effect: Effect = .unknown,
+    family: Family = .unknown,
+    commutes: bool = false,
+    inverse: ?[]const u8 = null,
+    reflects_heap: bool = false,
+
+    pub fn init(name: []const u8) Info {
+        const sig = nodes.parseSignature(name) orelse return .{};
+        var ports = nodes.ports(name) orelse return .{};
+        var info: Info = .{ .argc = 0, .reflects_heap = one(sig.method, &.{ "GetProgramVariable", "SetProgramVariable", "GetProgramVariableType", "GetProgramVariableNames" }) };
+        while (ports.next()) |p| {
+            if (info.argc == info.types.len) return .{};
+            const mask = bit(info.argc);
+            info.types[info.argc] = p.type;
+            if (p.direction != .out) info.reads |= mask;
+            if (p.direction != .in) info.writes |= mask;
+            info.argc += 1;
+        }
+        info.effect = classify(&sig, &info);
+        if (info.effect != .unknown) {
+            const writer: u32 = switch (info.effect) {
+                .set, .write_array, .block_copy => 0,
+                else => if (info.argc > 0) bit(info.argc - 1) else return .{},
+            };
+            if (info.writes != writer or (info.writes & info.reads) != 0) info.effect = .unknown;
+        }
+        return info;
+    }
+};
+
+pub fn bit(i: usize) u32 {
+    return @as(u32, 1) << @intCast(i);
+}
+
+fn inverse(name: []const u8) ?[]const u8 {
+    inline for (numbers) |t| {
+        inline for (.{ .{ "Equality", "Inequality" }, .{ "LessThan", "GreaterThanOrEqual" }, .{ "GreaterThan", "LessThanOrEqual" } }, 0..) |pair, k| {
+            if (comptime k != 0 and one(t, floats)) continue;
+            const a = t ++ ".__op_" ++ pair[0] ++ "__" ++ t ++ "_" ++ t ++ "__SystemBoolean";
+            const b = t ++ ".__op_" ++ pair[1] ++ "__" ++ t ++ "_" ++ t ++ "__SystemBoolean";
+            if (eq(u8, name, a)) return if (nodes.exists(b)) b else null;
+            if (eq(u8, name, b)) return if (nodes.exists(a)) a else null;
+        }
+    }
+    return null;
+}
+
+fn classify(s: *const nodes.Signature, info: *Info) Effect {
+    const m = s.method;
+    const t = s.type_name;
+    if (one(t, numbers) and s.receiver == null and s.args_len <= 2 and s.args_len > 0 and one(s.ret, numbers)) {
+        for (s.args()) |arg| if (!one(arg.type_name, numbers)) return .unknown;
+        if (one(m, &.{ "op_Addition", "op_Subtraction", "op_Multiplication", "op_LogicalAnd", "op_LogicalOr", "op_LogicalXor", "op_LeftShift", "op_RightShift", "op_UnaryMinus", "op_UnaryNegation", "op_Equality", "op_Inequality", "op_LessThan", "op_LessThanOrEqual", "op_GreaterThan", "op_GreaterThanOrEqual" })) {
+            // A NaN payload can distinguish the operand order of floating arithmetic.
+            info.commutes = one(m, &.{ "op_Equality", "op_Inequality" }) or
+                (!one(t, floats) and one(m, &.{ "op_Addition", "op_Multiplication", "op_LogicalAnd", "op_LogicalOr", "op_LogicalXor" }));
+            info.inverse = inverse(s.raw);
+            return .pure;
+        }
+    }
+    if (eq(u8, t, "SystemMath") or eq(u8, t, "UnityEngineMathf")) {
+        if (s.args_len == 1 and one(s.args()[0].type_name, floats) and eq(u8, s.ret, s.args()[0].type_name) and
+            (if (eq(u8, t, "SystemMath")) one(m, &.{ "Abs", "Sqrt", "Ceiling", "Floor", "Truncate", "Round" }) else one(m, &.{ "Sqrt", "Ceil", "Floor", "Round" }))) return .pure;
+        if (eq(u8, t, "SystemMath") and one(m, &.{ "Min", "Max" }) and s.args_len == 2 and one(s.ret, numbers) and
+            eq(u8, s.ret, s.args()[0].type_name) and eq(u8, s.ret, s.args()[1].type_name))
+        {
+            info.commutes = !one(s.ret, floats);
+            return .pure;
+        }
+    }
+    if (eq(u8, t, "SystemBitConverter")) {
+        if (one(m, &.{ "SingleToInt32Bits", "Int32BitsToSingle", "DoubleToInt64Bits", "Int64BitsToDouble" }) and s.args_len == 1) return .pure;
+        if (one(m, &.{ "ToInt32", "ToInt64", "ToSingle", "ToDouble", "ToUInt16", "ToInt16", "ToUInt32", "ToUInt64", "ToBoolean" }) and s.args_len == 2 and
+            eq(u8, s.args()[0].type_name, "SystemByteArray") and eq(u8, s.args()[1].type_name, "SystemInt32"))
+        {
+            info.family = .byte;
+            return .read;
+        }
+    }
+    if (eq(u8, t, "SystemConvert") and s.args_len == 1) {
+        const src = s.args()[0].type_name;
+        if (eq(u8, m, "ToUInt32") and eq(u8, src, "SystemInt32")) return .guard;
+        if ((eq(u8, m, "ToInt64") and one(src, &.{ "SystemInt32", "SystemByte", "SystemUInt32" })) or
+            (eq(u8, m, "ToInt32") and one(src, &.{ "SystemByte", "SystemUInt16", "SystemInt16", "SystemBoolean" })) or
+            (eq(u8, m, "ToBoolean") and one(src, &.{ "SystemInt32", "SystemByte", "SystemUInt16" })) or
+            (eq(u8, m, "ToDouble") and one(src, &.{ "SystemSingle", "SystemInt32", "SystemInt64" })) or
+            (eq(u8, m, "ToSingle") and one(src, &.{ "SystemDouble", "SystemInt32", "SystemInt64" })) or
+            (eq(u8, m, "ToUInt64") and one(src, &.{ "SystemUInt32", "SystemByte" })) or
+            (eq(u8, m, "ToUInt32") and eq(u8, src, "SystemByte"))) return .pure;
+    }
+    if (eq(u8, s.raw, "SystemBuffer.__BlockCopy__SystemArray_SystemInt32_SystemArray_SystemInt32_SystemInt32__SystemVoid")) return .block_copy;
+    if (eq(u8, s.raw, "SystemArray.__Clear__SystemArray_SystemInt32_SystemInt32__SystemVoid")) return .write_array;
+    info.family = Family.of(t);
+    if (info.family != .unknown and s.receiver != null and s.args_len > 0 and eq(u8, s.args()[0].type_name, "SystemInt32")) {
+        if (eq(u8, m, "Get") and s.args_len == 1 and eq(u8, s.ret, t[0 .. t.len - 5])) return .get;
+        if (eq(u8, m, "Set") and s.args_len == 2 and eq(u8, s.args()[1].type_name, t[0 .. t.len - 5])) return .set;
+    }
+    if (std.mem.startsWith(u8, t, "System") and std.mem.endsWith(u8, t, "Array") and s.receiver != null and
+        eq(u8, m, "Set") and s.args_len == 2 and eq(u8, s.args()[0].type_name, "SystemInt32") and
+        eq(u8, s.args()[1].type_name, t[0 .. t.len - 5]) and eq(u8, s.ret, nodes.void_type)) return .write_array;
+    return .unknown;
+}
