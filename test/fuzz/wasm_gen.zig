@@ -14,6 +14,7 @@
 //!     operands of trapping float→int truncations by 0 when out of range,
 //!     with `select`s in the program itself;
 //!   * addresses are masked into the first kilobyte of the one page.
+//! A separate generator supplies guarded and unguarded paths for trap agreement.
 //!
 //! Behaviour the translator documents as different from WebAssembly
 //! (`docs/spec_numeric_conversion.md` §4) is kept out of what is compared:
@@ -447,6 +448,7 @@ pub const Expr = struct {
         load: struct { op: u8, addr: *Expr, offset: u32, align_: u32 },
         local_tee: struct { local: u32, value: *Expr },
         call: struct { func: u32, args: []*Expr },
+        call_indirect: struct { signature: u32, args: []*Expr, index: *Expr },
         /// `block (result T)`.
         block: struct { label: u32, body: []const Stmt, value: *Expr },
         /// `if (result T)`.
@@ -478,14 +480,14 @@ pub const Stmt = struct {
         block: struct { label: u32, body: []const Stmt },
         /// Counts `counter` down from `trips` at the top of every pass; goes
         /// round again while it is positive.
-        loop: struct { label: u32, counter: u32, trips: u32, body: []const Stmt },
+        loop: struct { label: u32, counter: u32, trips: u32, body: []const Stmt, bottom: bool = false },
         /// `iv = start; block exit { loop label { [exit unless iv cmp end]
         /// body; iv += step; [again while iv cmp end] } }`.
         for_: struct { exit: u32, label: u32, iv: u32, start: i32, end: i32, step: i32, cmp: Op, bottom: bool, body: []const Stmt },
         if_: struct { label: u32, cond: *Expr, then_body: []const Stmt, else_body: []const Stmt },
         br: u32,
         br_if: struct { label: u32, cond: *Expr },
-        br_table: struct { labels: []u32, default: u32, index: *Expr },
+        br_table: struct { labels: []const u32, default: u32, index: *Expr, value: ?*Expr = null },
         /// `br_if label` taken when `cond` holds and the loop's counter is
         /// positive.
         continue_: struct { label: u32, counter: u32, cond: *Expr },
@@ -493,6 +495,9 @@ pub const Stmt = struct {
         call: struct { func: u32, args: []*Expr },
         fill: struct { dst: *Expr, val: *Expr, len: *Expr },
         copy: struct { dst: *Expr, src: *Expr, len: *Expr },
+        memory_init: struct { segment: u32, dst: *Expr, src: *Expr, len: *Expr },
+        data_drop: u32,
+        unreachable_,
     };
 };
 
@@ -518,6 +523,9 @@ pub const Module = struct {
     globals: []Global,
     data: []const u8,
     data_offset: u32,
+    passive: []const []const u8 = &.{},
+    /// The active element segment starts at zero. The final table slot is null.
+    elements: []const u32 = &.{},
     max_pages: u32,
     n_stmts: u32,
     n_exprs: u32,
@@ -564,6 +572,11 @@ pub fn generate(a: Allocator, src: *Src) !Module {
     return g.module();
 }
 
+pub fn generateTrap(a: Allocator, src: *Src) !Module {
+    var g: Gen = .{ .a = a, .src = src };
+    return g.trapModule();
+}
+
 const Gen = struct {
     a: Allocator,
     src: *Src,
@@ -579,6 +592,7 @@ const Gen = struct {
     budget: i32 = 0,
     nesting: u32 = 0,
     in_start: bool = false,
+    addr_local: ?u32 = null,
 
     fn module(g: *Gen) !Module {
         const a = g.a;
@@ -596,21 +610,129 @@ const Gen = struct {
             const t = g.ty();
             gl.* = .{ .ty = t, .mutable = g.src.chance(4, 5), .init = g.constant(t), .exported = g.src.chance(1, 2) };
         }
-        const funcs = try a.alloc(Func, n_helpers + 1);
+        const funcs = try a.alloc(Func, n_helpers + 4);
         for (funcs[0..n_helpers], 0..) |*f, i| f.* = try g.helper(@intCast(i));
-        funcs[n_helpers] = try g.start(n_helpers);
+        funcs[n_helpers] = try g.tableHelper(.i32);
+        funcs[n_helpers + 1] = try g.tableHelper(.i64);
+        funcs[n_helpers + 2] = try g.recursiveHelper(@intCast(n_helpers + 2));
+        const passive = try a.alloc([]const u8, 1 + g.src.below(2));
+        for (passive) |*segment| segment.* = try g.dataBytes(g.src.range(usize, 1, 32));
+        funcs[n_helpers + 3] = try g.start(n_helpers, passive);
 
-        const data = try a.alloc(u8, g.src.below(97));
-        for (data) |*b| b.* = if (g.src.chance(1, 3)) 0 else g.src.int(u8);
         return .{
             .funcs = funcs,
             .globals = g.globals,
-            .data = data,
+            .data = try g.dataBytes(g.src.below(97)),
             .data_offset = @intCast(g.src.below(160)),
+            .passive = passive,
+            .elements = try a.dupe(u32, &.{ @intCast(n_helpers), @intCast(n_helpers + 1), @intCast(n_helpers) }),
             .max_pages = if (g.src.chance(1, 2)) 1 else 2,
             .n_stmts = g.n_stmts,
             .n_exprs = g.n_exprs,
         };
+    }
+
+    fn dataBytes(g: *Gen, len: usize) ![]u8 {
+        const data = try g.a.alloc(u8, len);
+        for (data) |*b| b.* = if (g.src.chance(1, 3)) 0 else g.src.int(u8);
+        return data;
+    }
+
+    fn trapModule(g: *Gen) !Module {
+        const a = g.a;
+        const funcs = try a.alloc(Func, 3);
+        funcs[0] = try g.tableHelper(.i32);
+        funcs[1] = try g.tableHelper(.i64);
+        const label = try g.beginFunc(&.{});
+        const bad = g.src.chance(2, 3);
+        const dynamic = g.src.chance(1, 2);
+        var body: std.ArrayList(Stmt) = .empty;
+        var result: ?*Expr = null;
+        switch (g.src.below(9)) {
+            0...3 => |kind| {
+                const op: u8 = @intCast(g.src.below(4));
+                const width = loads[op].width;
+                const address_: u32, const offset: u32 = switch (kind) {
+                    0, 1 => .{ page_size - width + @as(u32, @intFromBool(bad)), 0 },
+                    2 => if (bad) .{ 0x7fff_fffd, g.src.range(u32, 3, 16) } else .{ 4, g.src.range(u32, 1, 32) },
+                    else => if (bad) .{ 0xffff_ffff - g.src.range(u32, 0, 7), g.src.range(u32, 8, 20) } else .{ 4, g.src.range(u32, 1, 32) },
+                };
+                const addr = try g.trapOperand(&body, .i32, address_, dynamic);
+                const store = kind == 1 or (kind >= 2 and g.src.chance(1, 2));
+                const align_ = g.alignFor(width);
+                if (store) {
+                    const ty_ = stores[op].ty;
+                    const value = try g.konst(ty_, if (ty_.isFloat()) floatBits(ty_, 1.5) else g.constant(ty_));
+                    try body.append(a, g.stmt(.{ .store = .{ .op = op, .addr = addr, .offset = offset, .align_ = align_, .value = value } }));
+                } else {
+                    result = try g.node(loads[op].ty, .{ .load = .{ .op = op, .addr = addr, .offset = offset, .align_ = align_ } });
+                }
+            },
+            4, 5 => |kind| {
+                const slot: u32 = if (!bad) 0 else if (kind == 4) 2 else 1;
+                const index = try g.trapOperand(&body, .i32, slot, dynamic);
+                result = try g.indirect(.i32, 0, index, &.{ try g.konst(.i32, 1), try g.konst(.i32, g.constant(.i32)) });
+            },
+            6 => {
+                const cond = try g.trapOperand(&body, .i32, @intFromBool(bad), dynamic);
+                try body.append(a, g.stmt(.{ .if_ = .{
+                    .label = g.newLabel(),
+                    .cond = cond,
+                    .then_body = try g.statements(&.{g.stmt(.unreachable_)}),
+                    .else_body = &.{},
+                } }));
+            },
+            7 => {
+                const op = g.src.pick(Op, &.{ opIndex("i32.div_s"), opIndex("i64.div_s"), opIndex("i32.div_u"), opIndex("i64.div_u") });
+                const ty_ = ops[op].a;
+                const overflow = bad and ops[op].guard == .div_s and g.src.chance(1, 2);
+                const min: u64 = if (ty_ == .i32) 0x8000_0000 else 0x8000_0000_0000_0000;
+                const lhs = try g.trapOperand(&body, ty_, if (overflow) min else g.constant(ty_), dynamic);
+                const rhs = try g.trapOperand(&body, ty_, if (overflow) min | (min - 1) else if (bad) 0 else 3, dynamic);
+                result = try g.node(ty_, .{ .op = .{ .op = op, .a = lhs, .b = rhs } });
+            },
+            else => {
+                const op = g.src.pick(Op, &.{
+                    opIndex("i32.trunc_f32_s"), opIndex("i32.trunc_f64_s"), opIndex("i64.trunc_f32_s"), opIndex("i64.trunc_f64_s"),
+                    opIndex("i32.trunc_f32_u"), opIndex("i32.trunc_f64_u"), opIndex("i64.trunc_f32_u"), opIndex("i64.trunc_f64_u"),
+                });
+                // Stay well clear of the documented unsigned boundary deviations.
+                const invalid = g.src.pick(f64, &.{ std.math.nan(f64), std.math.inf(f64), -std.math.inf(f64), 0x1p+80, -0x1p+80 });
+                const value = floatBits(ops[op].a, if (bad) invalid else 127.75);
+                result = try g.unary(op, try g.trapOperand(&body, ops[op].a, value, dynamic));
+            },
+        }
+        if (result) |value| try body.append(a, try g.storeAt(results_base, value));
+        g.globals = try a.dupe(Global, &.{.{ .ty = .i32, .mutable = true, .init = 0, .exported = true }});
+        try body.append(a, g.stmt(.{ .global_set = .{ .global = 0, .value = try g.konst(.i32, g.constant(.i32)) } }));
+        funcs[2] = .{
+            .params = &.{},
+            .result = null,
+            .locals = try a.dupe(Ty, g.locals.items),
+            .body = body.items,
+            .value = null,
+            .default = 0,
+            .is_start = true,
+            .label = label,
+        };
+        return .{
+            .funcs = funcs,
+            .globals = g.globals,
+            .data = try g.dataBytes(g.src.below(32)),
+            .data_offset = 0,
+            .elements = &.{ 0, 1 },
+            .max_pages = 1,
+            .n_stmts = g.n_stmts,
+            .n_exprs = g.n_exprs,
+        };
+    }
+
+    fn trapOperand(g: *Gen, body: *std.ArrayList(Stmt), ty_: Ty, bits: u64, dynamic: bool) !*Expr {
+        const value = try g.konst(ty_, bits);
+        if (!dynamic) return value;
+        const index = try g.newLocal(ty_);
+        try body.append(g.a, g.setLocal(index, value));
+        return g.local(index);
     }
 
     fn ty(g: *Gen) Ty {
@@ -621,6 +743,7 @@ const Gen = struct {
         g.locals.clearRetainingCapacity();
         g.writable.clearRetainingCapacity();
         g.labels.clearRetainingCapacity();
+        g.addr_local = null;
         for (params, 0..) |p, i| {
             try g.locals.append(g.a, p);
             try g.writable.append(g.a, i != 0);
@@ -657,12 +780,15 @@ const Gen = struct {
     /// `_start`: local 0 is the depth budget for the calls it makes; it
     /// runs random statements, then stores every helper's result and every
     /// global's value from `results_base` on, 8 bytes each.
-    fn start(g: *Gen, n_helpers: usize) !Func {
+    fn start(g: *Gen, n_helpers: usize, passive: []const []const u8) !Func {
         g.in_start = true;
         const label = try g.beginFunc(&.{.i32});
         try g.labels.append(g.a, .{ .id = label, .kind = .none });
         var body: std.ArrayList(Stmt) = .empty;
         try body.append(g.a, g.stmt(.{ .local_set = .{ .local = 0, .value = try g.konst(.i32, g.src.range(u64, 0, 3)) } }));
+        const addr = try g.newLocal(.i32);
+        try body.append(g.a, g.setLocal(addr, try g.masked(try g.load(0, try g.konst(.i32, g.src.below(128))), 0xFF)));
+        g.addr_local = addr;
         try body.appendSlice(g.a, try g.stmts(8));
         var slot: u32 = results_base;
         for (g.sigs[0..n_helpers], 0..) |sig, k| {
@@ -679,6 +805,7 @@ const Gen = struct {
             try body.append(g.a, try g.storeAt(slot, try g.node(gl.ty, .{ .global_get = @intCast(i) })));
             slot += 8;
         }
+        try g.passCases(&body, @intCast(n_helpers), passive);
         return .{
             .params = &.{},
             .result = null,
@@ -700,6 +827,294 @@ const Gen = struct {
         };
         const v = if (value.ty.isFloat()) try g.canon(value) else value;
         return g.stmt(.{ .store = .{ .op = op, .addr = try g.konst(.i32, addr), .value = v, .offset = 0, .align_ = 0 } });
+    }
+
+    fn local(g: *Gen, index: u32) !*Expr {
+        return g.node(g.locals.items[index], .{ .local_get = index });
+    }
+
+    fn setLocal(g: *Gen, index: u32, value: *Expr) Stmt {
+        return g.stmt(.{ .local_set = .{ .local = index, .value = value } });
+    }
+
+    fn bin(g: *Gen, comptime name: []const u8, lhs: *Expr, rhs: *Expr) !*Expr {
+        const op = opIndex(name);
+        return g.node(ops[op].r, .{ .op = .{ .op = op, .a = lhs, .b = rhs } });
+    }
+
+    fn unary(g: *Gen, op: Op, value: *Expr) !*Expr {
+        return g.node(ops[op].r, .{ .op = .{ .op = op, .a = value } });
+    }
+
+    fn load(g: *Gen, op: u8, addr: *Expr) !*Expr {
+        return g.node(loads[op].ty, .{ .load = .{ .op = op, .addr = addr, .offset = 0, .align_ = 0 } });
+    }
+
+    fn storeByte(g: *Gen, addr: *Expr, offset: u32, value: *Expr) Stmt {
+        return g.stmt(.{ .store = .{ .op = 4, .addr = addr, .offset = offset, .value = value, .align_ = 0 } });
+    }
+
+    fn statements(g: *Gen, items: []const Stmt) ![]const Stmt {
+        return g.a.dupe(Stmt, items);
+    }
+
+    fn stepLocal(g: *Gen, index: u32) !Stmt {
+        return g.setLocal(index, try g.bin("i32.add", try g.local(index), try g.konst(.i32, 1)));
+    }
+
+    fn direct(g: *Gen, ty_: Ty, func: u32, args: []const *Expr) !*Expr {
+        return g.node(ty_, .{ .call = .{ .func = func, .args = try g.a.dupe(*Expr, args) } });
+    }
+
+    fn indirect(g: *Gen, ty_: Ty, signature: u32, index: *Expr, args: []const *Expr) !*Expr {
+        return g.node(ty_, .{ .call_indirect = .{
+            .signature = signature,
+            .index = index,
+            .args = try g.a.dupe(*Expr, args),
+        } });
+    }
+
+    fn tableHelper(g: *Gen, comptime ty_: Ty) !Func {
+        const params: []const Ty = &.{ .i32, ty_ };
+        const label = try g.beginFunc(params);
+        const op = if (ty_ == .i32) "i32.xor" else "i64.add";
+        return .{
+            .params = params,
+            .result = ty_,
+            .locals = params,
+            .body = &.{},
+            .value = try g.bin(op, try g.local(1), try g.konst(ty_, g.constant(ty_))),
+            .default = 0,
+            .is_start = false,
+            .label = label,
+        };
+    }
+
+    fn recursiveHelper(g: *Gen, index: u32) !Func {
+        const params: []const Ty = &.{ .i32, .i64 };
+        const label = try g.beginFunc(params);
+        const fixed = try g.newLocal(.i64);
+        const body = try g.statements(&.{g.setLocal(fixed, try g.konst(.i64, g.constant(.i64)))});
+        const depth = try g.bin("i32.sub", try g.local(0), try g.konst(.i32, 1));
+        const next = try g.bin("i64.add", try g.local(1), try g.konst(.i64, 1));
+        const recurse = try g.direct(.i64, index, &.{ depth, next });
+        const live = try g.bin("i64.xor", try g.local(fixed), try g.local(1));
+        return .{
+            .params = params,
+            .result = .i64,
+            .locals = try g.a.dupe(Ty, g.locals.items),
+            .body = body,
+            .value = try g.bin("i64.add", recurse, live),
+            .default = g.constant(.i64),
+            .is_start = false,
+            .label = label,
+        };
+    }
+
+    fn passCases(g: *Gen, body: *std.ArrayList(Stmt), table: u32, passive: []const []const u8) !void {
+        const a = g.a;
+        const addr = g.addr_local.?;
+        for (passive, 1..) |segment, i| {
+            const dst = 320 + 32 * i;
+            const src = g.src.below(segment.len);
+            try body.appendSlice(a, &.{
+                g.stmt(.{ .memory_init = .{
+                    .segment = @intCast(i),
+                    .dst = try g.konst(.i32, dst),
+                    .src = try g.konst(.i32, src),
+                    .len = try g.konst(.i32, segment.len - src),
+                } }),
+                g.stmt(.{ .data_drop = @intCast(i) }),
+            });
+        }
+        const first = try g.indirect(.i32, table, try g.konst(.i32, 0), &.{ try g.konst(.i32, 1), try g.local(addr) });
+        const dynamic = try g.bin("i32.and", try g.local(addr), try g.konst(.i32, 2));
+        const second = try g.indirect(.i32, table, dynamic, &.{ try g.konst(.i32, 1), try g.konst(.i32, g.constant(.i32)) });
+        const wide = try g.indirect(.i64, table + 1, try g.konst(.i32, 1), &.{ try g.konst(.i32, 1), try g.konst(.i64, g.constant(.i64)) });
+        const depth = try g.konst(.i32, g.src.range(u64, 0, 10));
+        const recurse = try g.direct(.i64, table + 2, &.{ depth, wide });
+        try body.appendSlice(a, &.{
+            try g.storeAt(520, try g.bin("i32.xor", first, second)),
+            try g.storeAt(528, recurse),
+        });
+        try g.addressCases(body, addr);
+        try g.countedCase(body);
+        try g.stripCase(body);
+        try g.projectionCases(body, addr);
+        try g.branchCases(body, addr);
+    }
+
+    fn addressCases(g: *Gen, body: *std.ArrayList(Stmt), addr: u32) !void {
+        const b = try g.newLocal(.i32);
+        const flag = try g.newLocal(.i32);
+        const addend = g.src.range(u64, 1, 16);
+        const folded = try g.bin("i32.add", try g.bin("i32.add", try g.local(addr), try g.konst(.i32, addend)), try g.konst(.i32, 4));
+        const repeated = try g.bin("i32.add", try g.local(addr), try g.konst(.i32, addend));
+        const again = try g.bin("i32.add", try g.local(addr), try g.konst(.i32, addend));
+        const compare = try g.bin("i32.eq", try g.local(b), try g.konst(.i32, g.src.below(256)));
+        const other = try g.bin("i32.ne", try g.local(b), try g.konst(.i32, g.src.below(256)));
+        const selected = try g.node(.i32, .{ .select = .{
+            .a = try g.local(b),
+            .b = try g.konst(.i32, 0),
+            .c = try g.unary(opIndex("i32.eqz"), try g.local(flag)),
+        } });
+        const load_at_offset = try g.node(.i32, .{ .load = .{ .op = 5, .addr = try g.local(addr), .offset = 2, .align_ = 0 } });
+        try body.appendSlice(g.a, &.{
+            g.setLocal(b, try g.load(5, try g.local(addr))),
+            g.setLocal(flag, compare),
+            g.storeByte(try g.local(addr), 2, try g.local(b)),
+            g.storeByte(try g.local(addr), 2, load_at_offset),
+            g.storeByte(repeated, 0, try g.konst(.i32, g.constant(.i32))),
+            g.storeByte(again, 1, try g.local(b)),
+            g.storeByte(folded, 0, selected),
+            g.stmt(.{ .if_ = .{
+                .label = g.newLabel(),
+                .cond = try g.local(flag),
+                .then_body = try g.statements(&.{g.setLocal(flag, try g.konst(.i32, g.src.below(2)))}),
+                .else_body = &.{},
+            } }),
+            try g.storeAt(536, try g.bin("i32.and", compare, other)),
+            try g.storeAt(544, try g.load(5, try g.local(addr))),
+        });
+    }
+
+    fn countedCase(g: *Gen, body: *std.ArrayList(Stmt)) !void {
+        const cursor = try g.newLocal(.i32);
+        const scan = try g.newLocal(.i32);
+        const limit = try g.newLocal(.i32);
+        const count = try g.newLocal(.i32);
+        const base = try g.newLocal(.i32);
+        const trips = g.src.range(u32, 1, 16);
+        const start_at = g.src.below(16);
+        const read = try g.bin("i32.add", try g.local(base), try g.local(cursor));
+        const write = try g.bin("i32.add", try g.local(base), try g.local(cursor));
+        const scan_addr = try g.bin("i32.add", try g.local(base), try g.local(scan));
+        const scan_body = try g.statements(&.{
+            g.storeByte(scan_addr, 48, try g.konst(.i32, g.src.below(256))),
+            try g.stepLocal(scan),
+        });
+        const loop_body = try g.statements(&.{
+            g.storeByte(write, 32, try g.load(5, read)),
+            try g.stepLocal(cursor),
+            g.stmt(.{ .if_ = .{
+                .label = g.newLabel(),
+                .cond = try g.bin("i32.lt_u", try g.local(scan), try g.local(limit)),
+                .then_body = scan_body,
+                .else_body = &.{},
+            } }),
+        });
+        try body.appendSlice(g.a, &.{
+            g.setLocal(cursor, try g.konst(.i32, start_at)),
+            g.setLocal(scan, try g.konst(.i32, start_at)),
+            g.setLocal(limit, try g.konst(.i32, start_at + g.src.below(20))),
+            g.setLocal(base, try g.local(g.addr_local.?)),
+            g.stmt(.{ .loop = .{ .label = g.newLabel(), .counter = count, .trips = trips, .body = loop_body, .bottom = true } }),
+            try g.storeAt(552, try g.local(cursor)),
+            try g.storeAt(556, try g.local(count)),
+        });
+    }
+
+    fn stripCase(g: *Gen, body: *std.ArrayList(Stmt)) !void {
+        const start_at: i32 = g.src.pick(i32, &.{ 0, -12, 0x7fff_fffa });
+        const trips = g.src.range(i32, 1, 16);
+        const cursor = try g.newLocal(.i32);
+        const iv = try g.newLocal(.i32);
+        const sum = try g.newLocal(.i32);
+        const bound = start_at +% g.src.range(i32, -1, 20);
+        const at_bound = if (g.src.chance(1, 2)) opIndex("i32.ne") else opIndex("i32.eq");
+        const condition = try g.node(.i32, .{ .op = .{ .op = at_bound, .a = try g.local(cursor), .b = try g.konst(.i32, put(bound)) } });
+        const advance = try g.statements(&.{
+            try g.stepLocal(cursor),
+            g.setLocal(sum, try g.bin("i32.add", try g.local(sum), try g.konst(.i32, 7))),
+        });
+        const stay = try g.statements(&.{g.setLocal(sum, try g.bin("i32.add", try g.local(sum), try g.konst(.i32, 13)))});
+        const work = try g.statements(&.{g.stmt(.{ .if_ = .{
+            .label = g.newLabel(),
+            .cond = condition,
+            .then_body = if (at_bound == opIndex("i32.ne")) advance else stay,
+            .else_body = if (at_bound == opIndex("i32.ne")) stay else advance,
+        } })});
+        try body.appendSlice(g.a, &.{
+            g.setLocal(cursor, try g.konst(.i32, put(start_at))),
+            g.stmt(.{ .for_ = .{
+                .exit = g.newLabel(),
+                .label = g.newLabel(),
+                .iv = iv,
+                .start = start_at,
+                .end = start_at +% trips,
+                .step = 1,
+                .cmp = opIndex("i32.ne"),
+                .bottom = true,
+                .body = work,
+            } }),
+            try g.storeAt(560, try g.local(sum)),
+            try g.storeAt(564, try g.local(cursor)),
+        });
+    }
+
+    fn projectionCases(g: *Gen, body: *std.ArrayList(Stmt), addr: u32) !void {
+        const wide = try g.newLocal(.i64);
+        const wrap = opIndex("i32.wrap_i64");
+        const from_load = try g.load(g.src.pick(u8, &.{ 1, 9, 11, 12, 13 }), try g.local(addr));
+        const extend = g.src.pick(Op, &.{ opIndex("i64.extend_i32_s"), opIndex("i64.extend_i32_u") });
+        const extended = try g.unary(extend, try g.local(addr));
+        const narrowed = try g.unary(wrap, try g.bin("i64.add", extended, from_load));
+        const repeated = try g.bin("i32.add", try g.unary(wrap, try g.local(wide)), try g.unary(wrap, try g.local(wide)));
+        const invariant = try g.bin("i32.mul", try g.local(addr), try g.konst(.i32, g.src.range(u64, 2, 17)));
+        var inner = try g.statements(&.{try g.storeAt(580, try g.bin("i32.xor", invariant, try g.unary(wrap, try g.local(wide))))});
+        for (0..g.src.range(usize, 2, 4)) |_| {
+            const counter = try g.newLocal(.i32);
+            inner = try g.statements(&.{g.stmt(.{ .loop = .{ .label = g.newLabel(), .counter = counter, .trips = g.src.range(u32, 1, 3), .body = inner } })});
+        }
+        try body.appendSlice(g.a, &.{
+            g.setLocal(wide, try g.load(1, try g.local(addr))),
+            try g.storeAt(572, narrowed),
+            try g.storeAt(576, repeated),
+        });
+        try body.appendSlice(g.a, inner);
+    }
+
+    fn branchCases(g: *Gen, body: *std.ArrayList(Stmt), addr: u32) !void {
+        const outer = g.newLabel();
+        const inner = g.newLabel();
+        const loop = g.newLabel();
+        const exit = g.newLabel();
+        const counter = try g.newLocal(.i32);
+        const labels = try g.a.alloc(u32, g.src.range(usize, 5, 12));
+        const loop_labels = try g.a.alloc(u32, labels.len);
+        for (labels, loop_labels) |*target, *loop_target| {
+            target.* = g.src.pick(u32, &.{ inner, outer });
+            loop_target.* = g.src.pick(u32, &.{ loop, exit });
+        }
+        labels[0] = inner;
+        labels[1] = outer;
+        loop_labels[0] = loop;
+        loop_labels[1] = exit;
+        const values = try g.node(.i32, .{ .block = .{
+            .label = inner,
+            .body = try g.statements(&.{g.stmt(.{ .br_table = .{
+                .labels = labels,
+                .default = outer,
+                .index = try g.bin("i32.and", try g.local(addr), try g.konst(.i32, 15)),
+                .value = try g.konst(.i32, g.constant(.i32)),
+            } })}),
+            .value = try g.konst(.i32, 0),
+        } });
+        const computed = try g.node(.i32, .{ .block = .{
+            .label = outer,
+            .body = &.{},
+            .value = try g.bin("i32.add", values, try g.konst(.i32, 1)),
+        } });
+        const dispatch = try g.statements(&.{
+            g.stmt(.{ .br_if = .{ .label = exit, .cond = try g.unary(opIndex("i32.eqz"), try g.local(counter)) } }),
+            g.stmt(.{ .br_table = .{ .labels = loop_labels, .default = exit, .index = try g.bin("i32.and", try g.local(addr), try g.konst(.i32, 15)) } }),
+        });
+        const loops = try g.statements(&.{g.stmt(.{ .loop = .{ .label = loop, .counter = counter, .trips = 4, .body = dispatch } })});
+        try body.appendSlice(g.a, &.{
+            try g.storeAt(584, computed),
+            g.stmt(.{ .block = .{ .label = exit, .body = loops } }),
+            try g.storeAt(588, try g.local(counter)),
+        });
     }
 
     fn newLabel(g: *Gen) u32 {
@@ -803,7 +1218,7 @@ const Gen = struct {
 
     fn genStmt(g: *Gen) anyerror!?Stmt {
         g.budget -= 1;
-        const deep = g.nesting >= 3;
+        const deep = g.nesting >= 4;
         var buf: [32]u32 = undefined;
         switch (g.src.below(100)) {
             0...19 => {
@@ -866,7 +1281,7 @@ const Gen = struct {
             77...79 => {
                 const ls = g.findLabels(.void_, &buf);
                 if (ls.len == 0) return null;
-                const targets = try g.a.alloc(u32, g.src.below(9));
+                const targets = try g.a.alloc(u32, g.src.range(usize, 5, 12));
                 for (targets) |*t| t.* = g.src.pick(u32, ls);
                 return g.stmt(.{ .br_table = .{ .labels = targets, .default = g.src.pick(u32, ls), .index = try g.expr(.i32, 3) } });
             },
@@ -963,6 +1378,12 @@ const Gen = struct {
 
     /// An address in the first 256 bytes (offsets add at most 32).
     fn address(g: *Gen) !*Expr {
+        if (g.addr_local) |address_local| switch (g.src.below(5)) {
+            0 => return g.local(address_local),
+            1 => return g.bin("i32.add", try g.local(address_local), try g.konst(.i32, g.src.range(u64, 1, 16))),
+            2 => return g.bin("i32.add", try g.bin("i32.add", try g.local(address_local), try g.konst(.i32, g.src.range(u64, 1, 16))), try g.konst(.i32, g.src.range(u64, 1, 16))),
+            else => {},
+        };
         if (g.src.chance(1, 3)) return g.konst(.i32, g.src.below(257));
         return g.masked(try g.expr(.i32, 2), g.src.pick(u32, &.{ 0xFF, 0x7F, 0xFC, 0xF8, 0x1F, 0xF0 }));
     }
@@ -1126,6 +1547,7 @@ const Interp = struct {
     fuel: u64,
     memory: []u8 = &.{},
     globals: []u64 = &.{},
+    dropped: [2]bool = @splat(false),
     /// A branch or return on its way out.
     pending: union(enum) { none, br: u32, ret } = .none,
     /// The value it carries.
@@ -1203,12 +1625,15 @@ const Interp = struct {
                 fr[x.counter] = x.trips;
                 while (true) {
                     try it.tick();
-                    fr[x.counter] = put(get(i32, fr[x.counter]) -% 1);
+                    if (!x.bottom) fr[x.counter] = put(get(i32, fr[x.counter]) -% 1);
                     if (!try it.block(x.body, fr)) {
                         if (it.caught(x.label)) continue;
                         return false;
                     }
-                    if (get(i32, fr[x.counter]) > 0) continue;
+                    if (x.bottom) {
+                        fr[x.counter] = put(get(i32, fr[x.counter]) -% 1);
+                        if (fr[x.counter] != 0) continue;
+                    } else if (get(i32, fr[x.counter]) > 0) continue;
                     break;
                 }
             },
@@ -1238,7 +1663,11 @@ const Interp = struct {
                 }
             },
             .br_table => |x| {
+                if (x.value) |value| it.carry = try it.eval(value, fr) orelse return false;
+                // Evaluating the index can itself branch and overwrite carry.
+                const v = it.carry;
                 const i: u32 = @bitCast(try it.i32Of(x.index, fr) orelse return false);
+                it.carry = v;
                 it.pending = .{ .br = if (i < x.labels.len) x.labels[i] else x.default };
                 return false;
             },
@@ -1272,6 +1701,17 @@ const Interp = struct {
                 else
                     std.mem.copyBackwards(u8, it.memory[d..][0..n], it.memory[sa..][0..n]);
             },
+            .memory_init => |x| {
+                const dst: u32 = @bitCast(try it.i32Of(x.dst, fr) orelse return false);
+                const src: u32 = @bitCast(try it.i32Of(x.src, fr) orelse return false);
+                const len: u32 = @bitCast(try it.i32Of(x.len, fr) orelse return false);
+                const i = x.segment - 1;
+                const data = if (it.dropped[i]) "" else it.mod.passive[i];
+                if (@as(u64, dst) + len > it.memory.len or @as(u64, src) + len > data.len) return error.Trap;
+                @memcpy(it.memory[dst..][0..len], data[src..][0..len]);
+            },
+            .data_drop => |i| it.dropped[i - 1] = true,
+            .unreachable_ => return error.Trap,
         }
         return true;
     }
@@ -1320,6 +1760,17 @@ const Interp = struct {
                 return v;
             },
             .call => |x| return it.callWith(x.func, x.args, fr),
+            .call_indirect => |x| {
+                var vals: [8]u64 = undefined;
+                for (x.args, 0..) |arg, i| vals[i] = try it.eval(arg, fr) orelse return null;
+                const index: u32 = @bitCast(try it.i32Of(x.index, fr) orelse return null);
+                if (index >= it.mod.elements.len) return error.Trap;
+                const target = it.mod.elements[index];
+                const actual = &it.mod.funcs[target];
+                const expected = &it.mod.funcs[x.signature];
+                if (!std.mem.eql(Ty, actual.params, expected.params) or actual.result != expected.result) return error.Trap;
+                return try it.call(target, vals[0..x.args.len]);
+            },
             .block => |x| {
                 if (try it.block(x.body, fr)) {
                     if (try it.eval(x.value, fr)) |v| return v;
@@ -1468,6 +1919,12 @@ pub fn encode(a: Allocator, mod: *const Module, mask: *const Mask) ![]u8 {
         for (type_of) |t| try p.uleb(t);
         try out.section(3, p.buf.items);
     }
+    if (mod.elements.len != 0) {
+        var p: Out = .{ .a = s };
+        try p.bytes(&.{ 0x01, 0x70, 0x00 });
+        try p.uleb(mod.elements.len + 1);
+        try out.section(4, p.buf.items);
+    }
     {
         var p: Out = .{ .a = s };
         try p.bytes(&.{ 0x01, 0x01, 0x01 });
@@ -1504,12 +1961,24 @@ pub fn encode(a: Allocator, mod: *const Module, mask: *const Mask) ![]u8 {
         };
         try out.section(7, p.buf.items);
     }
+    if (mod.elements.len != 0) {
+        var p: Out = .{ .a = s };
+        try p.bytes(&.{ 0x01, 0x00, 0x41, 0x00, 0x0B });
+        try p.uleb(mod.elements.len);
+        for (mod.elements) |func| try p.uleb(func);
+        try out.section(9, p.buf.items);
+    }
+    if (mod.passive.len != 0) {
+        var p: Out = .{ .a = s };
+        try p.uleb(mod.passive.len + 1);
+        try out.section(12, p.buf.items);
+    }
     {
         var p: Out = .{ .a = s };
         try p.uleb(mod.funcs.len);
         for (mod.funcs) |*f| {
             var body: Out = .{ .a = s };
-            var e: Enc = .{ .o = &body, .mask = mask, .mod = mod };
+            var e: Enc = .{ .o = &body, .mask = mask, .mod = mod, .type_of = type_of };
             try e.func(f);
             try p.uleb(body.buf.items.len);
             try p.bytes(body.buf.items);
@@ -1518,13 +1987,18 @@ pub fn encode(a: Allocator, mod: *const Module, mask: *const Mask) ![]u8 {
     }
     {
         var p: Out = .{ .a = s };
-        try p.uleb(1);
+        try p.uleb(mod.passive.len + 1);
         try p.byte(0x00);
         try p.byte(0x41);
         try p.sleb(mod.data_offset);
         try p.byte(0x0B);
         try p.uleb(mod.data.len);
         try p.bytes(mod.data);
+        for (mod.passive) |data| {
+            try p.byte(0x01);
+            try p.uleb(data.len);
+            try p.bytes(data);
+        }
         try out.section(11, p.buf.items);
     }
     return out.buf.toOwnedSlice(a);
@@ -1555,6 +2029,7 @@ const Enc = struct {
     o: *Out,
     mask: *const Mask,
     mod: *const Module,
+    type_of: []const u32,
     /// Open labels, innermost last; `null` for structure the generator did
     /// not label (the depth check of a function's prologue).
     labels: std.ArrayList(?u32) = .empty,
@@ -1681,15 +2156,23 @@ const Enc = struct {
                 try o.uleb(x.counter);
                 try o.bytes(&.{ 0x03, 0x40 });
                 try e.push(x.label);
-                try e.localGet(x.counter);
-                try e.i32c(1);
-                try o.byte(0x6B);
-                try o.byte(0x21);
-                try o.uleb(x.counter);
+                if (!x.bottom) {
+                    try e.localGet(x.counter);
+                    try e.i32c(1);
+                    try o.byte(0x6B);
+                    try o.byte(0x21);
+                    try o.uleb(x.counter);
+                }
                 try e.body(x.body);
                 try e.localGet(x.counter);
-                try e.i32c(0);
-                try o.byte(0x4A);
+                if (x.bottom) {
+                    try e.i32c(-1);
+                    try o.bytes(&.{ 0x6A, 0x22 });
+                    try o.uleb(x.counter);
+                } else {
+                    try e.i32c(0);
+                    try o.byte(0x4A);
+                }
                 try o.byte(0x0D);
                 try o.uleb(0);
                 try e.pop();
@@ -1750,6 +2233,7 @@ const Enc = struct {
                 try o.uleb(try e.rel(x.label));
             },
             .br_table => |x| {
+                if (x.value) |v| try e.expr(v);
                 try e.expr(x.index);
                 try o.byte(0x0E);
                 try o.uleb(x.labels.len);
@@ -1787,6 +2271,19 @@ const Enc = struct {
                 try e.expr(x.len);
                 try o.bytes(&.{ 0xFC, 0x0A, 0x00, 0x00 });
             },
+            .memory_init => |x| {
+                try e.expr(x.dst);
+                try e.expr(x.src);
+                try e.expr(x.len);
+                try o.bytes(&.{ 0xFC, 0x08 });
+                try o.uleb(x.segment);
+                try o.byte(0x00);
+            },
+            .data_drop => |i| {
+                try o.bytes(&.{ 0xFC, 0x09 });
+                try o.uleb(i);
+            },
+            .unreachable_ => try o.byte(0x00),
         }
     }
 
@@ -1825,6 +2322,13 @@ const Enc = struct {
                 for (n.args) |arg| try e.expr(arg);
                 try o.byte(0x10);
                 try o.uleb(n.func);
+            },
+            .call_indirect => |n| {
+                for (n.args) |arg| try e.expr(arg);
+                try e.expr(n.index);
+                try o.byte(0x11);
+                try o.uleb(e.type_of[n.signature]);
+                try o.byte(0x00);
             },
             .block => |n| {
                 try o.byte(0x02);
@@ -1941,6 +2445,16 @@ pub fn print(w: *std.Io.Writer, mod: *const Module, mask: *const Mask) !void {
     try w.print("  (data (i32.const {d}) \"", .{mod.data_offset});
     for (mod.data) |b| try w.print("\\{x:0>2}", .{b});
     try w.writeAll("\")\n");
+    for (mod.passive) |data| {
+        try w.writeAll("  (data \"");
+        for (data) |b| try w.print("\\{x:0>2}", .{b});
+        try w.writeAll("\")\n");
+    }
+    if (mod.elements.len != 0) {
+        try w.print("  (table {d} funcref)\n  (elem (i32.const 0)", .{mod.elements.len + 1});
+        for (mod.elements) |func| try w.print(" $f{d}", .{func});
+        try w.writeAll(")\n");
+    }
     for (mod.funcs, 0..) |*f, i| {
         try w.print("  (func $f{d}", .{i});
         if (f.is_start) try w.writeAll(" (export \"_start\")");
@@ -2026,7 +2540,7 @@ const Printer = struct {
                 try w.writeAll(")");
             },
             .loop => |x| {
-                try w.print("(loop.down $L{d} counter={d} trips={d}\n", .{ x.label, x.counter, x.trips });
+                try w.print("(loop.down $L{d} counter={d} trips={d} bottom={}\n", .{ x.label, x.counter, x.trips, x.bottom });
                 try p.body(x.body, d + 1);
                 try p.indent(d);
                 try w.writeAll(")");
@@ -2066,6 +2580,10 @@ const Printer = struct {
                 try w.writeAll("(br_table");
                 for (x.labels) |l| try w.print(" $L{d}", .{l});
                 try w.print(" $L{d} ", .{x.default});
+                if (x.value) |v| {
+                    try p.expr(v);
+                    try w.writeAll(" ");
+                }
                 try p.expr(x.index);
                 try w.writeAll(")");
             },
@@ -2080,6 +2598,17 @@ const Printer = struct {
                     try w.writeAll(" ");
                     try p.expr(x);
                 }
+                try w.writeAll(")");
+            },
+            .data_drop => |i| try w.print("(data.drop {d})", .{i}),
+            .unreachable_ => try w.writeAll("(unreachable)"),
+            .memory_init => |x| {
+                try w.print("(memory.init {d} ", .{x.segment});
+                try p.expr(x.dst);
+                try w.writeAll(" ");
+                try p.expr(x.src);
+                try w.writeAll(" ");
+                try p.expr(x.len);
                 try w.writeAll(")");
             },
             .call => |x| try p.call(x.func, x.args),
@@ -2146,6 +2675,16 @@ const Printer = struct {
             .local_tee => |n| {
                 try w.print("(local.tee {d} ", .{n.local});
                 try p.expr(n.value);
+                try w.writeAll(")");
+            },
+            .call_indirect => |n| {
+                try w.print("(call_indirect (signature $f{d})", .{n.signature});
+                for (n.args) |arg| {
+                    try w.writeAll(" ");
+                    try p.expr(arg);
+                }
+                try w.writeAll(" ");
+                try p.expr(n.index);
                 try w.writeAll(")");
             },
             .call => |n| try p.call(n.func, n.args),
