@@ -1807,6 +1807,66 @@ initialization and the first `run` event.
 | Default single-thread rewrite | 15 | 228 | 28 | 5 |
 | Cooperative, one slot and quantum 1 | 88 | 3,200 | 446 | 78 |
 
+## Modular arithmetic and join optimizations
+
+Measured against `v0.4.0` (`eb4840e`) with Zig 0.16.0 and
+`zig build stats -Doptimize=ReleaseFast -- --suite all`. Standard-suite
+execution counts cover `Run`. The ratios are geometric means of
+baseline divided by current, so values above 1 indicate a reduction.
+
+| Suite | Executed instructions | Executed EXTERNs | Weighted cost | Code bytes | Heap slots |
+|---|---:|---:|---:|---:|---:|
+| Standard suite (14) | 1.0184× | 1.0187× | 1.0179× | 1.0089× | 0.9971× |
+| All (27) | 1.0098× | 1.0096× | 1.0094× | 1.0048× | 0.9985× |
+
+Before → after counts for workloads with a change in any of the five metrics
+
+| Workload | Executed instructions | Executed EXTERNs | Weighted cost | Code bytes | Heap slots |
+|---|---:|---:|---:|---:|---:|
+| `ragdoll` | 9,839,741 → 9,838,742 | 2,266,265 → 2,266,265 | 27,555,508 → 27,554,176 | 28,860 → 28,840 | 325 → 325 |
+| `blockfall` | 461,621 → 461,432 | 97,450 → 97,450 | 1,217,264 → 1,217,012 | 35,500 → 35,480 | 369 → 369 |
+| `sort-bench-zig` | 3,417 → 3,393 | 647 → 647 | 8,155 → 8,123 | 15,976 → 15,896 | 122 → 122 |
+| `wasi-hello` | 41,421 → 41,421 | 7,541 → 7,541 | 92,721 → 92,721 | 261,500 → 261,480 | 1,552 → 1,552 |
+| `bench-zig` | 1,109,314 → 1,109,275 | 148,750 → 148,750 | 2,193,155 → 2,193,103 | 98,056 → 98,036 | 945 → 945 |
+| `bench-embench-crc32` | 452,655 → 387,119 | 112,647 → 96,263 | 1,138,808 → 974,968 | 3,504 → 3,248 | 96 → 94 |
+| `bench-embench-fsm` | 512,639 → 471,631 | 98,112 → 88,604 | 1,214,049 → 1,115,099 | 4,880 → 4,688 | 111 → 118 |
+| `bench-vm-dispatch` | 151,023 → 148,791 | 29,233 → 29,233 | 364,609 → 361,633 | 2,632 → 2,612 | 91 → 91 |
+
+Across all 27 workloads, executed instructions, executed EXTERNs, weighted
+cost, and code bytes either fell or stayed flat. The FSM's translated
+comparison constants and wide mask initialization add seven heap slots.
+
+Each ablation runs with a single pass disabled and measures its effect
+against the build with all four enabled. Ratios are disabled divided
+by enabled.
+
+| Disabled pass and suite | Executed instructions | Executed EXTERNs | Weighted cost | Code bytes | Heap slots |
+|---|---:|---:|---:|---:|---:|
+| `offset_comparisons` (standard) | 1.0048× | 1.0063× | 1.0051× | 1.0014× | 0.9975× |
+| `offset_comparisons` (all) | 1.0025× | 1.0033× | 1.0026× | 1.0008× | 0.9987× |
+| `merge_copies` (standard) | 1.0015× | 1.0000× | 1.0008× | 1.0012× | 1.0000× |
+| `merge_copies` (all) | 1.0011× | 1.0000× | 1.0006× | 1.0008× | 1.0000× |
+| `merge_wrap_masks` (standard) | 1.0008× | 1.0011× | 1.0008× | 1.0008× | 0.9982× |
+| `merge_wrap_masks` (all) | 1.0004× | 1.0005× | 1.0004× | 1.0004× | 0.9990× |
+| `masked_negation` (standard) | 1.0112× | 1.0113× | 1.0112× | 1.0054× | 1.0015× |
+| `masked_negation` (all) | 1.0058× | 1.0058× | 1.0058× | 1.0028× | 1.0008× |
+
+Exact ablation deltas for workloads that changed, in the same column
+order. Positive deltas show what enabling the pass saved.
+
+| Disabled pass and workload | Executed instructions | Executed EXTERNs | Weighted cost | Code bytes | Heap slots |
+|---|---:|---:|---:|---:|---:|
+| `offset_comparisons` / `bench-embench-fsm` | +32,752 | +8,188 | +81,880 | +96 | -4 |
+| `merge_copies` / `ragdoll` | +999 | 0 | +1,332 | +20 | 0 |
+| `merge_copies` / `blockfall` | +189 | 0 | +252 | +20 | 0 |
+| `merge_copies` / `sort-bench-zig` | +24 | 0 | +32 | +80 | 0 |
+| `merge_copies` / `wasi-hello` | 0 | 0 | 0 | +20 | 0 |
+| `merge_copies` / `bench-zig` | +39 | 0 | +52 | +20 | 0 |
+| `merge_copies` / `bench-embench-fsm` | +2,975 | 0 | +3,868 | +40 | 0 |
+| `merge_copies` / `bench-vm-dispatch` | +2,232 | 0 | +2,976 | +20 | 0 |
+| `merge_wrap_masks` / `bench-embench-fsm` | +5,281 | +1,320 | +13,202 | +56 | -3 |
+| `masked_negation` / `bench-embench-crc32` | +65,536 | +16,384 | +163,840 | +256 | +2 |
+
 ## How the numbers are produced
 
 ```sh

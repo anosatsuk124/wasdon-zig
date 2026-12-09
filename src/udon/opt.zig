@@ -10,6 +10,13 @@ const Info = effects.Info;
 const none = asm_.halt;
 const Allocator = std.mem.Allocator;
 
+pub const Options = struct {
+    offset_comparisons: bool = true,
+    merge_copies: bool = true,
+    merge_wrap_masks: bool = true,
+    masked_negation: bool = true,
+};
+
 const Group = struct {
     first: u32,
     ins: Instr,
@@ -60,6 +67,7 @@ fn persistent(v: asm_.Var) bool {
 
 const Pass = struct {
     a: *Asm,
+    options: Options,
     mem: Allocator,
     program_mem: Allocator,
     groups: std.ArrayList(Group) = .empty,
@@ -73,6 +81,7 @@ const Pass = struct {
     immutable: []bool = &.{},
     to_bool: u32 = none,
     and64: u32 = none,
+    mul32: [2]u32 = @splat(none),
     wide: u32 = none,
     load_word: u32 = none,
     set_word: u32 = none,
@@ -692,6 +701,7 @@ const Fact = struct {
     nonnegative: bool = false,
     checked_nonnegative: u32 = 0,
     fits_i32: bool = false,
+    one_bit: bool = false,
     conversion: ?effects.Conversion = null,
     source: Sym = none,
     source_at: u32 = 0,
@@ -804,7 +814,7 @@ const Forward = struct {
         try f.write(dst, f.copyFact(src, dst));
     }
 
-    fn fold(f: *Forward, g: *Group, info: *const Info) !bool {
+    fn fold(f: *Forward, g: *Group, info: *const Info, at: u32, end: u32) !bool {
         if (f.p.reflects_heap) return false;
         const args = f.p.operands(g.*);
         const a = args[0].arg;
@@ -852,6 +862,22 @@ const Forward = struct {
         }
         const k = y orelse x;
         const base = if (y != null) a else b;
+        if (f.p.options.offset_comparisons and (op == .eq_ or op == .ne) and k != null) {
+            // Equality is invariant under translation modulo 2^32. The
+            // affine fact is usable only while its original base is valid.
+            const shifted = f.addr(base);
+            if (shifted.base != none and shifted.base != base and shifted.off != 0 and
+                f.p.stable(shifted.base) and f.p.typeEqual(shifted.base, base))
+            {
+                const target = k.? -% @as(u32, @bitCast(shifted.off));
+                if (f.p.literals.contains(.{ .bits = target, .kind = kind }) or
+                    f.p.a.vars.items[base].call_scratch or f.p.deadAfter(base, at + 1, end))
+                {
+                    args[0].arg = shifted.base;
+                    args[1].arg = try f.p.literal(target, kind);
+                }
+            }
+        }
         const all = std.math.maxInt(u32);
         const identity = switch (op) {
             .add, .or_, .xor => k == 0,
@@ -915,7 +941,10 @@ const Forward = struct {
             .shl => if (y) |k| @min(32, za +| @as(u5, @truncate(k))) else za,
             else => 0,
         };
-        if (op == .and_) v.nonnegative = f.nonnegative(a) or f.nonnegative(b);
+        if (op == .and_) {
+            v.nonnegative = f.nonnegative(a) or f.nonnegative(b);
+            v.one_bit = x == 1 or y == 1;
+        }
         if (op == .add or (op == .sub and y != null)) {
             if (y orelse x) |k| {
                 const offset: i32 = @bitCast(if (op == .sub) 0 -% k else k);
@@ -1201,6 +1230,33 @@ const Forward = struct {
         return null;
     }
 
+    // For a single low bit b, wrapping 0 - b is either zero or all
+    // ones. Multiplication selects the same mask in one operation.
+    fn simplifyMaskedNegation(f: *Forward, at: u32, end: u32) void {
+        const p = f.p;
+        const sub = &p.groups.items[at];
+        const args = p.operands(sub.*);
+        if (p.effect(sub.*) != .pure or f.bits(f.read(args[0].arg)) != 0) return;
+        const bit = f.read(args[1].arg);
+        const v = f.fact(bit);
+        if (v.at <= f.epoch or !v.one_bit) return;
+        const dst = args[2].arg;
+        if (p.visible[dst]) return;
+        const j = nextLive(p, at + 1, end) orelse return;
+        const mask = &p.groups.items[j];
+        if (mask.ins.op != .extern_ or p.infos[mask.ins.arg].int_op != .and_ or p.effect(mask.*) != .pure) return;
+        const operands = p.operands(mask.*);
+        const input: usize = if (operands[0].arg == dst) 0 else if (operands[1].arg == dst) 1 else return;
+        if (operands[1 - input].arg == dst or
+            (!p.typeEqual(bit, operands[input].arg)) or
+            (operands[2].arg != dst and !p.deadAfter(dst, j + 1, end))) return;
+        const mul = p.mul32[@intFromBool(same(p.a.vars.items[dst].type_name, "SystemUInt32"))];
+        if (mul == none) return;
+        operands[input].arg = bit;
+        mask.ins.arg = mul;
+        sub.deleted = true;
+    }
+
     // Match the lowered wrap before copy propagation loses the identity
     // of an in-place shift. All intermediate destinations must be dead.
     fn simplifyWrap(f: *Forward, at: u32, end: u32) !void {
@@ -1484,6 +1540,10 @@ const Forward = struct {
                     try f.simplifyWrap(@intCast(i), b.hi);
                     if (g.deleted) continue;
                 }
+                if (f.p.options.masked_negation and !f.p.reflects_heap and raw.int_op == .sub) {
+                    f.simplifyMaskedNegation(@intCast(i), b.hi);
+                    if (g.deleted) continue;
+                }
                 if (f.p.advanced_memory and raw.effect == .set and raw.width >= 4)
                     try f.packStores(@intCast(i), b.hi);
                 if (f.p.advanced_memory and raw.effect == .get and raw.family == .byte and f.p.swap_word != none)
@@ -1549,7 +1609,7 @@ const Forward = struct {
             }
             const result = args[args.len - 1].arg;
             f.visibleWrite(result);
-            if (try f.fold(g, info)) continue;
+            if (try f.fold(g, info, @intCast(i), b.hi)) continue;
             args = f.p.operands(g.*);
             info = f.p.operationInfo(g.ins);
             const a = args[0].arg;
@@ -2023,6 +2083,159 @@ const Backwards = struct {
     }
 };
 
+fn optimizeMergeBlocks(p: *Pass) !void {
+    if (p.reflects_heap) return;
+    var live = try Liveness.init(p);
+    const graph = live.graph orelse return;
+    var writes: std.ArrayList(*Instr) = .empty;
+    for (p.blocks.items, 0..) |block, index| {
+        if (!block.reachable) continue;
+        const first = p.firstLive(block) orelse continue;
+        const b: u32 = @intCast(index);
+        const predecessors = graph.pred.of(b);
+        if (predecessors.len < 2) continue;
+        if (p.options.merge_wrap_masks and p.and64 != none and p.wide != none)
+            try maskIncomingWraps(p, &live, graph, b, first);
+        if (!p.options.merge_copies) continue;
+        const copy = &p.groups.items[first];
+        if (copy.ins.op != .copy or copy.count != 2) continue;
+        const args = p.operands(copy.*);
+        const src = args[0].arg;
+        const dst = args[1].arg;
+        if (p.visible[src] or !p.stable(src) or !p.stable(dst) or !p.typeEqual(src, dst)) continue;
+        // The old temporary may still be used after the entry copy, locally
+        // or through any successor. A new local definition ends that lifetime.
+        live.liveOut(b);
+        if (!deadMergeSource(p, block, first + 1, src, Liveness.has(live.scratch, live.id[src]))) continue;
+        writes.clearRetainingCapacity();
+        for (predecessors) |pred| {
+            if (pred == b or pred >= p.blocks.items.len or graph.succ.of(pred).len != 1) break;
+            const output = mergeProducer(p, p.blocks.items[pred], src, dst) orelse break;
+            try writes.append(p.mem, output);
+        } else {
+            for (writes.items) |output| output.arg = dst;
+            copy.deleted = true;
+        }
+    }
+}
+
+// The merge can also receive values from other producers. Keep its AND
+// and make only the incoming wraps cheaper by masking before conversion.
+fn maskIncomingWraps(p: *Pass, live: *Liveness, graph: Graph, b: u32, first: u32) !void {
+    const block = p.blocks.items[b];
+    var at = first;
+    var aliases: [4]struct { source: Sym, at: u32 } = undefined;
+    var count: usize = 0;
+    var value: ?Sym = null;
+    live.liveOut(b);
+    while (count < aliases.len) {
+        const g = p.groups.items[at];
+        if (g.ins.op != .copy or g.count != 2) break;
+        const args = p.operands(g);
+        if (value != null and value.? != args[0].arg) return;
+        aliases[count] = .{ .source = args[0].arg, .at = at };
+        count += 1;
+        value = args[1].arg;
+        at = Forward.nextLive(p, at + 1, block.hi) orelse return;
+    }
+    const g = p.groups.items[at];
+    if (g.ins.op != .extern_ or p.infos[g.ins.arg].int_op != .and_ or
+        !same(p.infos[g.ins.arg].types[0], i32_type) or p.effect(g) != .pure) return;
+    const args = p.operands(g);
+    const mask_left = p.constI32(args[0].arg);
+    const from: usize = if (mask_left != null) 1 else 0;
+    const mask = p.constI32(args[1 - from].arg) orelse return;
+    if (mask < 0 or (value != null and value.? != args[from].arg)) return;
+    if (args[from].arg != args[2].arg and !deadOnExit(live, block, at + 1, args[from].arg)) return;
+    for (aliases[0..count]) |alias| {
+        if (!deadOnExit(live, block, alias.at + 1, alias.source)) return;
+    }
+    const input = if (count == 0) args[from].arg else aliases[0].source;
+    if (p.visible[input]) return;
+    for (graph.pred.of(b)) |pred| {
+        if (pred == b or pred >= p.blocks.items.len or graph.succ.of(pred).len != 1) continue;
+        const incoming = p.blocks.items[pred];
+        var cursor = incoming.hi;
+        const last = previousLive(p, incoming.lo, &cursor) orelse continue;
+        if (last.ins.clobbers_call_scratch) continue;
+        const narrow = if (last.ins.op == .jump and last.count == 0)
+            previousLive(p, incoming.lo, &cursor) orelse continue
+        else
+            last;
+        if (narrow.ins.op != .extern_ or p.infos[narrow.ins.arg].conversion != .narrow or p.effect(narrow.*) != .guard) continue;
+        const n = p.operands(narrow.*);
+        if (n[1].arg != input) continue;
+        const right = previousLive(p, incoming.lo, &cursor) orelse continue;
+        if (right.ins.op != .extern_ or !same(p.a.externs.items[right.ins.arg], shr_i64) or p.effect(right.*) != .pure) continue;
+        const r = p.operands(right.*);
+        if (r[2].arg != n[0].arg or p.constI32(r[1].arg) != 32) continue;
+        const left = previousLive(p, incoming.lo, &cursor) orelse continue;
+        if (left.ins.op != .extern_ or !p.infos[left.ins.arg].shift64_left or p.effect(left.*) != .pure) continue;
+        const l = p.operands(left.*);
+        if (l[2].arg != r[0].arg or p.constI32(l[1].arg) != 32) continue;
+        live.liveOut(pred);
+        if (p.visible[r[2].arg] or Liveness.has(live.scratch, live.id[r[2].arg])) continue;
+        if (l[2].arg != r[2].arg and (p.visible[l[2].arg] or Liveness.has(live.scratch, live.id[l[2].arg]))) continue;
+        l[1].arg = try p.mask64(args[1 - from].arg);
+        left.ins.arg = p.and64;
+        right.deleted = true;
+        n[0].arg = l[2].arg;
+    }
+}
+
+fn previousLive(p: *const Pass, lo: u32, cursor: *u32) ?*Group {
+    while (cursor.* > lo) {
+        cursor.* -= 1;
+        const g = &p.groups.items[cursor.*];
+        if (!g.deleted) return g;
+    }
+    return null;
+}
+
+fn deadOnExit(live: *const Liveness, block: Block, start: u32, s: Sym) bool {
+    return !live.p.visible[s] and deadMergeSource(live.p, block, start, s, Liveness.has(live.scratch, live.id[s]));
+}
+
+fn deadMergeSource(p: *const Pass, block: Block, start: u32, src: Sym, live_out: bool) bool {
+    for (p.groups.items[start..block.hi]) |g| {
+        if (g.deleted) continue;
+        if (p.barrier(g) or g.ins.op == .jump_indirect) return false;
+        var masks = p.masks(g);
+        const args = p.operands(g);
+        while (masks.read != 0) if (args[take(&masks.read)].arg == src) return false;
+        while (masks.write != 0) if (args[take(&masks.write)].arg == src) return true;
+    }
+    return !live_out;
+}
+
+fn mergeProducer(p: *const Pass, block: Block, src: Sym, dst: Sym) ?*Instr {
+    var i = block.hi;
+    while (i > block.lo) {
+        i -= 1;
+        const g = p.groups.items[i];
+        if (g.deleted) continue;
+        if (g.ins.clobbers_call_scratch) return null;
+        switch (g.ins.op) {
+            .jump => if (g.count == 0) continue else return null,
+            .copy => if (g.count != 2) return null,
+            .extern_ => if (p.effect(g) != .pure) return null,
+            else => return null,
+        }
+        const args = p.operands(g);
+        var masks = p.masks(g);
+        while (masks.read != 0) {
+            const s = args[take(&masks.read)].arg;
+            if (s == src or s == dst) return null;
+        }
+        while (masks.write != 0) {
+            const output = &args[take(&masks.write)];
+            if (output.arg == dst) return null;
+            if (output.arg == src) return output;
+        }
+    }
+    return null;
+}
+
 fn invertBranch(p: *Pass, b: u32, at: u32, cond: Sym) !void {
     const branch = &p.groups.items[at];
     if (branch.ins.arg == none or b + 2 >= p.blocks.items.len or p.label_block[branch.ins.arg] != b + 2) return;
@@ -2261,6 +2474,10 @@ fn compactVars(p: *Pass, written: []bool) !void {
 }
 
 pub fn optimize(a: *Asm) Allocator.Error!void {
+    return optimizeWithOptions(a, .{});
+}
+
+pub fn optimizeWithOptions(a: *Asm, options: Options) Allocator.Error!void {
     if (a.code.items.len == 0) return;
     var arena = std.heap.ArenaAllocator.init(a.gpa);
     defer arena.deinit();
@@ -2269,6 +2486,11 @@ pub fn optimize(a: *Asm) Allocator.Error!void {
     const nodes = @import("nodes.zig");
     const and64 = if (nodes.exists(and_i64)) try a.internExtern(and_i64) else none;
     const wide = if (nodes.exists(widen_i32)) try a.internExtern(widen_i32) else none;
+    var mul32: [2]u32 = @splat(none);
+    if (options.masked_negation) inline for (.{ "SystemInt32", "SystemUInt32" }, 0..) |t, k| {
+        const sig = t ++ ".__op_Multiplication__" ++ t ++ "_" ++ t ++ "__" ++ t;
+        if (nodes.exists(sig)) mul32[k] = try a.internExtern(sig);
+    };
     const load_word = if (nodes.exists(load32)) try a.internExtern(load32) else none;
     const set_word = if (nodes.exists(set_i32)) try a.internExtern(set_i32) else none;
     const bool_sig = "SystemConvert.__ToBoolean__SystemInt32__SystemBoolean";
@@ -2282,7 +2504,7 @@ pub fn optimize(a: *Asm) Allocator.Error!void {
     }
     const visible = try mem.alloc(bool, a.vars.items.len);
     for (a.vars.items, visible) |v, *flag| flag.* = !private(v);
-    var p: Pass = .{ .a = a, .mem = mem, .program_mem = mem, .to_bool = to_bool, .and64 = and64, .wide = wide, .load_word = load_word, .set_word = set_word, .visible = visible, .label_block = try mem.alloc(u32, a.labels.items.len), .unstable = try filled(mem, bool, visible.len, false), .infos = infos.items };
+    var p: Pass = .{ .a = a, .options = options, .mem = mem, .program_mem = mem, .to_bool = to_bool, .and64 = and64, .wide = wide, .mul32 = mul32, .load_word = load_word, .set_word = set_word, .visible = visible, .label_block = try mem.alloc(u32, a.labels.items.len), .unstable = try filled(mem, bool, visible.len, false), .infos = infos.items };
     if (!try p.parse()) return;
     for (p.groups.items) |g| {
         if (g.ins.op == .extern_ and p.infos[g.ins.arg].reflects_heap) {
@@ -2323,6 +2545,8 @@ pub fn optimize(a: *Asm) Allocator.Error!void {
         if (iteration == 0) try Backwards.run(&p);
         p.advanced_memory = iteration == 0 and p.stages.len > 0;
         try Forward.run(&p);
+        try p.growFlags();
+        if (p.options.merge_copies or p.options.merge_wrap_masks) try optimizeMergeBlocks(&p);
         try p.growFlags();
         try Backwards.run(&p);
         // The last layout pass may bypass a transfer once no later
@@ -2704,6 +2928,89 @@ test "branch inversion observes integer complements and IEEE unordered compariso
         try a.optimize();
         try testing.expectEqual(@as(u32, @intFromBool(!integral)), calls(&a, less));
         try execute(&a, "out", 1);
+    }
+}
+
+test "offset equality and inequality fold across signed and unsigned wraparound" {
+    inline for (.{ "SystemInt32", "SystemUInt32" }) |t| {
+        inline for (.{ "Addition", "Subtraction" }) |op| {
+            for ([_]bool{ false, true }) |overwrite| {
+                var a: Asm = .init(testing.allocator);
+                defer a.deinit();
+                const signed = same(t, i32_type);
+                const add = t ++ ".__op_" ++ op ++ "__" ++ t ++ "_" ++ t ++ "__" ++ t;
+                const comparison = t ++ ".__op_" ++ (if (comptime same(op, "Addition")) "Equality" else "Inequality") ++ "__" ++ t ++ "_" ++ t ++ "__SystemBoolean";
+                const x = try a.declare(.{ .name = "x", .type_name = t, .init = if (signed) .{ .int32 = std.math.maxInt(i32) } else .{ .uint32 = std.math.maxInt(u32) } });
+                const delta = try a.declare(.{ .name = "__c_delta", .type_name = t, .init = if (signed) .{ .int32 = 1 } else .{ .uint32 = 1 } });
+                const target = try a.declare(.{ .name = "__c_target", .type_name = t, .init = if (signed) .{ .int32 = std.math.minInt(i32) } else .{ .uint32 = 0 } });
+                const temp = try slot(&a, "__f_T0__", t);
+                const out = try slot(&a, "out", "SystemBoolean");
+                try a.exportHere("Go");
+                try a.call(add, &.{ x, delta, temp });
+                if (overwrite) try a.copy(target, x);
+                try a.call(comparison, &.{ target, temp, out });
+                try a.jump(none);
+                try a.optimize();
+                try testing.expectEqual(@as(u32, @intFromBool(overwrite)), calls(&a, add));
+                try execute(&a, "out", 1);
+            }
+        }
+    }
+}
+
+test "masked negation uses multiplication only for a proven single bit" {
+    const and32 = "SystemInt32.__op_LogicalAnd__SystemInt32_SystemInt32__SystemInt32";
+    const sub32 = "SystemInt32.__op_Subtraction__SystemInt32_SystemInt32__SystemInt32";
+    for ([_]i32{ 0, 3 }) |input| {
+        for ([_]i32{ 1, 3 }) |mask| {
+            var a: Asm = .init(testing.allocator);
+            defer a.deinit();
+            const x = try integer(&a, "x", input);
+            const one = try integer(&a, "__c_mask", mask);
+            const zero = try integer(&a, "__c_zero", 0);
+            const pattern: i32 = @bitCast(@as(u32, 0x80000106));
+            const k = try integer(&a, "__c_pattern", pattern);
+            const work = try slot(&a, "__f_T0__", i32_type);
+            const out = try slot(&a, "out", i32_type);
+            try a.exportHere("Go");
+            try a.call(and32, &.{ x, one, work });
+            try a.call(sub32, &.{ zero, work, work });
+            try a.call(and32, &.{ work, k, out });
+            try a.jump(none);
+            try a.optimize();
+            try testing.expectEqual(@as(u32, @intFromBool(mask != 1)), calls(&a, sub32));
+            try execute(&a, "out", (0 -% (input & mask)) & pattern);
+        }
+    }
+}
+
+test "merge copies retarget both arms unless a predecessor reads the destination or the source stays live" {
+    for (0..3) |case| {
+        var a: Asm = .init(testing.allocator);
+        defer a.deinit();
+        const x = try integer(&a, "x", 12);
+        const y = try integer(&a, "y", 30);
+        const cond = try slot(&a, "cond", "SystemBoolean");
+        const temp = try slot(&a, "__f_T0__", i32_type);
+        const out = try integer(&a, "out", 6);
+        const probe = try slot(&a, "probe", i32_type);
+        const other = try a.newLabel();
+        const join = try a.newLabel();
+        try a.exportHere("Go");
+        try a.jumpIfFalse(cond, other);
+        try a.call(add_i32, &.{ x, y, temp });
+        try a.jump(join);
+        a.bind(other);
+        try a.copy(y, temp);
+        if (case == 1) try a.copy(out, probe);
+        a.bind(join);
+        try a.copy(temp, out);
+        if (case == 2) try a.copy(temp, probe);
+        try a.jump(none);
+        try a.optimize();
+        try testing.expectEqual(case == 0, a.find("__f_T0__") == null);
+        try execute(&a, "out", 30);
+        if (case != 0) try execute(&a, "probe", if (case == 1) 6 else 30);
     }
 }
 
@@ -3440,6 +3747,46 @@ test "already sign-extended i64 wraps directly through an unchanged widening or 
         try testing.expectEqual(0, calls(&a, shl_i64));
         try testing.expectEqual(0, calls(&a, shr_i64));
         try execute(&a, "result", if (masked) 239 else -17);
+    }
+}
+
+test "a mask at a join narrows incoming wraps only when the original values are dead" {
+    for (0..3) |case| {
+        var a: Asm = .init(testing.allocator);
+        defer a.deinit();
+        const x = try slot(&a, "wide", "SystemInt64");
+        const bits = try slot(&a, "bits", "SystemInt64");
+        const work = try slot(&a, "__f_T0__", "SystemInt64");
+        const wrapped = try slot(&a, "__f_T1__", i32_type);
+        const dst = try slot(&a, "result", i32_type);
+        const probe = try slot(&a, "probe", i32_type);
+        const count = try integer(&a, "__c_32", 32);
+        const mask = try integer(&a, "__c_mask", if (case == 2) -2 else 255);
+        const low = try integer(&a, "low", 0xabcd);
+        const flag = try slot(&a, "flag", "SystemBoolean");
+        const wrapping = try a.newLabel();
+        const join = try a.newLabel();
+        try a.exportHere("Go");
+        try a.jumpIfFalse(flag, wrapping);
+        try a.copy(low, wrapped);
+        try a.jump(join);
+        a.bind(wrapping);
+        try a.call(widen_i32, &.{ low, bits });
+        try a.call(widen_i32, &.{ low, x });
+        try a.call(shl_i64, &.{ x, count, x });
+        try a.call("SystemInt64.__op_LogicalOr__SystemInt64_SystemInt64__SystemInt64", &.{ x, bits, x });
+        try a.call(shl_i64, &.{ x, count, work });
+        try a.call(shr_i64, &.{ work, count, work });
+        try a.call(narrow_i64, &.{ work, wrapped });
+        a.bind(join);
+        try a.call("SystemInt32.__op_LogicalAnd__SystemInt32_SystemInt32__SystemInt32", &.{ wrapped, mask, dst });
+        if (case == 1) try a.copy(wrapped, probe);
+        try a.jump(none);
+        try a.optimize();
+        try testing.expectEqual(@as(u32, @intFromBool(case == 0)), calls(&a, and_i64));
+        try testing.expectEqual(@as(u32, @intFromBool(case != 0)), calls(&a, shr_i64));
+        try execute(&a, "result", if (case == 2) 0xabcc else 0xcd);
+        if (case == 1) try execute(&a, "probe", 0xabcd);
     }
 }
 
