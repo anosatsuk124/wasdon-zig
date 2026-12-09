@@ -274,6 +274,10 @@ fn Walk(comptime P: type) type {
                         if (P == Model) p.address(addr, w);
                         continue;
                     },
+                    .simd, .pack_words => blk: {
+                        for (0..@import("wasm_pass.zig").pureInputs(op).?) |_| p.boundary(pop(&s), w);
+                        break :blk P.unknown;
+                    },
                     .atomic => return error.Unsupported, // rewritten before function planning
                     .i32_const, .i64_const => P.literal,
                     .f32_const, .f64_const, .memory_size => P.unknown,

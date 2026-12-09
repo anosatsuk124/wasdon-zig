@@ -39,6 +39,7 @@ pub const Census = struct {
     calls: u64 = 0,
     indirect_calls: u64 = 0,
     memory_accesses: u64 = 0,
+    simd_instructions: u64 = 0,
 
     memory: ?wasm.types.MemType = null,
     memory_imported: bool = false,
@@ -195,6 +196,10 @@ fn walk(c: *Census, mod: wasm.Module, body: []const Instruction, depth: u32) voi
             .table_get, .table_set, .table_fill, .table_copy, .table_init, .table_grow, .table_size, .elem_drop => c.table_operations += 1,
             .memory_init => c.memory_init += 1,
             .data_drop => c.data_drop += 1,
+            .simd => |s| {
+                c.simd_instructions += 1;
+                if (s.hasMemArg()) c.memory_accesses += 1;
+            },
             .atomic => |a| c.atomics[@intFromEnum(a.kind().?)] += 1,
             else => if (std.mem.indexOf(u8, @tagName(ins), "_load") != null or std.mem.indexOf(u8, @tagName(ins), "_store") != null) {
                 c.memory_accesses += 1;
@@ -253,6 +258,8 @@ pub fn reportJson(c: *const Census, w: *std.Io.Writer) !void {
     try json.write(c.calls);
     try json.objectField("indirectCalls");
     try json.write(c.indirect_calls);
+    try json.objectField("simdInstructions");
+    try json.write(c.simd_instructions);
     try json.objectField("memoryAccesses");
     try json.write(c.memory_accesses);
     try json.objectField("memory");
@@ -340,6 +347,7 @@ pub fn report(c: *const Census, w: *std.Io.Writer) !void {
     try w.print("instructions         {d} (blocks nest up to {d} deep)\n", .{ c.instructions, c.max_block_depth });
     try w.print("calls                {d} direct, {d} indirect\n", .{ c.calls, c.indirect_calls });
     try w.print("tables               {d} ({d} initial slots, {d} table operations)\n", .{ c.tables, c.table_size, c.table_operations });
+    if (c.simd_instructions > 0) try w.print("SIMD instructions    {d}\n", .{c.simd_instructions});
     try w.print("memory accesses      {d}\n", .{c.memory_accesses});
     if (c.memory) |m| {
         try w.print("memory               {d} pages initially", .{m.min});

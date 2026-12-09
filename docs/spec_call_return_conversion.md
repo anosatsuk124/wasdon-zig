@@ -141,7 +141,10 @@ A function leaves result *k* in the **return register** `__ret{k}_{type}`
 (shared by all functions). After a call the result is a *shared* entry: the
 next instruction usually consumes it straight from the register; it is
 copied to a temporary only if another call intervenes. Returning a value
-that was just computed retargets the computation to the register.
+that was just computed retargets the computation to the register. When a
+multi-result return places a new value in a register that a later result
+still reads, the returning function copies that later value to a temporary
+before overwriting the register.
 A private direct callee with one unsigned result has a typed return slot.
 Its callers track the slot across intervening calls using the same rules.
 

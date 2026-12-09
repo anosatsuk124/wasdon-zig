@@ -580,6 +580,10 @@ const Pass = struct {
                     accessed(locals, size, length -| @max(dst.fact.u32_min, if (ins == .memory_copy) src.fact.u32_min else 0));
                     continue;
                 },
+                .simd, .pack_words => blk: {
+                    for (0..@import("wasm_pass.zig").pureInputs(ins).?) |_| _ = pop(stack);
+                    break :blk .{};
+                },
                 .atomic => return false,
                 inline else => |arg, tag| blk: {
                     const name = comptime @tagName(tag);
@@ -646,7 +650,7 @@ fn scanFunction(p: *Pass, f: *const tr.Func, body: []const I) !Analysis {
     defer p.labels.deinit(t.gpa);
     const locals = try t.gpa.alloc(Fact, f.locals.len);
     defer t.gpa.free(locals);
-    for (locals, f.local_types, 0..) |*fact, ty, i| fact.* = if (i < f.ty.params.len) .{} else Fact.constant(ty, 0);
+    for (locals, f.local_types, 0..) |*fact, ty, i| fact.* = if (i < f.ty.params.len or ty == .v128) .{} else Fact.constant(ty, 0);
     if (f.parameter_facts) |params| @memcpy(locals[0..params.len], params);
     var stack: Stack = .empty;
     defer stack.deinit(t.gpa);
