@@ -32,6 +32,7 @@ fn enter(a: A, out: *List, ty: FuncType, code: Code, base: u32, live: *?Bits) !v
             .v128 => .{ .simd = .{ .op = .v128_const } },
             .funcref => .{ .ref_null = .funcref },
             .externref => .{ .ref_null = .externref },
+            .exnref, .exnref_nonnull => .{ .ref_null = .exnref },
             .i32 => ast.literal(0),
             .i64 => .{ .i64_const = 0 },
             .f32 => .{ .f32_const = 0 },
@@ -61,7 +62,7 @@ const Tail = struct {
 };
 
 pub fn tailRecToLoop(a: A, code: Code, index: u32, ty: FuncType) !Code {
-    if (ty.results.len > 1 or ast.localCount(code, ty.params.len) >= std.math.maxInt(u32)) return code;
+    if (ast.hasExceptions(code.body) or ty.results.len > 1 or ast.localCount(code, ty.params.len) >= std.math.maxInt(u32)) return code;
     var tail: Tail = .{ .index = index, .ty = ty, .code = code };
     const body = try ast.rewrite(a, &tail, code.body, null);
     if (body.ptr == code.body.ptr) return code;
@@ -116,7 +117,7 @@ const Inliner = struct {
         const single = f.direct_callers == 1 and !f.in_table and f.event_uses == 0 and p.t.mod.start != g;
         const size = p.sizes[def];
         const n = ast.localCount(code, f.ty.params.len);
-        if (size > 512 or hasTailTransfer(code.body)) return false;
+        if (p.t.cg.can_throw[g] or ast.hasExceptions(code.body) or size > 512 or hasTailTransfer(code.body)) return false;
         if (n > 512 or n >= std.math.maxInt(u32) - p.next) return false;
         const cost = 1 + size + 2 * n - f.ty.params.len;
         if (single) {
@@ -183,7 +184,7 @@ pub fn peelRecursion(t: *tr.Translator, codes: []Code, tail_converted: []const b
         const f = t.funcs[index];
         if (converted or !f.reachable or f.event_uses != 0 or !t.cg.recursive[index] or members[t.cg.scc[index]] != 1 or f.ty.results.len > 1) continue;
         const size = peelCost(code.body);
-        if (size > 40 or hasTailTransfer(code.body)) continue;
+        if (t.cg.can_throw[index] or ast.hasExceptions(code.body) or size > 40 or hasTailTransfer(code.body)) continue;
         const sites = std.mem.count(u32, t.cg.directCallees(@intCast(index)), &.{@intCast(index)});
         if (sites == 0 or size + sites * (size + f.ty.params.len) > 140) continue;
         const n = ast.localCount(code.*, f.ty.params.len);

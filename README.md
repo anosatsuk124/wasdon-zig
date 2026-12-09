@@ -221,6 +221,8 @@ each program, beyond the stock asset's 512 slots.
       [SIMD lowering](docs/spec_simd.md)
 - [x] `funcref` and `externref` values, typed select, multiple tables, bulk table operations
       and signature-checked indirect calls. [Reference types and tables](docs/spec_reference_types.md)
+- [x] WebAssembly exceptions with typed tag payloads, legacy `try` / `catch` / `delegate`,
+      and modern `try_table` / `exnref` / `throw_ref`. [Exception handling](docs/spec_exceptions.md)
 - [x] All load/store widths and alignments, memory growth, bulk copy/fill and passive data segments.
       Shared memory and atomic instructions lower to single-threaded execution.
       [Linear memory](docs/spec_linear_memory.md)
@@ -232,7 +234,7 @@ each program, beyond the stock asset's 512 slots.
       redirected to Unity's console. [WASI calls and limits](docs/spec_wasi_preview_1.md)
 - [x] Assembly checker, VM emulator, Unity editor integration and ready-made example assets.
       [VM behaviour](docs/udon_vm.md) · [Unity examples](unity/Wasdon/README.md#examples)
-- [ ] Relaxed SIMD, multiple threads, exceptions and memory64.
+- [ ] Relaxed SIMD, multiple threads and memory64.
       [Target features](docs/producer_guide.md#1-target-features)
 
 </details>

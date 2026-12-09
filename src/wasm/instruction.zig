@@ -36,6 +36,20 @@ pub const If = struct {
     else_body: ?[]const Instruction,
 };
 
+pub const Catch = struct {
+    /// null denotes catch_all.
+    tag: ?u32 = null,
+    with_ref: bool = false,
+    target: union(enum) { body: []const Instruction, label: u32 },
+};
+
+pub const Try = struct {
+    bt: types.BlockType,
+    body: []const Instruction,
+    catches: []const Catch = &.{},
+    delegate: ?u32 = null,
+};
+
 /// One variant per entry of `opcode.spec`; keep the two in lockstep.
 pub const IndirectCall = struct { type_index: u32, table: u32 = 0 };
 
@@ -46,6 +60,11 @@ pub const Instruction = union(enum) {
     block: Block,
     loop: Block,
     if_: If,
+    try_: Try,
+    try_table: Try,
+    throw_: u32,
+    rethrow: u32,
+    throw_ref,
     br: u32,
     br_if: u32,
     br_table: BrTable,
@@ -375,8 +394,8 @@ comptime {
 //  Walking a body
 // ----------------------------------------------------------------------
 //
-// A body is a tree: `block`, `loop` and `if` hold bodies of their own. The
-// helpers below visit the instructions that are not blocks, at every depth.
+// Walk the leaves of the instruction tree, including protected bodies and
+// legacy catch bodies. Modern catch clauses hold label indices.
 
 /// Call `visit` for every instruction of `body`.
 pub fn forEach(body: []const Instruction, ctx: anytype, comptime visit: fn (@TypeOf(ctx), Instruction) void) void {
@@ -385,6 +404,10 @@ pub fn forEach(body: []const Instruction, ctx: anytype, comptime visit: fn (@Typ
         .if_ => |b| {
             forEach(b.then_body, ctx, visit);
             if (b.else_body) |e| forEach(e, ctx, visit);
+        },
+        .try_, .try_table => |b| {
+            forEach(b.body, ctx, visit);
+            for (b.catches) |c| if (c.target == .body) forEach(c.target.body, ctx, visit);
         },
         else => visit(ctx, ins),
     };
@@ -395,6 +418,10 @@ pub fn any(body: []const Instruction, ctx: anytype, comptime found: fn (@TypeOf(
     for (body) |ins| switch (ins) {
         .block, .loop => |b| if (any(b.body, ctx, found)) return true,
         .if_ => |b| if (any(b.then_body, ctx, found) or (b.else_body != null and any(b.else_body.?, ctx, found))) return true,
+        .try_, .try_table => |b| {
+            if (any(b.body, ctx, found)) return true;
+            for (b.catches) |c| if (c.target == .body and any(c.target.body, ctx, found)) return true;
+        },
         else => if (found(ctx, ins)) return true,
     };
     return false;
@@ -417,6 +444,18 @@ pub fn rewrite(
             .then_body = try rewrite(arena, b.then_body, ctx, replace),
             .else_body = if (b.else_body) |e| try rewrite(arena, e, ctx, replace) else null,
         } }),
+        inline .try_, .try_table => |b, tag| {
+            const catches = try arena.dupe(Catch, b.catches);
+            for (catches) |*c| if (c.target == .body) {
+                c.target.body = try rewrite(arena, c.target.body, ctx, replace);
+            };
+            try out.append(arena, @unionInit(Instruction, @tagName(tag), Try{
+                .bt = b.bt,
+                .body = try rewrite(arena, b.body, ctx, replace),
+                .catches = catches,
+                .delegate = b.delegate,
+            }));
+        },
         else => try replace(ctx, ins, &out, arena),
     };
     return out.items;
@@ -493,7 +532,8 @@ fn decodeAtDepth(allocator: std.mem.Allocator, r: *Reader, depth: usize) errors.
         if (s.opcode == op and s.ext == ext) {
             switch (s.imm) {
                 .none => return @unionInit(Instruction, s.tag, {}),
-                .labelidx, .funcidx, .localidx, .globalidx, .tableidx, .elemidx => {
+                .try_, .try_table => return @unionInit(Instruction, s.tag, try decodeTry(allocator, r, depth + 1, s.imm == .try_table)),
+                .tagidx, .labelidx, .funcidx, .localidx, .globalidx, .tableidx, .elemidx => {
                     const idx = try leb128.readULEB128(u32, r);
                     return @unionInit(Instruction, s.tag, idx);
                 },
@@ -581,8 +621,45 @@ fn decodeAtDepth(allocator: std.mem.Allocator, r: *Reader, depth: usize) errors.
     return error.UnknownOpcode;
 }
 
-const SequenceTerminator = enum { end_only, end_or_else };
-const ActualTerminator = enum { end, else_ };
+fn decodeTry(a: std.mem.Allocator, r: *Reader, depth: usize, table: bool) errors.ParseError!Try {
+    const bt = try types.decodeBlockType(r);
+    if (table) {
+        const n = try leb128.readULEB128(u32, r);
+        if (n > r.remaining() / 2) return error.UnexpectedEof;
+        const catches = try a.alloc(Catch, n);
+        errdefer a.free(catches);
+        for (catches) |*c| {
+            const kind = try r.readByte();
+            if (kind > 3) return error.InvalidCatchClause;
+            c.* = .{
+                .tag = if (kind < 2) try leb128.readULEB128(u32, r) else null,
+                .with_ref = kind & 1 != 0,
+                .target = .{ .label = try leb128.readULEB128(u32, r) },
+            };
+        }
+        const body = try decodeInstrSequenceUntil(a, r, .end_only, depth);
+        return .{ .bt = bt, .body = body.instrs, .catches = catches };
+    }
+    const body = try decodeInstrSequenceUntil(a, r, .legacy_try, depth);
+    if (body.terminator == .delegate) return .{ .bt = bt, .body = body.instrs, .delegate = try leb128.readULEB128(u32, r) };
+    var term = body.terminator;
+    var catches: std.ArrayList(Catch) = .empty;
+    defer catches.deinit(a);
+    while (term != .end) {
+        const tag = switch (term) {
+            .catch_ => try leb128.readULEB128(u32, r),
+            .catch_all => null,
+            else => return error.InvalidCatchClause,
+        };
+        const handler = try decodeInstrSequenceUntil(a, r, if (tag == null) .end_only else .legacy_try, depth);
+        try catches.append(a, .{ .tag = tag, .target = .{ .body = handler.instrs } });
+        term = handler.terminator;
+    }
+    return .{ .bt = bt, .body = body.instrs, .catches = try catches.toOwnedSlice(a) };
+}
+
+const SequenceTerminator = enum { end_only, end_or_else, legacy_try };
+const ActualTerminator = enum { end, else_, catch_, catch_all, delegate };
 const DecodedSequence = struct {
     instrs: []const Instruction,
     terminator: ActualTerminator,
@@ -602,6 +679,15 @@ fn decodeInstrSequenceUntil(
 
     while (true) {
         const op = try r.peekByte();
+        if (op == 0x07 or op == 0x18 or op == 0x19) {
+            if (allowed != .legacy_try) return error.InvalidCatchClause;
+            _ = try r.readByte();
+            return .{ .instrs = try list.toOwnedSlice(allocator), .terminator = switch (op) {
+                0x07 => .catch_,
+                0x18 => .delegate,
+                else => .catch_all,
+            } };
+        }
         if (op == 0x0B) {
             _ = try r.readByte();
             return .{ .instrs = try list.toOwnedSlice(allocator), .terminator = .end };
@@ -969,4 +1055,33 @@ test "SIMD immediates survive nested instruction visitors and call rewriting" {
     forEach(body, &count, Visitor.count);
     try std.testing.expectEqual(1, count);
     try std.testing.expectEqual(8, body[0].block.body[1].call);
+}
+
+test "try_table decodes all four clause forms and ref.null exn" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var r = mk(&.{ 0x1f, 0x69, 4, 0, 5, 0, 1, 6, 1, 2, 2, 3, 3, 0xd0, 0x69, 0x0b });
+    const b = (try decodeInstruction(arena.allocator(), &r)).try_table;
+    try std.testing.expectEqual(types.ValType.exnref, b.bt.value);
+    try std.testing.expect(b.body[0] == .ref_null);
+    for (b.catches, 0..) |c, i| {
+        try std.testing.expectEqual(if (i < 2) @as(?u32, @intCast(5 + i)) else null, c.tag);
+        try std.testing.expectEqual(i % 2 != 0, c.with_ref);
+        try std.testing.expectEqual(@as(u32, @intCast(i)), c.target.label);
+    }
+    try std.testing.expect(r.eof());
+}
+
+test "malformed exception handlers are rejected" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{
+        &.{ 0x1f, 0x40, 1, 4, 0, 0x0b }, // unknown try_table clause
+        &.{ 0x06, 0x40, 0x19, 0x07, 0, 0x0b }, // catch after catch_all
+        &.{ 0x06, 0x40, 0x07, 0, 0x18, 0 }, // delegate after catch
+        &.{ 0x02, 0x40, 0x18, 0 }, // delegate outside a try
+    }) |bytes| {
+        var r = mk(bytes);
+        try std.testing.expectError(error.InvalidCatchClause, decodeInstruction(arena.allocator(), &r));
+    }
 }

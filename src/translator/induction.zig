@@ -91,7 +91,7 @@ const Pass = struct {
         const replacement = try self.arena.alloc(I, body.len - 1);
         @memcpy(replacement[0 .. body.len - 5], body[0 .. body.len - 5]);
         replacement[body.len - 5 ..][0..4].* = .{ .{ .local_get = cursor }, .{ .local_get = self.first_temp }, .i32_ne, .{ .br_if = 0 } };
-        if (self.live == null) self.live = try @import("liveness.zig").analyzeAt(self.arena, self.first_temp, self.function_body, true);
+        if (self.live == null) self.live = try @import("liveness.zig").analyzeAt(self.arena, self.first_temp, self.function_body, true, null);
         const live_out = self.live.?.after_loop.get(loop).?;
         const pointers = try @import("loop_offsets.zig").plan(self.arena, replacement, self.first_temp + 1, live_out);
         self.temp_count = @max(self.temp_count, pointers.temps + 1);
@@ -109,7 +109,7 @@ fn independent(body: []const I, cursor: u32, count: u32, depth: u32) bool {
     for (body) |ins| switch (ins) {
         .local_get => |l| if (l == count) return false,
         .local_set, .local_tee => |l| if (l == count or l == cursor) return false,
-        .loop, .br_table => return false,
+        .loop, .br_table, .try_, .try_table => return false,
         .return_, .return_call, .return_call_indirect, .unreachable_ => return true,
         .br, .br_if => |d| if (d >= depth) return false,
         .block => |b| if (!independent(b.body, cursor, count, depth + 1)) return false,

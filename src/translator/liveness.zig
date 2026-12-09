@@ -13,6 +13,7 @@ const std = @import("std");
 const wasm = @import("wasm");
 
 const Instruction = wasm.Instruction;
+const CallGraph = @import("callgraph.zig").Info;
 const Bits = std.DynamicBitSetUnmanaged;
 
 const ast = @import("wasm_pass.zig");
@@ -217,6 +218,10 @@ const Pass = struct {
     n: usize,
     out: *Liveness,
     record_loops: bool,
+    graph: ?*const CallGraph,
+    /// Union of live-in sets at enclosing handlers. Including unmatched
+    /// outer handlers also covers delegated exceptions.
+    handler: ?Bits = null,
     /// Live set at each enclosing label, innermost last.
     labels: std.ArrayList(Bits) = .empty,
     /// Reusable scratch bitsets to avoid unbounded arena growth in large CFGs.
@@ -276,7 +281,43 @@ const Pass = struct {
             switch (ins.*) {
                 .local_get => |l| if (l < self.n) live.set(l),
                 .local_set, .local_tee => |l| if (l < self.n) live.unset(l),
-                .call, .call_indirect => if (!self.record_loops) try self.putSnapshot(&self.out.after_call, ins, live),
+                .call, .call_indirect => {
+                    if (self.handler) |set| {
+                        const may_throw = if (self.graph) |g| switch (ins.*) {
+                            .call => |f| f < g.scc.len and g.can_throw[f],
+                            .call_indirect => |t| g.indirectCanThrow(t.type_index),
+                            else => unreachable,
+                        } else true;
+                        if (may_throw) live.setUnion(set);
+                    }
+                    if (!self.record_loops) try self.putSnapshot(&self.out.after_call, ins, live);
+                },
+                .throw_, .rethrow, .throw_ref => {
+                    live.unsetAll();
+                    if (self.handler) |set| live.setUnion(set);
+                },
+                .try_, .try_table => |b| {
+                    const outer = self.handler;
+                    var handlers = try self.acquire();
+                    if (outer) |set| handlers.setUnion(set);
+                    // try_table label depths are relative to the enclosing scope.
+                    for (b.catches) |c| if (c.target == .label) {
+                        handlers.setUnion(self.labelAt(c.target.label));
+                    };
+                    const end = try self.acquireCopy(live);
+                    try self.labels.append(self.arena, end);
+                    for (b.catches) |c| if (c.target == .body) {
+                        const entry = try self.scan(c.target.body, try self.acquireCopy(live));
+                        handlers.setUnion(entry);
+                        self.release(entry);
+                    };
+                    self.handler = handlers;
+                    live = try self.scan(b.body, live);
+                    self.handler = outer;
+                    _ = self.labels.pop();
+                    self.release(end);
+                    self.release(handlers);
+                },
                 .br => |d| copyBits(&live, self.labelAt(d)),
                 .br_if => |d| live.setUnion(self.labelAt(d)),
                 .br_table => |bt| {
@@ -337,12 +378,12 @@ const Pass = struct {
 
 /// Analyze a function body with `n_locals` locals (parameters included).
 pub fn analyze(arena: std.mem.Allocator, n_locals: usize, body: []const Instruction) !Liveness {
-    return analyzeAt(arena, n_locals, body, false);
+    return analyzeAt(arena, n_locals, body, false, null);
 }
 
-pub fn analyzeAt(arena: std.mem.Allocator, n_locals: usize, body: []const Instruction, loops: bool) !Liveness {
+pub fn analyzeAt(arena: std.mem.Allocator, n_locals: usize, body: []const Instruction, loops: bool, graph: ?*const CallGraph) !Liveness {
     var out: Liveness = .{};
-    var pass: Pass = .{ .arena = arena, .n = n_locals, .out = &out, .record_loops = loops };
+    var pass: Pass = .{ .arena = arena, .n = n_locals, .out = &out, .record_loops = loops, .graph = graph };
     // The function's own frame: a branch to it returns.
     try pass.labels.append(arena, try pass.acquire());
     out.entry = try pass.scan(body, try pass.acquire());
@@ -480,6 +521,12 @@ const Narrow = struct {
                     if (b.bt == .type_index) s.clearRetainingCapacity();
                     if (b.bt != .value) continue;
                     break :blk .{};
+                },
+                .try_, .try_table => |b| {
+                    try p.scan(b.body);
+                    for (b.catches) |c| if (c.target == .body) try p.scan(c.target.body);
+                    s.clearRetainingCapacity();
+                    continue;
                 },
                 .block, .loop => |b| blk: {
                     const old = p.weight;

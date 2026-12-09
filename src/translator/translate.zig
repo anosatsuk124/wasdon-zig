@@ -179,6 +179,7 @@ pub fn udonType(vt: ValType) []const u8 {
         .f64 => "SystemDouble",
         .funcref => "SystemUInt32",
         .externref => "SystemObject",
+        .exnref, .exnref_nonnull => "SystemObjectArray",
     };
 }
 
@@ -196,6 +197,7 @@ pub fn typeIndex(vt: ValType) usize {
         .funcref => 4,
         .externref => 5,
         .v128 => unreachable,
+        .exnref, .exnref_nonnull => unreachable, // numeric operation tables
     };
 }
 
@@ -286,7 +288,7 @@ pub const Translator = struct {
     cg: callgraph.Info = undefined,
     tables_: []tables.Table = &.{},
     elem_arrays: []?Sym = &.{},
-    empty_elems: [2]?Sym = @splat(null),
+    empty_elems: std.EnumArray(wasm.types.RefType, ?Sym) = .initFill(null),
     table_funcs: []u32 = &.{},
     events: std.ArrayList(EventBinding) = .empty,
     field_access: std.AutoHashMapUnmanaged(u32, FieldAccess) = .empty,
@@ -342,11 +344,44 @@ pub const Translator = struct {
 
     // ---- runtime routines ----
     trap_label: ?Label = null,
+    exn: ?ExceptionState = null,
+    uncaught_label: ?Label = null,
+
     grow: ?Routine = null,
     fill: ?Routine = null,
     rt_count: u32 = 0,
 
     pub const Routine = struct { label: Label, ra: Sym, args: [3]Sym };
+
+    /// Immutable arrays hold [tag, instance ID, payload...]. References
+    /// keep individual records alive without a permanent allocation table.
+    pub const ExceptionState = struct { active: Sym, tag: Sym, id: Sym, next: Sym, record: Sym };
+
+    pub fn exceptionState(self: *Translator) Error!ExceptionState {
+        if (self.exn == null) self.exn = .{
+            .active = try self.a.declare(.{ .name = "__exn_active", .type_name = "SystemBoolean" }),
+            .tag = try self.a.declare(.{ .name = "__exn_tag", .type_name = "SystemInt32", .init = .{ .int32 = -1 } }),
+            .id = try self.a.declare(.{ .name = "__exn_id", .type_name = "SystemInt32", .init = .{ .int32 = 0 } }),
+            .next = try self.a.declare(.{ .name = "__exn_sequence", .type_name = "SystemInt32", .init = .{ .int32 = 0 } }),
+            .record = try self.a.declare(.{ .name = "__exn_record", .type_name = "SystemObjectArray" }),
+        };
+        return self.exn.?;
+    }
+
+    pub fn tagParams(self: *Translator, tag: u32) Error![]const ValType {
+        var i = tag;
+        const t = lookup: {
+            for (self.mod.imports) |imp| if (imp.desc == .tag) {
+                if (i == 0) break :lookup imp.desc.tag;
+                i -= 1;
+            };
+            if (i >= self.mod.tags.len) return self.fail(error.Invalid, "exception tag {d} does not exist", .{tag});
+            break :lookup self.mod.tags[i];
+        };
+        if (t >= self.mod.types_.len or self.mod.types_[t].results.len != 0)
+            return self.fail(error.Invalid, "exception tag {d} needs a function type with no results", .{tag});
+        return self.mod.types_[t].params;
+    }
 
     fn init(gpa: std.mem.Allocator, mod: wasm.Module, meta: ?wasm.UdonMeta, options: Options) Error!Translator {
         return .{
@@ -487,7 +522,7 @@ pub const Translator = struct {
         var codes = try a.dupe(wasm.module.Code, self.mod.codes);
         self.mod.codes = codes;
         if (!disable.sroa) for (codes, self.funcs[self.num_imported_funcs..]) |*code, f| {
-            if (f.reachable) code.* = try @import("sroa.zig").optimize(a, code.*, f.ty.params.len);
+            if (f.reachable and !@import("wasm_pass.zig").hasExceptions(code.body)) code.* = try @import("sroa.zig").optimize(a, code.*, f.ty.params.len);
         };
         const tail_converted = try a.alloc(bool, codes.len);
         @memset(tail_converted, false);
@@ -526,7 +561,7 @@ pub const Translator = struct {
             }
         }
         for (codes, self.funcs[self.num_imported_funcs..]) |*code, *f| {
-            if (!f.reachable) continue;
+            if (!f.reachable or @import("wasm_pass.zig").hasExceptions(code.body)) continue;
             const params = f.ty.params;
             if (!disable.induction)
                 code.* = try @import("induction.zig").optimize(a, code.*, params.len);
@@ -813,7 +848,7 @@ pub const Translator = struct {
             if (!needs_ra and f.event_uses == 0 and f.direct_callers + starts == 1) {
                 f.ret = .direct;
                 f.ret_label = try self.a.newLabel();
-            } else if (!needs_ra and f.direct_callers == 0 and !is_start) {
+            } else if (!needs_ra and f.direct_callers == 0 and !is_start and !(f.forwards_ra and self.cg.can_throw[i])) {
                 f.ret = .halt;
             } else if (!needs_ra and !f.forwards_ra and !self.options.disable.stack_return) {
                 f.ret = .stack;
@@ -829,7 +864,7 @@ pub const Translator = struct {
             .i32 => .{ .int32 = 0 },
             .f32 => .{ .single = 0 },
             // Int64 and Double accept no literal; null gives default(T).
-            .i64, .f64, .v128, .externref => .null_,
+            .i64, .f64, .v128, .externref, .exnref, .exnref_nonnull => .null_,
             .funcref => .{ .uint32 = 0 },
         };
     }
@@ -1185,6 +1220,7 @@ pub const Translator = struct {
             std.debug.assert(bits == 0);
             return self.vectorConst(@splat(0));
         }
+        if (ty == .exnref_nonnull) return self.constSym(.exnref, bits);
         const gop = try self.consts.getOrPut(self.arena(), .{ .ty = ty, .bits = bits });
         if (gop.found_existing) return gop.value_ptr.*;
         var v: udon.asm_.Var = .{ .name = "", .type_name = udonType(ty), .init = zeroInit(ty) };
@@ -1195,6 +1231,7 @@ pub const Translator = struct {
                 v.name = try self.name("__null_{t}", .{ty});
             },
             .v128 => unreachable,
+            .exnref, .exnref_nonnull => v.name = "__null_exnref",
             .i32 => {
                 const x: i32 = @bitCast(@as(u32, @truncate(bits)));
                 v.name = if (x < 0) try self.name("__c_i32_n{d}", .{-@as(i64, x)}) else try self.name("__c_i32_{d}", .{x});
@@ -1248,6 +1285,7 @@ pub const Translator = struct {
             .i64, .f64 => 8,
             .funcref, .externref => unreachable,
             .v128 => 16,
+            .exnref, .exnref_nonnull => unreachable,
         };
     }
 
@@ -1293,6 +1331,7 @@ pub const Translator = struct {
 
     /// Register a function leaves its `index`-th result in.
     pub fn retSym(self: *Translator, index: u32, ty: ValType) Error!Sym {
+        if (ty == .exnref_nonnull) return self.retSym(index, .exnref);
         const gop = try self.rets.getOrPut(self.arena(), .{ index, ty });
         if (!gop.found_existing) gop.value_ptr.* = try self.declareValue(ty, .{
             .name = try self.name("__ret{d}_{t}", .{ index, ty }),
@@ -1399,6 +1438,7 @@ pub const Translator = struct {
                 .f32 => "SystemSingleArray",
                 .f64 => "SystemDoubleArray",
                 .funcref, .externref => unreachable,
+                .exnref, .exnref_nonnull => unreachable,
             },
         });
         return slot.*.?;
@@ -1428,6 +1468,11 @@ pub const Translator = struct {
         const slot = if (value) &self.bool_true else &self.bool_false;
         if (slot.* == null) slot.* = try self.a.declare(.{ .name = if (value) "__true" else "__false", .type_name = "SystemBoolean" });
         return slot.*.?;
+    }
+
+    pub fn uncaughtLabel(self: *Translator) Error!Label {
+        if (self.uncaught_label == null) self.uncaught_label = try self.a.newLabel();
+        return self.uncaught_label.?;
     }
 
     pub fn trapLabel(self: *Translator) Error!Label {
@@ -1505,6 +1550,7 @@ pub const Translator = struct {
         const Stub = struct { label: Label, body: Label };
         var stubs: std.ArrayList(Stub) = .empty;
 
+        var check_exception: ?Label = null;
         for (self.events.items) |ev| {
             const f = &self.funcs[ev.func];
             try self.a.exportHere(ev.label);
@@ -1515,12 +1561,20 @@ pub const Translator = struct {
             switch (f.ret) {
                 .halt => {},
                 .indirect, .stack => {
-                    const address = try self.haltAddress();
+                    const address = if (self.cg.can_throw[ev.func]) addr: {
+                        if (check_exception == null) check_exception = try self.a.newLabel();
+                        break :addr try self.newRac(check_exception.?);
+                    } else try self.haltAddress();
                     if (f.ret == .stack) try self.a.push(address) else try self.a.copy(address, f.ra);
                 },
                 .direct => unreachable,
             }
             try self.a.functionJump(.jump, f.entry);
+        }
+        if (check_exception) |back| {
+            self.a.bind(back);
+            try self.a.jumpIfFalse((try self.exceptionState()).active, halt);
+            try self.a.jump(try self.uncaughtLabel());
         }
         for (stubs.items) |s| {
             self.a.bind(s.label);
@@ -1581,7 +1635,7 @@ pub const Translator = struct {
             const src = try a.declare(.{ .name = "__kpool_b64", .type_name = "SystemString", .init = .{ .string = text } });
             try a.call(from_b64, &.{ src, pool });
             for (self.pooled.items) |k| try a.call(if (k.unsigned) "SystemBitConverter.__ToUInt64__SystemByteArray_SystemInt32__SystemUInt64" else switch (k.ty) {
-                .v128, .i32, .externref, .funcref => unreachable,
+                .v128, .i32, .externref, .funcref, .exnref, .exnref_nonnull => unreachable,
                 .i64 => "SystemBitConverter.__ToInt64__SystemByteArray_SystemInt32__SystemInt64",
                 .f32 => "SystemBitConverter.__ToSingle__SystemByteArray_SystemInt32__SystemSingle",
                 .f64 => "SystemBitConverter.__ToDouble__SystemByteArray_SystemInt32__SystemDouble",
@@ -1634,6 +1688,12 @@ pub const Translator = struct {
             const f = &self.funcs[s];
             if (f.import != null or f.ty.params.len != 0) return self.fail(error.Unsupported, "the start function must be a defined function without parameters", .{});
             try self.emitCall(f);
+            if (self.cg.can_throw[s]) {
+                const ok = try self.a.newLabel();
+                try self.a.jumpIfFalse((try self.exceptionState()).active, ok);
+                try self.a.jump(try self.uncaughtLabel());
+                self.a.bind(ok);
+            }
         }
 
         // Inspector-assigned values of memory-backed fields go into memory
@@ -1710,6 +1770,15 @@ pub const Translator = struct {
 
     fn emitRuntime(self: *Translator) Error!void {
         const a = &self.a;
+        if (self.uncaught_label) |label| {
+            a.bind(label);
+            const msg = try a.declare(.{ .name = "__exn_trap_msg", .type_name = "SystemString", .init = .{ .string = "wasdon: WebAssembly trap (uncaught exception or null exception reference)" } });
+            try a.call("UnityEngineDebug.__LogError__SystemObject__SystemVoid", &.{msg});
+            // A jump to halt ends only this event. Fault the behaviour using
+            // a catalogued instance extern on a known-null receiver.
+            try a.call("SystemObjectArray.__get_Length__SystemInt32", &.{ try self.constSym(.exnref, 0), (try self.exceptionState()).id });
+            try a.jump(halt);
+        }
         try tables.emitRoutines(self);
         if (self.trap_label) |trap| if (!a.isBound(trap)) try self.emitTrap();
         const add = "SystemInt32.__op_Addition__SystemInt32_SystemInt32__SystemInt32";

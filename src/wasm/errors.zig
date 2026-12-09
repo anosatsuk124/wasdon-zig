@@ -21,6 +21,8 @@ pub const ParseError = error{
     InvalidElemType,
     InvalidUtf8Name,
     InvalidBlockType,
+    InvalidTagType,
+    InvalidCatchClause,
 
     // Instructions
     UnknownOpcode,

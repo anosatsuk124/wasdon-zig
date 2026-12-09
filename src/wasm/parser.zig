@@ -33,7 +33,7 @@ pub fn parseModule(allocator: std.mem.Allocator, bytes: []const u8) errors.Parse
     // Track non-custom sections for ordering + duplicate checks. Custom
     // sections are permitted at any position and may repeat freely.
     var last_order: ?u8 = null;
-    var seen = [_]bool{false} ** 13;
+    var seen = [_]bool{false} ** 14;
     var customs: std.ArrayList(CustomSection) = .empty;
     defer customs.deinit(allocator);
 
@@ -61,6 +61,7 @@ pub fn parseModule(allocator: std.mem.Allocator, bytes: []const u8) errors.Parse
             .function => mod.funcs = try module.parseFunctionSection(allocator, raw.payload),
             .table => mod.tables = try module.parseTableSection(allocator, raw.payload),
             .memory => mod.memories = try module.parseMemorySection(allocator, raw.payload),
+            .tag => mod.tags = try module.parseTagSection(allocator, raw.payload),
             .global => mod.globals = try module.parseGlobalSection(allocator, raw.payload),
             .@"export" => mod.exports = try module.parseExportSection(allocator, raw.payload),
             .start => mod.start = try module.parseStartSection(raw.payload),
@@ -78,6 +79,15 @@ pub fn parseModule(allocator: std.mem.Allocator, bytes: []const u8) errors.Parse
     // non-imported function. Their counts must match exactly.
     if (mod.funcs.len != mod.codes.len) return error.FuncCodeCountMismatch;
 
+    var tag_count = mod.tags.len;
+    for (mod.imports) |imp| if (imp.desc == .tag) {
+        const t = imp.desc.tag;
+        if (t >= mod.types_.len or mod.types_[t].results.len != 0) return error.InvalidTagType;
+        tag_count += 1;
+    };
+    for (mod.tags) |t| if (t >= mod.types_.len or mod.types_[t].results.len != 0) return error.InvalidTagType;
+    for (mod.exports) |e| if (e.desc == .tag and e.desc.tag >= tag_count) return error.InvalidTagType;
+
     mod.customs = try customs.toOwnedSlice(allocator);
     return mod;
 }
@@ -93,6 +103,33 @@ fn leb_u32(writer: *std.ArrayList(u8), allocator: std.mem.Allocator, v: u32) !vo
         try writer.append(allocator, b);
         if (n == 0) break;
     }
+}
+
+test "tag declarations, imports and exports share a tag index space" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const mod = try parseModule(arena.allocator(), &(.{ 0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0 } ++
+        .{ 1, 5, 1, 0x60, 1, 0x7e, 0 } ++ // (i64) -> ()
+        .{ 2, 9, 1, 1, 'm', 2, 'e', 'r', 4, 0, 0 } ++ // import tag
+        .{ 5, 3, 1, 0, 1 } ++ .{ 13, 3, 1, 0, 0 } ++ .{ 6, 1, 0 } ++ // memory, tags, globals
+        .{ 7, 9, 2, 1, 'a', 4, 0, 1, 'b', 4, 1 }));
+    try std.testing.expectEqual(@as(u32, 0), mod.imports[0].desc.tag);
+    try std.testing.expectEqualSlices(u32, &.{0}, mod.tags);
+    try std.testing.expectEqual(@as(u32, 1), mod.exports[1].desc.tag);
+}
+
+test "tag attributes, function signatures, export indices and section order are checked" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const header = [_]u8{ 0, 0x61, 0x73, 0x6d, 1, 0, 0, 0 };
+    const void_type = [_]u8{ 1, 4, 1, 0x60, 0, 0 };
+    const tag = [_]u8{ 13, 3, 1, 0, 0 };
+    try std.testing.expectError(error.InvalidTagType, parseModule(a, &(header ++ void_type ++ .{ 13, 3, 1, 1, 0 })));
+    try std.testing.expectError(error.InvalidTagType, parseModule(a, &(header ++ tag)));
+    try std.testing.expectError(error.InvalidTagType, parseModule(a, &(header ++ .{ 1, 5, 1, 0x60, 0, 1, 0x7f } ++ tag)));
+    try std.testing.expectError(error.InvalidTagType, parseModule(a, &(header ++ void_type ++ tag ++ .{ 7, 5, 1, 1, 'e', 4, 1 })));
+    try std.testing.expectError(error.SectionOutOfOrder, parseModule(a, &(header ++ void_type ++ .{ 6, 1, 0 } ++ tag)));
 }
 
 /// Build a synthetic section header + payload into `buf`.

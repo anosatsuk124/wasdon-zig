@@ -183,6 +183,9 @@ const loads = struct {
 
 const Ctrl = struct {
     kind: enum { func, block, loop, if_ },
+    handler: ?Label = null,
+    handler_used: bool = false,
+    caught: ?Sym = null,
     /// Branch target: the end of a block/if, the head of a loop.
     label: Label,
     /// Value types a branch to this frame carries.
@@ -270,6 +273,7 @@ const Lowerer = struct {
     loop_live: ?@import("liveness.zig").Liveness = null,
     /// The instruction being lowered.
     current: ?*const Instruction = null,
+    unwind: ?Label = null,
     /// Per local: its current value is known to be ≥ 0. Tracked along
     /// straight-line code and restored at analyzed control-flow joins.
     local_nonneg: []bool = &.{},
@@ -315,7 +319,7 @@ const Lowerer = struct {
         // Only recursive functions can ever save a frame across a call.
         const recursion_enabled = self.t.meta == null or self.t.meta.?.options.recursion != .disabled;
         if (recursion_enabled and self.t.cg.recursive[self.f_idx] and !self.t.options.disable.liveness) {
-            self.live = try @import("liveness.zig").analyze(self.t.arena(), self.f.locals.len, code.body);
+            self.live = try @import("liveness.zig").analyzeAt(self.t.arena(), self.f.locals.len, code.body, false, &self.t.cg);
         }
 
         // Declared locals start at zero; parameters can be anything.
@@ -327,6 +331,10 @@ const Lowerer = struct {
 
         try self.ctrl.append(self.t.gpa, .{ .kind = .func, .label = 0, .types = self.f.ty.results, .height = 0 });
         if (try self.lowerBody(code.body)) try self.emitReturn();
+        if (self.unwind) |label| {
+            self.a.bind(label);
+            if (self.f.ret == .halt) try self.a.jump(try self.t.uncaughtLabel()) else try self.jumpBack();
+        }
         if (self.coalesced) try self.compactFrames(start);
         for (self.a.code.items[start..]) |*ins| {
             if (ins.op == .push or ins.op == .jump_indirect) {
@@ -348,12 +356,16 @@ const Lowerer = struct {
             .local_set, .local_tee => |i| if (i < assigned.len) {
                 assigned[i] = true;
             },
+            .try_, .try_table => |b| {
+                scanNested(b.body, assigned, needs);
+                for (b.catches) |c| if (c.target == .body) scanNested(c.target.body, assigned, needs);
+            },
             .block, .loop => |b| scanNested(b.body, assigned, needs),
             .if_ => |b| {
                 scanNested(b.then_body, assigned, needs);
                 if (b.else_body) |e| scanNested(e, assigned, needs);
             },
-            .br, .br_table, .return_, .return_call, .return_call_indirect, .unreachable_ => return,
+            .throw_, .rethrow, .throw_ref, .br, .br_table, .return_, .return_call, .return_call_indirect, .unreachable_ => return,
             else => {},
         };
     }
@@ -986,6 +998,8 @@ const Lowerer = struct {
                 .f32 => &one.f32_,
                 .f64 => &one.f64_,
                 .v128 => &.{.v128},
+                .exnref => &.{.exnref},
+                .exnref_nonnull => &.{.exnref_nonnull},
                 .funcref => &.{.funcref},
                 .externref => &.{.externref},
             } },
@@ -998,7 +1012,7 @@ const Lowerer = struct {
 
     fn operandBase(self: *Lowerer, types: []const ValType) Error!usize {
         const height = std.math.sub(usize, self.stack.items.len, types.len) catch return self.t.fail(error.Invalid, "missing operands in function {s}", .{self.f.name});
-        for (self.stack.items[height..], types) |e, ty| if (e.ty != ty)
+        for (self.stack.items[height..], types) |e, ty| if (!ty.accepts(e.ty))
             return self.t.fail(error.Invalid, "operand type mismatch in function {s}", .{self.f.name});
         return height;
     }
@@ -1283,7 +1297,7 @@ const Lowerer = struct {
             if (end >= pc + 3 and current == other and
                 std.meta.eql(operands[0], body[end - 2]) and std.meta.eql(operands[1], body[end - 1])) break;
             switch (current) {
-                .block, .loop, .if_, .br, .br_if, .br_table, .call, .call_indirect, .return_call, .return_call_indirect, .return_, .unreachable_ => return null,
+                .try_, .try_table, .throw_, .throw_ref, .rethrow, .block, .loop, .if_, .br, .br_if, .br_table, .call, .call_indirect, .return_call, .return_call_indirect, .return_, .unreachable_ => return null,
                 .local_set, .local_tee => |i| for (operands) |v| {
                     if (v == .local_get and v.local_get == i) return null;
                 },
@@ -1319,7 +1333,7 @@ const Lowerer = struct {
             const ins = &body[pc];
             self.current = ins;
             switch (ins.*) {
-                .block, .loop, .if_, .br, .br_if, .br_table, .return_, .return_call, .return_call_indirect, .unreachable_, .memory_grow => previous_call = null,
+                .try_, .try_table, .throw_, .throw_ref, .rethrow, .block, .loop, .if_, .br, .br_if, .br_table, .return_, .return_call, .return_call_indirect, .unreachable_, .memory_grow => previous_call = null,
                 else => {},
             }
             if (ins.* == .local_tee and ins.local_tee >= self.f.shadow_start and ins.local_tee < self.f.shadow_end and
@@ -1494,6 +1508,178 @@ const Lowerer = struct {
         return true;
     }
 
+    const record_get = "SystemObjectArray.__Get__SystemInt32__SystemObject";
+    const record_set = "SystemObjectArray.__Set__SystemInt32_SystemObject__SystemVoid";
+
+    /// Search lexical scopes starting at the prefix ending at 'count'.
+    /// At function scope the exceptional return consumes the ordinary RA.
+    fn exceptionTarget(self: *Lowerer, count: usize) Error!Label {
+        var i = count;
+        while (i > 0) {
+            i -= 1;
+            const c = &self.ctrl.items[i];
+            if (c.handler) |label| {
+                c.handler_used = true;
+                return label;
+            }
+        }
+        if (self.unwind == null) self.unwind = try self.a.newLabel();
+        return self.unwind.?;
+    }
+
+    fn checkException(self: *Lowerer) Error!void {
+        const ok = try self.a.newLabel();
+        try self.a.jumpIfFalse((try self.t.exceptionState()).active, ok);
+        try self.a.jump(try self.exceptionTarget(self.ctrl.items.len));
+        self.a.bind(ok);
+    }
+
+    fn raiseException(self: *Lowerer, state: Translator.ExceptionState) Error!void {
+        try self.a.copy(try self.t.constBool(true), state.active);
+        try self.a.jump(try self.exceptionTarget(self.ctrl.items.len));
+    }
+
+    fn throwTag(self: *Lowerer, tag: u32) Error!void {
+        const params = try self.t.tagParams(tag);
+        if (params.len > self.stack.items.len) return self.t.fail(error.Invalid, "missing payload for throw {d}", .{tag});
+        try self.flushLoads();
+        const state = try self.t.exceptionState();
+        var end: usize = 2;
+        for (params) |ty| end += if (ty == .v128) @as(usize, 2) else 1;
+        try self.a.call("SystemObjectArray.__ctor__SystemInt32__SystemObjectArray", &.{ try self.t.constI32(@intCast(end)), state.record });
+        try self.a.copy(try self.t.constI32(@intCast(tag)), state.tag);
+        try self.a.call(binSig(.i32, .add), &.{ state.next, try self.t.constI32(1), state.next });
+        try self.a.copy(state.next, state.id);
+        try self.a.call(record_set, &.{ state.record, try self.t.constI32(0), state.tag });
+        try self.a.call(record_set, &.{ state.record, try self.t.constI32(1), state.id });
+        var k = params.len;
+        while (k > 0) {
+            k -= 1;
+            var e = try self.pop();
+            if (!params[k].accepts(e.ty)) return self.t.fail(error.Invalid, "wrong payload type for tag {d} at position {d}", .{ tag, k });
+            const src = try self.operand(&e);
+            const width: usize = if (e.ty == .v128) 2 else 1;
+            end -= width;
+            for (0..width) |j| try self.a.call(record_set, &.{ state.record, try self.t.constI32(@intCast(end + j)), src + @as(Sym, @intCast(j)) });
+            try self.release(e);
+        }
+        try self.raiseException(state);
+    }
+
+    fn throwRecord(self: *Lowerer, ref: Sym) Error!void {
+        const state = try self.t.exceptionState();
+        try self.a.copy(ref, state.record);
+        try self.a.call(record_get, &.{ ref, try self.t.constI32(0), state.tag });
+        try self.a.call(record_get, &.{ ref, try self.t.constI32(1), state.id });
+        try self.raiseException(state);
+    }
+
+    fn isRethrow(_: void, ins: Instruction) bool {
+        return ins == .rethrow;
+    }
+
+    fn enterCatch(self: *Lowerer, c: wasm.instruction.Catch, frame: usize, state: Translator.ExceptionState, next: Label) Error!void {
+        if (c.tag) |tag| {
+            const payload = try self.t.tagParams(tag);
+            const pool = try self.poolFor("SystemBoolean");
+            const matches = try self.newTemp(pool);
+            try self.a.call(cmpSig(.i32, .eq), &.{ state.tag, try self.t.constI32(@intCast(tag)), matches });
+            try self.a.jumpIfFalse(matches, next);
+            try self.freeTemp(pool, matches);
+            var index: usize = 2;
+            for (payload) |ty| {
+                const pool_id = try self.valPool(ty);
+                const dst = try self.newTemp(pool_id);
+                const width: usize = if (ty == .v128) 2 else 1;
+                for (0..width) |j| try self.a.call(record_get, &.{ state.record, try self.t.constI32(@intCast(index + j)), dst + @as(Sym, @intCast(j)) });
+                index += width;
+                try self.push(.{ .kind = .temp, .owned = true, .pool = pool_id, .sym = dst, .ty = ty });
+            }
+        } else {
+            // A null throw_ref propagates with tag -1. A catch_all in
+            // a caller must still let that trap reach the event boundary.
+            const pool = try self.poolFor("SystemBoolean");
+            const catchable = try self.newTemp(pool);
+            try self.a.call(cmpSig(.i32, .ne), &.{ state.tag, try self.t.constI32(-1), catchable });
+            try self.a.jumpIfFalse(catchable, try self.exceptionTarget(0));
+            try self.freeTemp(pool, catchable);
+        }
+        // A catch's reference lives independently of later throws. Frame
+        // saves include this temporary while its handler is executing.
+        if (c.with_ref or (c.target == .body and wasm.instruction.any(c.target.body, {}, isRethrow))) {
+            const ref = try self.tempOf(.exnref);
+            try self.a.copy(state.record, ref);
+            if (c.target == .body) {
+                self.ctrl.items[frame].caught = ref;
+            } else {
+                try self.push(.{
+                    .kind = .temp,
+                    .ty = .exnref_nonnull,
+                    .sym = ref,
+                    .pool = try self.valPool(.exnref),
+                    .owned = true,
+                });
+            }
+        }
+        try self.a.copy(try self.t.constBool(false), state.active);
+        try self.a.copy(try self.t.constI32(-1), state.tag);
+        try self.a.copy(try self.t.constI32(0), state.id);
+        try self.a.copy(try self.t.constSym(.exnref, 0), state.record);
+    }
+
+    fn lowerTry(self: *Lowerer, b: wasm.instruction.Try) Error!bool {
+        try self.flushForBlock();
+        const frame = self.ctrl.items.len;
+        const end = try self.a.newLabel();
+        const dispatch = try self.a.newLabel();
+        const ty = try self.blockType(b.bt);
+        const height = try self.operandBase(ty.params);
+        if (b.delegate) |d| if (d >= frame) return self.t.fail(error.Invalid, "invalid delegate depth {d}", .{d});
+        try self.ctrl.append(self.t.gpa, .{ .kind = .block, .label = end, .types = ty.results, .height = height, .handler = dispatch });
+        const falls = try self.lowerBody(b.body);
+        if (!self.ctrl.items[frame].handler_used) return self.endFrame(falls, null);
+        self.ctrl.items[frame].handler = null;
+        if (falls) {
+            try self.moveToLabel(&self.ctrl.items[frame]);
+            try self.a.jump(end);
+        }
+        try self.truncate(height);
+        self.bindJoin(dispatch, null);
+
+        const state = try self.t.exceptionState();
+        var unmatched = true;
+        for (b.catches) |c| {
+            const next = try self.a.newLabel();
+            try self.enterCatch(c, frame, state, next);
+            switch (c.target) {
+                .body => |body| {
+                    if (try self.lowerBody(body)) {
+                        try self.moveToLabel(&self.ctrl.items[frame]);
+                        try self.a.jump(end);
+                    }
+                    if (self.ctrl.items[frame].caught) |ref| try self.freeTemp(try self.valPool(.exnref), ref);
+                    self.ctrl.items[frame].caught = null;
+                },
+                .label => |d| {
+                    if (d >= frame) return self.t.fail(error.Invalid, "invalid catch label {d}", .{d});
+                    const target = try self.frameAt(d + 1);
+                    const carried = self.stack.items[height..];
+                    if (carried.len != target.types.len) return self.t.fail(error.Invalid, "catch payload does not match label {d}", .{d});
+                    for (carried, target.types) |e, expected| if (!expected.accepts(e.ty)) return self.t.fail(error.Invalid, "catch label {d} has incompatible type", .{d});
+                    try self.lowerBr(d + 1);
+                },
+            }
+            try self.truncate(height);
+            if (c.tag == null) {
+                unmatched = false;
+                break;
+            }
+            self.bindJoin(next, null);
+        }
+        if (unmatched) try self.a.jump(try self.exceptionTarget(frame - (b.delegate orelse 0)));
+        return self.endFrame(false, null);
+    }
+
     fn lowerBlock(self: *Lowerer, b: wasm.instruction.Block) Error!bool {
         const site = self.current;
         try self.flushForBlock();
@@ -1574,7 +1760,7 @@ const Lowerer = struct {
         const loop = site orelse return null;
         if (self.loop_live == null) {
             const code = self.t.mod.codes[self.f_idx - self.t.num_imported_funcs];
-            self.loop_live = try @import("liveness.zig").analyzeAt(self.t.arena(), self.f.locals.len, code.body, true);
+            self.loop_live = try @import("liveness.zig").analyzeAt(self.t.arena(), self.f.locals.len, code.body, true, &self.t.cg);
         }
         return self.loop_live.?.after_loop.get(loop);
     }
@@ -1588,7 +1774,7 @@ const Lowerer = struct {
         try self.passArguments(params, &.{}, true);
         const head = try self.a.newLabel();
         try self.ctrl.append(self.t.gpa, .{ .kind = .loop, .label = head, .types = ty.params, .slots = params, .height = height });
-        const hoist = ty.params.len == 0 and !self.t.options.disable.loop_invariants and
+        const hoist = !@import("wasm_pass.zig").hasExceptions(b.body) and ty.params.len == 0 and !self.t.options.disable.loop_invariants and
             !wasm.instruction.any(b.body, {}, struct {
                 fn hasCall(_: void, ins: Instruction) bool {
                     return ins == .call or ins == .call_indirect or ins == .return_call or ins == .return_call_indirect;
@@ -1947,6 +2133,40 @@ const Lowerer = struct {
             .unreachable_ => {
                 try self.flushLoads();
                 try self.a.jump(try self.t.trapLabel());
+                return false;
+            },
+            .try_, .try_table => |b| return self.lowerTry(b),
+            .throw_ => |tag| {
+                try self.throwTag(tag);
+                return false;
+            },
+            .throw_ref => {
+                try self.flushLoads();
+                var ref = try self.pop();
+                if (!ValType.exnref.accepts(ref.ty)) return self.t.fail(error.Invalid, "throw_ref requires exnref", .{});
+                const value = try self.operand(&ref);
+                const pool = try self.poolFor("SystemBoolean");
+                const valid = try self.newTemp(pool);
+                try self.a.call("SystemObject.__op_Inequality__SystemObject_SystemObject__SystemBoolean", &.{ value, try self.t.constSym(.exnref, 0), valid });
+                // Null is an uncatchable trap. Propagate it through normal
+                // call returns so even recursive frames are fully restored.
+                const state = try self.t.exceptionState();
+                const is_null = try self.a.newLabel();
+                try self.a.jumpIfFalse(valid, is_null);
+                try self.freeTemp(pool, valid);
+                try self.throwRecord(value);
+                self.a.bind(is_null);
+                // A handled exception was cleared before user code resumed:
+                // inactive state already has tag -1 and a null record.
+                try self.a.copy(try self.t.constBool(true), state.active);
+                try self.a.jump(try self.exceptionTarget(0));
+                try self.release(ref);
+                return false;
+            },
+            .rethrow => |depth| {
+                try self.flushLoads();
+                const ref = (try self.frameAt(depth)).caught orelse return self.t.fail(error.Invalid, "rethrow {d} must target a catch", .{depth});
+                try self.throwRecord(ref);
                 return false;
             },
             .block => |b| return self.lowerBlock(b),
@@ -3011,8 +3231,12 @@ const Lowerer = struct {
         var c = try self.pop();
         var v2 = try self.pop();
         var v1 = try self.pop();
-        if (c.ty != .i32 or v1.ty != v2.ty or (if (annotated) |ty| ty != v1.ty else v1.ty.isRef()))
+        if (c.ty != .i32 or (if (annotated) |ty| !ty.accepts(v1.ty) or !ty.accepts(v2.ty) else v1.ty != v2.ty or v1.ty.isRef()))
             return self.t.fail(error.Invalid, "select operands do not match its type", .{});
+        if (annotated) |ty| {
+            v1.ty = ty;
+            v2.ty = ty;
+        }
         if (c.kind == .konst) {
             // Both operands of a select evaluate, including trapping loads.
             const discarded = if (c.bits != 0) &v2 else &v1;
@@ -3290,6 +3514,7 @@ const Lowerer = struct {
             const set = switch (ty) {
                 .funcref, .externref => unreachable,
                 .v128 => unreachable,
+                .exnref, .exnref_nonnull => unreachable,
                 .i32 => "SystemInt32Array.__Set__SystemInt32_SystemInt32__SystemVoid",
                 .i64 => "SystemInt64Array.__Set__SystemInt32_SystemInt64__SystemVoid",
                 .f32 => "SystemSingleArray.__Set__SystemInt32_SystemSingle__SystemVoid",
@@ -3349,7 +3574,7 @@ const Lowerer = struct {
         };
         if (self.stack.items.len < args.len) return self.t.fail(error.Invalid, "table operand stack underflow", .{});
         const base = self.stack.items.len - args.len;
-        for (self.stack.items[base..], args) |v, want| if (v.ty != want)
+        for (self.stack.items[base..], args) |v, want| if (!want.accepts(v.ty))
             return self.t.fail(error.Invalid, "expected {t} for {t} operand", .{ want, std.meta.activeTag(ins) });
         switch (ins) {
             .table_size => try self.push(.{ .ty = .i32, .kind = .shared, .sym = tbl.size }),
@@ -3583,6 +3808,7 @@ const Lowerer = struct {
             try list.append(a, e.sym);
             if (e.ty == .v128) try list.append(a, e.sym + 1);
         };
+        for (self.ctrl.items) |c| if (c.caught) |ref| try list.append(a, ref);
         if (self.f.ret == .indirect) try list.append(a, self.f.ra);
         return .{ .slots = list.items, .constants = constants.items };
     }
@@ -3649,8 +3875,14 @@ const Lowerer = struct {
     }
 
     fn checkTailResults(self: *Lowerer, ty: FuncType) Error!void {
-        if (!std.mem.eql(ValType, self.f.ty.results, ty.results))
-            return self.t.fail(error.Invalid, "tail call result types differ from function {s}", .{self.f.name});
+        const expected = self.f.ty.results;
+        if (expected.len == ty.results.len) {
+            for (expected, ty.results) |want, actual| {
+                if (!want.accepts(actual)) break;
+            } else return;
+        }
+
+        return self.t.fail(error.Invalid, "tail call result types differ from function {s}", .{self.f.name});
     }
 
     fn lowerCall(self: *Lowerer, callee_idx: u32, tail: bool) Error!void {
@@ -3688,7 +3920,7 @@ const Lowerer = struct {
         const transfer = self.a.here();
         try self.t.emitCall(callee);
         try self.restoreFrame(frame);
-        self.recordFrame(frame, save, args, transfer);
+        if (self.t.cg.can_throw[callee_idx]) try self.checkException() else self.recordFrame(frame, save, args, transfer);
         if (callee.unsigned_return) |dst| {
             try self.push(.{ .ty = callee.ty.results[0], .kind = .shared, .sym = dst, .uint = true });
         } else try self.pushResultsOf(callee.ty);
@@ -3734,7 +3966,7 @@ const Lowerer = struct {
         try self.a.functionJump(.jump_indirect, target);
         self.a.bind(back);
         try self.restoreFrame(frame);
-        self.recordFrame(frame, save, args, transfer);
+        if (self.t.cg.indirectCanThrow(type_index)) try self.checkException() else self.recordFrame(frame, save, args, transfer);
         try self.pushResultsOf(ty);
     }
 
@@ -3882,6 +4114,7 @@ const Lowerer = struct {
                 try self.push(.{ .ty = .i32, .kind = .alias, .sym = addr });
                 _ = try self.lowerInstr(switch (vt) {
                     .v128 => unreachable,
+                    .exnref, .exnref_nonnull => unreachable,
                     .i32 => .{ .i32_load = .{ .@"align" = 0, .offset = 0 } },
                     .i64 => .{ .i64_load = .{ .@"align" = 0, .offset = 0 } },
                     .f32 => .{ .f32_load = .{ .@"align" = 0, .offset = 0 } },

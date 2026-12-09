@@ -7,6 +7,17 @@ pub const A = std.mem.Allocator;
 pub const List = std.ArrayList(I);
 pub const Code = wasm.module.Code;
 
+/// Handler labels and exceptional exits need separate edges in local rewrites.
+pub fn hasExceptions(body: []const I) bool {
+    for (body) |op| switch (op) {
+        .try_, .try_table, .throw_, .throw_ref, .rethrow => return true,
+        .block, .loop => |b| if (hasExceptions(b.body)) return true,
+        .if_ => |b| if (hasExceptions(b.then_body) or (b.else_body != null and hasExceptions(b.else_body.?))) return true,
+        else => {},
+    };
+    return false;
+}
+
 pub fn count(body: []const I) usize {
     var n = body.len;
     for (body) |ins| switch (ins) {
@@ -126,7 +137,7 @@ pub fn stepAt(s: []const I) ?Step {
 /// primary IV rebasing requires all such paths to reach the equality latch.
 pub fn copyable(body: []const I, depth: u32, exits: enum { closed, outward }) bool {
     for (body) |op| switch (op) {
-        .loop, .call, .call_indirect, .return_call, .return_call_indirect => return false,
+        .try_, .try_table, .throw_, .throw_ref, .rethrow, .loop, .call, .call_indirect, .return_call, .return_call_indirect => return false,
         .br, .br_if => |d| if (d == depth or (d > depth and exits == .closed)) return false,
         .br_table => |b| {
             if (b.default >= depth) return false;

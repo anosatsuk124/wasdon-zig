@@ -347,10 +347,11 @@ const Pass = struct {
     // Analyze only the operands visible inside this region.
     // Values below the region survive by value, but a local they referenced
     // may have changed inside it. Drop that provenance on return.
-    fn structured(p: *Pass, site: *const I, locals: []Fact, stack: *Stack, prefix: *?*const I) A.Error!bool {
+    fn structured(p: *Pass, site: *const I, locals: []Fact, stack: *Stack, prefix: *?*const I) tr.Error!bool {
         const ins = site.*;
         const bt = switch (ins) {
             .block, .loop => |b| b.bt,
+            .try_, .try_table => |b| b.bt,
             .if_ => |b| b.bt,
             else => unreachable,
         };
@@ -396,6 +397,20 @@ const Pass = struct {
                     if (ins.if_.else_body != null) _ = try p.save(&p.result.else_entries, site, no);
                     if (try p.scan(ins.if_.else_body orelse &.{}, no, &body, prefix)) try exit.add(p.scratch, no, body.items);
                 }
+            } else if (ins == .try_ or ins == .try_table) {
+                const protected = if (ins == .try_) ins.try_ else ins.try_table;
+                if (try p.scan(protected.body, locals, &body, prefix)) try exit.add(p.scratch, locals, body.items);
+                for (protected.catches) |clause| {
+                    // Any throwing operation may enter the handler with its current locals.
+                    @memset(locals, .{});
+                    body.clearRetainingCapacity();
+                    const payload = if (clause.tag) |tag| try p.t.tagParams(tag) else &.{};
+                    try body.appendNTimes(p.scratch, .{}, payload.len + @intFromBool(clause.with_ref));
+                    switch (clause.target) {
+                        .body => |handler| if (try p.scan(handler, locals, &body, prefix)) try exit.add(p.scratch, locals, body.items),
+                        .label => |d| if (d < p.labels.items.len - 1) try p.branch(d + 1, locals, body),
+                    }
+                }
             } else if (try p.scan(ins.block.body, locals, &body, prefix)) try exit.add(p.scratch, locals, body.items);
         }
         const ls = exit.locals orelse return false;
@@ -413,7 +428,7 @@ const Pass = struct {
         return true;
     }
 
-    fn scan(p: *Pass, code: []const I, locals: []Fact, stack: *Stack, prefix: *?*const I) A.Error!bool {
+    fn scan(p: *Pass, code: []const I, locals: []Fact, stack: *Stack, prefix: *?*const I) tr.Error!bool {
         for (code) |*site| {
             const ins = site.*;
             // Only the first access on the loop's unavoidable entry path may
@@ -421,7 +436,7 @@ const Pass = struct {
             const entry_loop = prefix.*;
             if (!safeBeforeGuard(ins)) prefix.* = null;
             const value: Value = switch (ins) {
-                .block, .loop, .if_ => {
+                .block, .loop, .if_, .try_, .try_table => {
                     if (!try p.structured(site, locals, stack, prefix)) return false;
                     continue;
                 },
@@ -451,7 +466,7 @@ const Pass = struct {
                     _ = try p.save(&p.result.exits, site, locals);
                     continue;
                 },
-                .unreachable_, .return_, .return_call_indirect, .return_call => {
+                .throw_, .throw_ref, .rethrow, .unreachable_, .return_, .return_call_indirect, .return_call => {
                     return false;
                 },
                 .nop => continue,

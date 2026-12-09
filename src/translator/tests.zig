@@ -113,6 +113,7 @@ fn valueOf(ty: ValType, bits: u64) Value {
         .i64 => .{ .int64 = @bitCast(bits) },
         .f32 => .{ .single = @bitCast(@as(u32, @truncate(bits))) },
         .f64 => .{ .double = @bitCast(bits) },
+        .exnref, .exnref_nonnull => .null_,
     };
 }
 
@@ -124,6 +125,7 @@ fn constOf(ty: ValType, bits: u64) I {
         .i64 => .{ .i64_const = @bitCast(bits) },
         .f32 => .{ .f32_const = @bitCast(@as(u32, @truncate(bits))) },
         .f64 => .{ .f64_const = @bitCast(bits) },
+        .exnref, .exnref_nonnull => .{ .ref_null = .exnref },
     };
 }
 
@@ -306,6 +308,7 @@ fn grid(ty: ValType) []const u64 {
         .i64 => &lists.i64_,
         .f32 => &lists.f32_,
         .f64 => &lists.f64_,
+        .exnref, .exnref_nonnull => unreachable,
     };
 }
 
@@ -2543,6 +2546,399 @@ test "active elements cannot extend a table or publish a failed instance" {
     try testing.expectEqual(@as(u32, 1), p.global("__table_0").array.len);
 }
 
+const Catch = wasm.instruction.Catch;
+
+fn legacy(bt: wasm.types.BlockType, body: []const I, catches: []const Catch) I {
+    return .{ .try_ = .{ .bt = bt, .body = body, .catches = catches } };
+}
+
+fn caught(tag: ?u32, body: []const I) Catch {
+    return .{ .tag = tag, .target = .{ .body = body } };
+}
+
+fn tableTry(body: []const I, clauses: []const Catch) I {
+    return .{ .try_table = .{ .bt = .empty, .body = body, .catches = clauses } };
+}
+
+test "EH: typed payloads, imported tag, empty catch, and normal result" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    // Exercise the binary decoder on the same bodies that are checked and executed.
+    var reader = wasm.Reader.init(&.{
+        0x06, 0x40, // try
+        0x41, 11,
+        0x42, 22,
+        0x43, 0,
+        0,    0x60,
+        0x40, 0x44,
+        0,    0,
+        0,    0,
+        0,    0,
+        0x12, 0x40,
+        0x08, 1, 0x07, 1, // throw (11, 22, 3.5, 4.5); catch
+        0x24, 3, 0x24, 2,
+        0x24, 1, 0x24, 0,
+        0x0b,
+        0x06, 0x7f, 0x08, 0, 0x07, 0, 0x41, 12, 0x0b, // imported, nullary tag
+        0x06, 0x7f, 0x41, 13,   0x19, 0x41, 0, 0x0b, // successful try (result i32)
+        0x6a, 0x24, 4,    0x0b,
+    });
+    var mod = try simpleModule(arena.allocator(), &.{ .i32, .i64, .f32, .f64, .i32 }, &.{}, try wasm.decodeExpr(arena.allocator(), &reader));
+    mod.types_ = &.{ void_type, .{ .params = &.{ .i32, .i64, .f32, .f64 }, .results = &.{} } };
+    mod.imports = &.{.{ .module = "env", .name = "error", .desc = .{ .tag = 0 } }};
+    mod.tags = &.{1};
+    var p = try load(mod, null);
+    defer p.deinit();
+    _ = try p.vm.runEvent("run");
+    try testing.expectEqual(Value{ .int32 = 11 }, p.global("__G__g0"));
+    try testing.expectEqual(Value{ .int64 = 22 }, p.global("__G__g1"));
+    try testing.expectEqual(Value{ .single = 3.5 }, p.global("__G__g2"));
+    try testing.expectEqual(Value{ .double = 4.5 }, p.global("__G__g3"));
+    try testing.expectEqual(Value{ .int32 = 25 }, p.global("__G__g4"));
+}
+
+test "EH: direct and indirect callees propagate through mismatching tags" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const fns = [_]Fn{
+        .{ .ty = void_type, .body = &.{legacy(.empty, &.{.{ .call = 1 }}, &.{caught(null, &.{ .{ .i32_const = 88 }, .{ .global_set = 0 } })})} },
+        .{ .ty = void_type, .body = &.{legacy(.empty, &.{.{ .call = 2 }}, &.{caught(0, &.{.unreachable_})})} },
+        .{ .ty = void_type, .body = &.{ .{ .global_get = 1 }, .{ .i32_const = 1 }, .i32_add, .{ .call_indirect = .{ .type_index = 0 } } } },
+        .{ .ty = void_type, .body = &.{.{ .throw_ = 1 }} },
+    };
+    var mod = try callModule(arena.allocator(), &fns, &.{3}, null);
+    mod.tags = &.{ 0, 0 };
+    var p = try load(mod, null);
+    defer p.deinit();
+    _ = try p.vm.runEvent("run");
+    try testing.expectEqual(Value{ .int32 = 88 }, p.global("__G__g0"));
+    try testing.expectEqual(@as(usize, 0), p.vm.logs.items.len);
+}
+
+test "exception payload preserves both vector words through an exception table and tail transfer" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const vector = I{ .simd = .{ .op = .v128_const, .bytes = @bitCast([2]u64{ 37, 91 }) } };
+    const fns = [_]Fn{
+        .{ .ty = void_type, .locals = &.{.{ .ty = .v128, .count = 1 }}, .body = &.{
+            .{ .i32_const = 0 },
+            block(.exnref_nonnull, &.{ tableTry(&.{.{ .call = 1 }}, &.{.{ .tag = null, .with_ref = true, .target = .{ .label = 0 } }}), .unreachable_ }),
+            .{ .ref_null = .exnref },
+            .{ .i32_const = 1 },
+            .{ .select_t = &.{.exnref} },
+            .{ .table_set = 1 },
+            legacy(.empty, &.{ .{ .i32_const = 0 }, .{ .table_get = 1 }, .throw_ref }, &.{caught(0, &.{
+                .{ .local_tee = 0 }, .{ .simd = .{ .op = .i64x2_extract_lane, .lane = 0 } }, .i32_wrap_i64, .{ .global_set = 0 },
+                .{ .local_get = 0 }, .{ .simd = .{ .op = .i64x2_extract_lane, .lane = 1 } }, .i32_wrap_i64, .{ .global_set = 1 },
+            })}),
+        } },
+        .{ .ty = void_type, .body = &.{legacy(.empty, &.{ .{ .i32_const = 1 }, .{ .return_call_indirect = .{ .type_index = 0 } } }, &.{caught(null, &.{.unreachable_})})} },
+        .{ .ty = void_type, .body = &.{ vector, .{ .throw_ = 0 } } },
+    };
+    var mod = try callModule(arena.allocator(), &fns, &.{2}, null);
+    mod.types_ = &.{ void_type, void_type, void_type, .{ .params = &.{.v128}, .results = &.{} } };
+    mod.tags = &.{3};
+    mod.tables = &.{ refTable(.funcref, 3, null), refTable(.exnref, 1, null) };
+    for ([_]translate_.Disable{ .{}, optimizationsOff }) |disable| {
+        var p = try loadWith(mod, null, disable);
+        defer p.deinit();
+        _ = try p.vm.runEvent("run");
+        try testing.expectEqual(Value{ .int32 = 37 }, p.global("__G__g0"));
+        try testing.expectEqual(Value{ .int32 = 91 }, p.global("__G__g1"));
+    }
+}
+
+test "multi-value try and try_table carry parameters and results" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const pair = [_]ValType{ .i32, .i64 };
+    // On the exceptional path the legacy catch receives the same tuple as
+    // the normal result. The try_table receives and returns both parameters.
+    const body = [_]I{
+        .{ .i32_const = 23 },                                                             .{ .i64_const = 49 },
+        legacy(.{ .type_index = 1 }, &.{
+            .{ .global_get = 0 }, ifElse(null, &.{ .{ .i32_const = 7 }, .{ .i64_const = 83 }, .{ .throw_ = 0 } }, null),
+        }, &.{caught(0, &.{})}),
+        .{ .try_table = .{ .bt = .{ .type_index = 1 }, .body = &.{}, .catches = &.{} } }, .{ .global_set = 2 },
+        .{ .global_set = 1 },
+    };
+    var mod = try simpleModule(arena.allocator(), &.{ .i32, .i32, .i64 }, &.{}, &body);
+    mod.types_ = &.{ void_type, .{ .params = &pair, .results = &pair }, .{ .params = &pair, .results = &.{} } };
+    mod.tags = &.{2};
+    var p = try load(mod, null);
+    defer p.deinit();
+    for (0..2) |i| {
+        _ = p.vm.setVar("__G__g0", .{ .int32 = @intCast(i) });
+        _ = try p.vm.runEvent("run");
+        try testing.expectEqual(Value{ .int32 = if (i == 0) 23 else 7 }, p.global("__G__g1"));
+        try testing.expectEqual(Value{ .int64 = if (i == 0) 49 else 83 }, p.global("__G__g2"));
+    }
+}
+
+test "EH: recursive unwind restores catch-only locals at each depth" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const fns = [_]Fn{
+        .{ .ty = void_type, .body = &.{ .{ .i32_const = 0 }, .{ .call = 1 } } },
+        .{
+            .ty = .{ .params = &.{.i32}, .results = &.{} },
+            .locals = &.{.{ .ty = .i32, .count = 1 }},
+            .body = &.{
+                .{ .local_get = 0 }, .{ .i32_const = 10 }, .i32_add, .{ .local_set = 1 },
+                legacy(.empty, &.{
+                    .{ .local_get = 0 },                                                                   .{ .i32_const = 5 }, .i32_eq,
+                    ifElse(null, &.{ .{ .i32_const = 99 }, .{ .local_set = 1 }, .{ .throw_ = 0 } }, null), .{ .local_get = 0 }, .{ .i32_const = 1 },
+                    .i32_add,                                                                              .{ .call = 1 },
+                    .{ .i32_const = -1 }, .{ .local_set = 1 }, // kill on the normal edge
+                }, &.{caught(0, &.{
+                    .{ .local_get = 0 }, ifElse(null, &.{.{ .rethrow = 1 }}, null),
+                    .{ .local_get = 1 }, .{ .global_set = 0 },
+                })}),
+            },
+        },
+    };
+    var mod = try callModule(arena.allocator(), &fns, &.{}, null);
+    mod.tags = &.{0};
+    for (unroll_depths) |depth| for ([_]bool{ false, true }) |indirect| {
+        var p = try loadWith(mod, unrolled(depth), .{ .stack_return = indirect });
+        defer p.deinit();
+        _ = try p.vm.runEvent("run");
+        try testing.expectEqual(Value{ .int32 = 10 }, p.global("__G__g0"));
+        if (depth == 0) try testing.expectEqual(Value{ .int32 = 0 }, p.global("__frame_depth"));
+        try testing.expectEqual(@as(usize, 0), p.vm.logs.items.len);
+    };
+}
+
+test "EH: rethrow recovers the original exception after a nested catch" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_]u32{ 0, 1 }) |depth| {
+        const a = arena.allocator();
+        const inner = legacy(.empty, &.{ .{ .i32_const = 42 }, .{ .throw_ = 1 } }, &.{caught(1, if (depth == 1) &.{ .drop, .{ .rethrow = 1 } } else &.{.drop})});
+        const handler = if (depth == 0) try a.dupe(I, &.{ .drop, inner, .{ .rethrow = 0 } }) else try a.dupe(I, &.{ .drop, inner });
+        const protected = legacy(.empty, &.{ .{ .i32_const = 17 }, .{ .throw_ = 0 } }, try a.dupe(Catch, &.{caught(0, handler)}));
+        var mod = try simpleModule(a, &.{.i32}, &.{}, &.{legacy(.empty, &.{protected}, &.{caught(0, &.{.{ .global_set = 0 }})})});
+        mod.types_ = &.{ void_type, .{ .params = &.{.i32}, .results = &.{} } };
+        mod.tags = &.{ 1, 1 };
+        var p = try load(mod, null);
+        defer p.deinit();
+        _ = try p.vm.runEvent("run");
+        try testing.expectEqual(Value{ .int32 = 17 }, p.global("__G__g0"));
+    }
+}
+
+test "EH: delegate terminates its try and selects the outer scope" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for (0..2) |depth| {
+        const a = arena.allocator();
+        var r = wasm.Reader.init(&.{ 0x06, 0x40, 0x06, 0x40, 0x08, 0, 0x18, @intCast(depth), 0x19, 0x41, 11, 0x24, 0, 0x0b, 0x0b });
+        const fns = [_]Fn{
+            .{ .ty = void_type, .body = &.{legacy(.empty, &.{.{ .call = 1 }}, &.{caught(null, &.{ .{ .i32_const = 22 }, .{ .global_set = 0 } })})} },
+            .{ .ty = void_type, .body = try wasm.decodeExpr(a, &r) },
+        };
+        var mod = try callModule(a, &fns, &.{}, null);
+        mod.tags = &.{0};
+        var p = try load(mod, null);
+        defer p.deinit();
+        _ = try p.vm.runEvent("run");
+        try testing.expectEqual(Value{ .int32 = if (depth == 0) 11 else 22 }, p.global("__G__g0"));
+    }
+}
+
+test "EH: try_table catch, catch_ref, catch_all and catch_all_ref" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for (0..4) |kind| {
+        const a = arena.allocator();
+        const typed = kind < 2;
+        const with_ref = kind % 2 == 1;
+        const target_types: []const ValType = switch (kind) {
+            0 => &.{.i32},
+            1 => &.{ .i32, .exnref },
+            2 => &.{},
+            else => &.{.exnref},
+        };
+        const table = tableTry(&.{ .{ .i32_const = 37 }, .{ .throw_ = 0 } }, &.{
+            .{ .tag = 1, .target = .{ .label = 0 } },
+            .{ .tag = if (typed) 0 else null, .with_ref = with_ref, .target = .{ .label = 0 } },
+        });
+        // The normal path traps. A matching clause branches outside the try_table.
+        var body: std.ArrayList(I) = .empty;
+        try body.append(a, .{ .block = .{ .bt = .{ .type_index = 2 }, .body = &.{ table, .unreachable_ } } });
+        if (with_ref) try body.append(a, .{ .local_set = 0 });
+        if (typed) try body.append(a, .{ .global_set = 0 });
+        if (with_ref) {
+            try body.append(a, legacy(.empty, &.{ .{ .i32_const = 9 }, .{ .throw_ = 0 } }, &.{caught(null, &.{})}));
+            try body.append(a, legacy(.empty, &.{ .{ .local_get = 0 }, .throw_ref }, &.{caught(0, &.{.{ .global_set = 1 }})}));
+        }
+        try body.appendSlice(a, &.{ .{ .i32_const = 1 }, .{ .global_set = 2 } });
+        var mod = try simpleModule(a, &.{ .i32, .i32, .i32 }, &.{.{ .ty = .exnref, .count = 1 }}, body.items);
+        mod.types_ = &.{ void_type, .{ .params = &.{.i32}, .results = &.{} }, .{ .params = &.{}, .results = target_types }, .{ .params = target_types, .results = &.{} } };
+        mod.tags = &.{ 1, 3 };
+        var p = try load(mod, null);
+        defer p.deinit();
+        _ = try p.vm.runEvent("run");
+        try testing.expectEqual(Value{ .int32 = if (typed) 37 else 0 }, p.global("__G__g0"));
+        try testing.expectEqual(Value{ .int32 = if (with_ref) 37 else 0 }, p.global("__G__g1"));
+        try testing.expectEqual(Value{ .int32 = 1 }, p.global("__G__g2"));
+        try testing.expectEqual(@as(usize, 0), p.vm.logs.items.len);
+    }
+}
+
+test "EH: uncaught event and null throw_ref take the WebAssembly trap" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_]bool{ false, true }) |null_ref| {
+        const body: []const I = if (null_ref) &.{legacy(.empty, &.{ .{ .ref_null = .exnref }, .throw_ref }, &.{caught(null, &.{})})} else &.{.{ .throw_ = 0 }};
+        const fns = [_]Fn{
+            .{ .ty = void_type, .body = &.{ .{ .call = 1 }, .{ .i32_const = 1 }, .{ .global_set = 0 } } },
+            .{ .ty = void_type, .body = body },
+        };
+        var mod = try callModule(arena.allocator(), &fns, &.{}, null);
+        mod.tags = &.{0};
+        var p = try load(mod, null);
+        defer p.deinit();
+        try testing.expectError(error.UdonFault, p.vm.runEvent("run"));
+        try testing.expect(p.vm.fault != null and p.vm.halted);
+        try testing.expectEqual(@as(usize, 0), p.vm.sp);
+        try testing.expectEqual(Value{ .int32 = 0 }, p.global("__G__g0"));
+        try testing.expectEqual(udon.vm.LogLevel.err, p.vm.logs.items[0].level);
+    }
+}
+
+test "EH: unreachable throwers allocate no exception runtime" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var mod = try callModule(arena.allocator(), &.{
+        .{ .ty = void_type, .body = &.{ .{ .i32_const = 1 }, .{ .global_set = 0 } } },
+        .{ .ty = void_type, .body = &.{.{ .throw_ = 0 }} },
+    }, &.{}, null);
+    mod.tags = &.{0};
+    var p = try load(mod, null);
+    defer p.deinit();
+    _ = try p.vm.runEvent("run");
+    try testing.expectEqual(Value{ .int32 = 1 }, p.global("__G__g0"));
+    try testing.expect(p.vm.getVar("__exn_active") == null);
+}
+
+test "EH: parse and execute a modern binary with a non-null branch result" {
+    // wasm-tools output for a catch_all_ref branch to (block (result (ref exn))).
+    // Save the reference to a nullable local, throw_ref and branch via catch_all.
+    const bytes = [_]u8{ 0, 'a', 's', 'm', 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 13, 3, 1, 0, 0, 6, 6, 1, 0x7f, 1, 0x41, 0, 0x0b, 7, 22, 3, 5, 'e', 'r', 'r', 'o', 'r', 4, 0, 4, 's', 'e', 'e', 'n', 3, 0, 3, 'r', 'u', 'n', 0, 0, 10, 38, 1, 36, 1, 1, 0x69, 0x02, 0x64, 0x69, 0x1f, 0x40, 1, 3, 0, 0x08, 0, 0x0b, 0, 0x0b, 0x21, 0, 0x02, 0x40, 0x1f, 0x40, 1, 2, 0, 0x20, 0, 0x0a, 0x0b, 0, 0x0b, 0x41, 7, 0x24, 0, 0x0b };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var p = try load(try wasm.parseModule(arena.allocator(), &bytes), null);
+    defer p.deinit();
+    _ = try p.vm.runEvent("run");
+    try testing.expectEqual(Value{ .int32 = 7 }, p.global("__G__seen"));
+    try testing.expectEqual(@as(usize, 0), p.vm.logs.items.len);
+}
+
+test "EH: catch identity survives recursive execution of the same catch" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const i_void: FuncType = .{ .params = &.{.i32}, .results = &.{} };
+    const fns = [_]Fn{
+        .{ .ty = void_type, .body = &.{legacy(.empty, &.{ .{ .i32_const = 5 }, .{ .call = 1 } }, &.{caught(0, &.{.{ .global_set = 0 }})})} },
+        .{ .ty = i_void, .body = &.{legacy(.empty, &.{ .{ .local_get = 0 }, .{ .throw_ = 0 } }, &.{caught(0, &.{
+            .drop,             .{ .local_get = 0 },
+            ifElse(null, &.{legacy(.empty, &.{
+                .{ .local_get = 0 }, .{ .i32_const = 1 }, .i32_sub, .{ .call = 1 },
+            }, &.{caught(null, &.{})})}, null),
+            .{ .rethrow = 0 },
+        })})} },
+    };
+    var mod = try callModule(arena.allocator(), &fns, &.{}, null);
+    mod.tags = &.{1};
+    var p = try load(mod, unrolled(0));
+    defer p.deinit();
+    _ = try p.vm.runEvent("run");
+    try testing.expectEqual(Value{ .int32 = 5 }, p.global("__G__g0"));
+    try testing.expectEqual(Value{ .int32 = 0 }, p.global("__frame_depth"));
+}
+
+test "EH: a throwing recursive event unwinds to its event return address" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_]bool{ false, true }) |null_ref| for ([_]bool{ false, true }) |indirect| {
+        const leaf: []const I = if (null_ref) &.{ .{ .ref_null = .exnref }, .throw_ref } else &.{.{ .throw_ = 0 }};
+        // G0 counts recursive entries. At depth 4, exit every frame through
+        // its exceptional edge; a catch_all must let a null trap through.
+        const recursive_call = if (null_ref)
+            legacy(.empty, &.{.{ .call = 0 }}, &.{caught(null, &.{ .{ .i32_const = 99 }, .{ .global_set = 0 } })})
+        else
+            I{ .call = 0 };
+        var mod = try callModule(arena.allocator(), &.{.{ .ty = void_type, .body = &.{
+            .{ .global_get = 0 }, .{ .i32_const = 1 }, .i32_add, .{ .global_set = 0 },
+            .{ .global_get = 0 }, .{ .i32_const = 4 }, .i32_eq,  ifElse(null, leaf, &.{recursive_call}),
+        } }}, &.{}, null);
+        mod.tags = &.{0};
+        var p = try loadWith(mod, unrolled(0), .{ .stack_return = indirect });
+        defer p.deinit();
+        try testing.expectError(error.UdonFault, p.vm.runEvent("run"));
+        try testing.expectEqual(Value{ .int32 = 4 }, p.global("__G__g0"));
+        try testing.expectEqual(@as(usize, 0), p.vm.sp);
+        if (indirect) try testing.expectEqual(Value{ .int32 = 0 }, p.global("__frame_depth"));
+    };
+}
+
+test "EH: a try_table branch keeps handler locals live across mutual recursion" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const i_void: FuncType = .{ .params = &.{.i32}, .results = &.{} };
+    const fns = [_]Fn{
+        .{ .ty = void_type, .body = &.{ .{ .i32_const = 0 }, .{ .call = 1 } } },
+        .{ .ty = i_void, .locals = &.{.{ .ty = .i32, .count = 1 }}, .body = &.{
+            .{ .local_get = 0 }, .{ .i32_const = 101 }, .i32_add, .{ .local_set = 1 },
+            .{ .local_get = 0 },
+            ifElse(null, &.{
+                .{ .local_get = 0 },                      .{ .i32_const = 3 }, .i32_eq,
+                ifElse(null, &.{.{ .throw_ = 0 }}, null), .{ .local_get = 0 }, .{ .call = 2 },
+                .return_,
+            }, null),
+            block(null, &.{tableTry(&.{
+                .{ .local_get = 0 }, .{ .call = 2 }, .{ .i32_const = -1 }, .{ .local_set = 1 }, .return_,
+            }, &.{.{ .tag = 0, .target = .{ .label = 0 } }})}),
+            .{ .local_get = 1 }, .{ .global_set = 0 },
+        } },
+        .{ .ty = i_void, .body = &.{ .{ .local_get = 0 }, .{ .i32_const = 1 }, .i32_add, .{ .call = 1 } } },
+    };
+    var mod = try callModule(arena.allocator(), &fns, &.{}, null);
+    mod.tags = &.{0};
+    var p = try load(mod, null);
+    defer p.deinit();
+    _ = try p.vm.runEvent("run");
+    try testing.expectEqual(Value{ .int32 = 101 }, p.global("__G__g0"));
+    try testing.expectEqual(Value{ .int32 = 0 }, p.global("__frame_depth"));
+}
+
+test "EH: a normally returning throwing call adds two VM instructions and zero externs" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var instructions: [2]u64 = undefined;
+    var externs: [2]u64 = undefined;
+    for (0..2) |i| {
+        const failure: I = if (i == 1) .{ .throw_ = 0 } else .unreachable_;
+        const fns = [_]Fn{
+            .{ .ty = void_type, .body = &.{ .{ .call = 1 }, .{ .i32_const = 1 }, .{ .global_set = 0 } } },
+            .{ .ty = void_type, .body = &.{ .{ .global_get = 1 }, ifElse(null, &.{failure}, null) } },
+        };
+        var mod = try callModule(arena.allocator(), &fns, &.{}, null);
+        mod.tags = &.{0};
+        var p = try load(mod, null);
+        defer p.deinit();
+        _ = try p.vm.runEvent("run");
+        const before = p.vm.stats;
+        _ = try p.vm.runEvent("run");
+        instructions[i] = p.vm.stats.instrs - before.instrs;
+        externs[i] = p.vm.stats.externs - before.externs;
+        try testing.expectEqual(Value{ .int32 = 1 }, p.global("__G__g0"));
+    }
+    try testing.expectEqual(instructions[0] + 2, instructions[1]);
+    try testing.expectEqual(externs[0], externs[1]);
+}
+
 test "direct calls, argument order, results, and the start function" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -4652,7 +5048,7 @@ test "shadow-stack replacements preserve typed bytes, loop-carried reads and ext
         const store_op: I = @unionInit(I, @tagName(ty) ++ "_store", mem);
         const address = [_]I{ ast.get(0), ast.literal(1), .i32_add };
         const iterations = address ++ address ++ [_]I{ load_op, constOf(ty, switch (ty) {
-            .v128, .funcref, .externref => unreachable,
+            .v128, .funcref, .externref, .exnref, .exnref_nonnull => unreachable,
             .i32, .i64 => 1,
             .f32 => @as(u32, @bitCast(@as(f32, 1))),
             .f64 => @as(u64, @bitCast(@as(f64, 1))),
@@ -4668,7 +5064,7 @@ test "shadow-stack replacements preserve typed bytes, loop-carried reads and ext
             _ = p.vm.setVar("__G__g0", .{ .int32 = 24 });
             _ = try p.vm.runEvent("run");
             const expected: u64 = switch (ty) {
-                .v128, .funcref, .externref => unreachable,
+                .v128, .funcref, .externref, .exnref, .exnref_nonnull => unreachable,
                 .i32, .i64 => 16,
                 .f32 => @as(u32, @bitCast(@as(f32, 16))),
                 .f64 => @bitCast(@as(f64, 16)),

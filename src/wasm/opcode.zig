@@ -31,6 +31,9 @@ pub const Immediate = enum {
     block,
     loop,
     if_,
+    try_,
+    try_table,
+    tagidx,
     memory_op, // memory.size / memory.grow / memory.fill — consumes a reserved 0x00 byte
     dataidx, // data.drop
     dataidx_reserved, // memory.init (dataidx followed by 0x00)
@@ -60,6 +63,11 @@ pub const spec = [_]OpSpec{
     .{ .opcode = 0x02, .tag = "block", .mnemonic = "block", .imm = .block },
     .{ .opcode = 0x03, .tag = "loop", .mnemonic = "loop", .imm = .loop },
     .{ .opcode = 0x04, .tag = "if_", .mnemonic = "if", .imm = .if_ },
+    .{ .opcode = 0x06, .tag = "try_", .mnemonic = "try", .imm = .try_ },
+    .{ .opcode = 0x08, .tag = "throw_", .mnemonic = "throw", .imm = .tagidx },
+    .{ .opcode = 0x09, .tag = "rethrow", .mnemonic = "rethrow", .imm = .labelidx },
+    .{ .opcode = 0x0A, .tag = "throw_ref", .mnemonic = "throw_ref", .imm = .none },
+    .{ .opcode = 0x1F, .tag = "try_table", .mnemonic = "try_table", .imm = .try_table },
     .{ .opcode = 0x0C, .tag = "br", .mnemonic = "br", .imm = .labelidx },
     .{ .opcode = 0x0D, .tag = "br_if", .mnemonic = "br_if", .imm = .labelidx },
     .{ .opcode = 0x0E, .tag = "br_table", .mnemonic = "br_table", .imm = .br_table },
@@ -331,7 +339,7 @@ test "opcode table: expected count" {
     // + 11 i32 cmp + 11 i64 cmp + 6 f32 cmp + 6 f64 cmp
     // + 18 i32 arith + 18 i64 arith + 14 f32 arith + 14 f64 arith + 25 conv
     // = 170, plus sign-extension, saturating truncation, bulk memory and references/tables and tail calls.
-    try std.testing.expectEqual(@as(usize, 170 + 5 + 8 + 4 + 12 + 2), spec.len);
+    try std.testing.expectEqual(@as(usize, 170 + 5 + 8 + 4 + 12 + 2 + 5), spec.len);
 }
 
 test "opcode table: critical entries present" {

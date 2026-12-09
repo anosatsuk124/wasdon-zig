@@ -21,6 +21,7 @@ The translator accepts WebAssembly Core 1 (MVP) plus:
 | multi-value | Functions, blocks, loops and ifs can take and return tuples of numeric, vector and reference values. A loop backedge supplies the loop parameters. |
 | tail calls | `return_call` and `return_call_indirect` reuse the caller's continuation, including across mutual recursion. |
 | fixed-width SIMD (`simd128`) | All 236 operations on 128-bit vectors, including unaligned lane memory accesses |
+| exception handling | legacy `try` / `catch` / `delegate` and modern `try_table`, including saved exception references |
 
 Passive data segments support `memory.init` and `data.drop`. Reference types
 support `funcref`, `externref`, typed `select`, multiple tables and all table
@@ -42,7 +43,11 @@ ordinary accesses, and a wait that nothing could end is a trap
 (`docs/spec_linear_memory.md` §12). There is no reason to build for
 threads on purpose; this is for modules that already are.
 
-Relaxed SIMD, exception handling and memory64 remain outside the supported feature set.
+Exception tags may be defined, imported or exported. Both handler formats can
+catch a throw from a direct or indirect callee. An exception escaping an event
+faults the behaviour. [Exception handling](spec_exceptions.md)
+
+Relaxed SIMD and memory64 remain outside the supported feature set.
 `wasdon_zig inspect` lists what a given module uses.
 
 | Toolchain | Setup |
@@ -312,10 +317,11 @@ wasdon_zig run app.uasm --events _start
   direct style of §4 for code that only targets Udon.
 - Options without touching the program: `--meta app.udon_meta.json`.
 - **C:** `zig cc -target wasm32-wasi` is a complete toolchain (compiler and
-  wasi-libc). `setjmp` / `longjmp` exist in wasi-libc only on top of the
-  WebAssembly exception-handling proposal, which is not translated; a
-  program that uses them only for error exits can be built with a shim
-  header (`examples/mruby-bench/shim/setjmp.h`).
+  wasi-libc). For exception-based `setjmp` / `longjmp`, compile with
+  `-mexception-handling -mllvm -wasm-enable-sjlj` and link the matching
+  wasi-libc runtime helpers. Zig 0.16.0's Clang emits legacy handlers by
+  default for this configuration. Adding `-mllvm -wasm-use-legacy-eh=false`
+  selects `try_table`. Both encodings preserve the value returned by `longjmp`.
 
 ## 9c. Modules you cannot rebuild
 

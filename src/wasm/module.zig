@@ -18,6 +18,7 @@ pub const ImportDesc = union(enum) {
     table: types.TableType,
     memory: types.MemType,
     global: types.GlobalType,
+    tag: u32, // typeidx
 };
 
 pub const Import = struct {
@@ -36,6 +37,7 @@ pub const ExportDesc = union(enum) {
     table: u32,
     memory: u32,
     global: u32,
+    tag: u32,
 };
 
 pub const Export = struct {
@@ -81,6 +83,7 @@ pub const Module = struct {
     funcs: []const u32 = &.{}, // typeidx per non-imported function
     tables: []const types.TableType = &.{},
     memories: []const types.MemType = &.{},
+    tags: []const u32 = &.{}, // typeidx per defined exception tag
     globals: []const Global = &.{},
     exports: []const Export = &.{},
     start: ?u32 = null,
@@ -119,7 +122,19 @@ pub fn parseTypeSection(allocator: std.mem.Allocator, payload: []const u8) error
     return out;
 }
 
-fn decodeImportDesc(r: *Reader) errors.ParseError!ImportDesc {
+fn decodeTagType(_: std.mem.Allocator, r: *Reader) errors.ParseError!u32 {
+    if (try r.readByte() != 0) return error.InvalidTagType;
+    return leb128.readULEB128(u32, r);
+}
+
+pub fn parseTagSection(allocator: std.mem.Allocator, payload: []const u8) errors.ParseError![]u32 {
+    var r = Reader.init(payload);
+    const out = try readVec(u32, allocator, &r, decodeTagType);
+    if (!r.eof()) return error.SectionSizeMismatch;
+    return out;
+}
+
+fn decodeImportDesc(a: std.mem.Allocator, r: *Reader) errors.ParseError!ImportDesc {
     const tag = try r.readByte();
     switch (tag) {
         0x00 => {
@@ -129,15 +144,15 @@ fn decodeImportDesc(r: *Reader) errors.ParseError!ImportDesc {
         0x01 => return .{ .table = try types.decodeTableType(r) },
         0x02 => return .{ .memory = try types.decodeMemType(r) },
         0x03 => return .{ .global = try types.decodeGlobalType(r) },
+        0x04 => return .{ .tag = try decodeTagType(a, r) },
         else => return error.MalformedImportDesc,
     }
 }
 
 fn decodeImportEntry(allocator: std.mem.Allocator, r: *Reader) errors.ParseError!Import {
-    _ = allocator;
     const module_name = try types.decodeName(r);
     const name = try types.decodeName(r);
-    const desc = try decodeImportDesc(r);
+    const desc = try decodeImportDesc(allocator, r);
     return .{ .module = module_name, .name = name, .desc = desc };
 }
 
@@ -205,6 +220,7 @@ fn decodeExportDesc(r: *Reader) errors.ParseError!ExportDesc {
         0x01 => .{ .table = idx },
         0x02 => .{ .memory = idx },
         0x03 => .{ .global = idx },
+        0x04 => .{ .tag = idx },
         else => error.MalformedExportDesc,
     };
 }
