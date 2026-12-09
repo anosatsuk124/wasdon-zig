@@ -37,8 +37,9 @@ for which that is not true.
 
 **Unreachable functions get no frame and no code.** Reachability starts at
 the functions bound to Udon events and the WASM start function and follows
-direct calls (including `return_call`) and, for both indirect call
-instructions, every table entry of the called type.
+direct and tail calls and, for both indirect call instructions, functions whose references can be
+created with the requested signature. Sources include function bodies,
+global initializers, and active or passive element segments.
 
 **Locals are zero-initialized only when needed.** WASM zeroes declared
 locals on every call; slots keep their previous value. A single pass finds
@@ -146,33 +147,26 @@ Its callers track the slot across intervening calls using the same rules.
 
 ### `call_indirect`
 
-- The function table is a `SystemUInt32Array` of entry addresses, built by
-  the init routine from one Base64 string (`__table_b64`, whose contents are
-  the little-endian addresses, filled in at layout time) with
-  `FromBase64String` + `Buffer.BlockCopy` — three externs for any table
-  size.
-- Arguments go to shared slots `__ia{k}_{type}`, the return address to
-  `__ind_RA`, then `JUMP_INDIRECT` through the looked-up address.
-- Each table function has a **trampoline** that copies `__ia*` into its own
-  parameter slots and `__ind_RA` into its `__{fn}_RA__`, then jumps to its
-  entry. Table functions always use `indirect` mode.
-- Constant-index calls through a private, non-imported, non-exported table
-  whose final active element matches the call signature structurally are
-  rewritten to direct calls before call-graph construction
-  (`callgraph.directTableCalls`, disabled with `--without direct_table_calls`).
-- Empty table slots and slots whose function does not match any reachable
-  `call_indirect` signature hold the address of the trap routine. An
-  out-of-range index raises a .NET exception in the lookup.
-- Reachable `call_indirect` signatures are canonicalized structurally. When
-  all reachable indirect call sites expect the same signature, mismatched
-  table entries point straight at the trap routine with zero runtime
-  overhead. When multiple signatures are used, the caller copies its
-  expected canonical signature id into `__ind_type` (`SystemInt32`) and each
-  trampoline checks it against the target's id before copying arguments,
-  jumping to the trap routine on mismatch.
+The caller looks up the selected index in the instruction's `funcref`
+table. It places arguments in `__ia{k}_{type}`, the return address in
+`__ind_RA` and the canonical signature ID in `__ind_type`. It then jumps
+through the table entry. Function signatures compare structurally, including
+the reference types of parameters and results.
 
-The table, trampolines and shared slots are only emitted if some reachable
-function performs an indirect call.
+Each referenced function has a distinct trampoline address. The trampoline
+checks the expected signature before reading any arguments, copies the
+arguments and return address into the callee's frame, and jumps to the
+entry point. A referenced host import uses its usual operand and result
+conversions. If no reachable site requests a function's signature, its
+trampoline jumps directly to the trap. The function reference still tests
+as non-null. Null entries jump to the trap at address zero.
+
+For a constant slot in a private table, the translator can resolve the
+final active initializer and rewrite a matching call as a direct call.
+Importing or exporting that table, a runtime-dependent segment offset, or
+any instruction that sets, fills, grows, copies into or initializes that
+table disables this rewrite for it. The analysis scans nested bodies and
+runs before call-graph construction. See [Reference types and tables](spec_reference_types.md).
 
 ### Tail calls
 
@@ -224,7 +218,7 @@ Code after an unconditional branch is not lowered.
 **Typed block parameters and results.** A block type index names the
 function signature for a `block`, `loop` or `if`. Its parameters are
 the top operands at entry, above the enclosing stack prefix. Each value
-retains its numeric type and position in the tuple.
+retains its value type and position in the tuple.
 
 - A block or if label receives the result tuple from a branch or from
   fall-through. For an `if`, the condition sits above the inputs and is
@@ -516,16 +510,12 @@ detours through the init routine once. Nothing depends on Udon delivering
 `_onEnable` or `_start` first, and re-enabling the object does not
 re-initialize. The init routine, in order:
 
-1. sets `__inited`;
-2. allocates linear memory and copies the data segments
-   (`docs/spec_linear_memory.md` §8);
-3. decodes the constant pool and reads out the constants that cannot be
-   literals (`docs/spec_numeric_conversion.md` §5);
-4. allocates the store arrays, the UTF-8 encoding object, the call stack
-   and the function table — each only if used;
-5. assigns globals whose initial value is not a literal;
-6. writes memory-backed fields into memory;
-7. calls the WASM start function, if the module has one.
+1. allocates linear memory and copies its data segments
+2. decodes the constant pool and prepares store arrays and other shared slots
+3. assigns globals in declaration order, then initializes tables and element segments
+4. allocates the recursion frame arrays and sets `__inited`
+5. calls the WASM start function, if present
+6. copies Inspector values into memory-backed fields.
 
 Event functions must take no parameters; results are ignored.
 
@@ -535,8 +525,5 @@ must not reach a function that is active in the outer one.
 
 ## 8. Limits
 
-- Indirect calls use table index 0 and check the structural function signature.
-- Element segments must have constant offsets; passive and declarative
-  element segments are ignored.
 - `br_table` with fewer than five non-default cases is a linear chain of
   comparisons.

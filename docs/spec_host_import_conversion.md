@@ -73,7 +73,7 @@ and operators (`op_*`) are always static.
 | `SystemString` | `i32, i32` (pointer, length) | `Encoding.UTF8.GetString(memory, ptr, len)` |
 | `SystemString` | `i32` | a string handle (see below) |
 | `<T>Ref` (`ref` / `out`) of a 32/64-bit scalar | `i32` (address) | a temporary loaded from that address before the call and stored back after |
-| anything else | `i32` | an opaque handle |
+| other host types | `externref` or `i32` | an object reference or an opaque handle |
 
 **Strings.** If the parameter count fits "every `SystemString` is a
 (pointer, length) pair", strings are marshalled from linear memory — one
@@ -97,17 +97,21 @@ unchanged so the producer can supply them (for example from
 | `SystemBoolean` | `i32` | stays a `Boolean` until used as a number; `if (extern())` is one extern |
 | narrow integers | `i32` | `Convert.ToInt32` |
 | `SystemUInt32`, `SystemUInt64` | `i32`, `i64` | bit reinterpretation |
-| anything else | `i32` | an opaque handle |
+| other host types | `externref` or `i32` | an object reference or an opaque handle |
 
 A WASM import may declare no result for a method that returns one; the
 result is discarded.
 
 ## 4. Handles
 
-Udon object and struct types (`UnityEngineTransform`, `UnityEngineVector3`,
-`SystemString`, arrays, …) have no WASM representation. They travel as
-**opaque `i32` handles**: the WASM value is an Udon heap slot that holds
-the object. This works because Udon slots are dynamically typed and `COPY`
+Producers with reference-type support can pass an object receiver or argument
+as `externref` and receive an object result in a `SystemObject` slot. This
+preserves object identity through Wasm locals, globals, calls and tables.
+For example, `SystemObjectArray.__Get__SystemInt32__SystemObject` has
+the Wasm signature `(externref, i32) -> externref` including its receiver.
+
+The legacy ABI carries Udon objects and structs in **opaque `i32` handles**.
+The Wasm value refers to a heap slot that holds the host value. This works because Udon slots are dynamically typed and `COPY`
 carries the type along (`docs/udon_vm.md` §3).
 
 Rules for producers:

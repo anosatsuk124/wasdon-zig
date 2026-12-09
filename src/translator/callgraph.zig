@@ -119,7 +119,8 @@ const Builder = struct {
                 try self.direct_edges.append(self.gpa, f);
                 if (ins == .return_call) break;
             },
-            .call_indirect, .return_call_indirect => |t| {
+            .call_indirect, .return_call_indirect => |site| {
+                const t = site.type_index;
                 if (t < self.canonical_type.len) {
                     const sig = self.canonical_type[t];
                     if (self.sig_has_funcs[sig] and self.seen_sig_gen[sig] != self.gen) {
@@ -139,8 +140,8 @@ const Builder = struct {
     }
 };
 
-/// `table_funcs` lists the function indices placed in the function table by
-/// element segments. Duplicates in `table_funcs` are ignored.
+/// `table_funcs` lists functions whose references the module can produce.
+/// Duplicates are ignored.
 pub fn analyze(gpa: std.mem.Allocator, mod: wasm.Module, num_imported: u32, table_funcs: []const u32) !Info {
     const n: u32 = num_imported + @as(u32, @intCast(mod.codes.len));
 
@@ -381,38 +382,97 @@ pub fn analyze(gpa: std.mem.Allocator, mod: wasm.Module, num_imported: u32, tabl
     return info;
 }
 
+/// All function identities that can become runtime values. Declarative
+/// segments declare names but never instantiate their entries.
+pub fn referencedFunctions(a: std.mem.Allocator, mod: wasm.Module, count: usize) ![]u32 {
+    const seen = try a.alloc(bool, count);
+    defer a.free(seen);
+    @memset(seen, false);
+    const mark = struct {
+        fn visit(flags: []bool, ins: Instruction) void {
+            if (ins == .ref_func and ins.ref_func < flags.len) flags[ins.ref_func] = true;
+        }
+    }.visit;
+    for (mod.elements) |e| if (e.mode != .declarative) {
+        for (e.init) |ins| mark(seen, ins);
+    };
+    for (mod.globals) |g| wasm.instruction.forEach(g.init, seen, mark);
+    for (mod.codes) |code| wasm.instruction.forEach(code.body, seen, mark);
+    var funcs: std.ArrayList(u32) = .empty;
+    for (seen, 0..) |v, i| if (v) {
+        try funcs.append(a, @intCast(i));
+    };
+    return funcs.toOwnedSlice(a);
+}
+
 /// Rewrite a known index in a private immutable table before constructing
 /// the call graph. Type equality is structural (two different type indices
 /// can describe the same function). Leave the general dispatch in place
 /// for tables a host can supply or mutate.
-pub fn directTableCalls(a: std.mem.Allocator, mod: wasm.Module, slots: []const ?u32, imported: u32) ![]const wasm.module.Code {
-    if (slots.len == 0) return mod.codes;
-    for (mod.imports) |imp| if (imp.desc == .table) return mod.codes;
-    for (mod.exports) |exp| if (exp.desc == .table) return mod.codes;
+pub fn directTableCalls(a: std.mem.Allocator, mod: wasm.Module, imported: u32) ![]const wasm.module.Code {
+    if (mod.tables.len == 0) return mod.codes;
+    var n_imports: u32 = 0;
+    for (mod.imports) |imp| n_imports += @intFromBool(imp.desc == .table);
+    const fixed = try a.alloc(bool, n_imports + mod.tables.len);
+    @memset(fixed, true);
+    @memset(fixed[0..n_imports], false);
+    for (mod.exports) |exp| if (exp.desc == .table and exp.desc.table < fixed.len) {
+        fixed[exp.desc.table] = false;
+    };
+    for (mod.codes) |code| wasm.instruction.forEach(code.body, fixed, struct {
+        fn visit(flags: []bool, ins: Instruction) void {
+            const dst = switch (ins) {
+                .table_set, .table_grow, .table_fill => |idx| idx,
+                .table_copy => |op| op.dst,
+                .table_init => |op| op.table,
+                else => return,
+            };
+            if (dst < flags.len) flags[dst] = false;
+        }
+    }.visit);
+    const Slots = std.AutoHashMapUnmanaged(struct { u32, u32 }, u32);
+    var slots: Slots = .empty;
+    defer slots.deinit(a);
+    for (mod.elements) |e| {
+        if (e.mode != .active or e.table_index >= fixed.len or !fixed[e.table_index]) continue;
+        // A global offset can be supplied or overridden by the host.
+        if (e.offset.len != 1 or e.offset[0] != .i32_const) {
+            fixed[e.table_index] = false;
+            continue;
+        }
+        const base: u32 = @bitCast(e.offset[0].i32_const);
+        for (e.init, 0..) |ins, i| {
+            const index = std.math.add(u32, base, @intCast(i)) catch break;
+            const key = .{ e.table_index, index };
+            if (ins == .ref_func) try slots.put(a, key, ins.ref_func) else _ = slots.remove(key);
+        }
+    }
+    if (slots.count() == 0) return mod.codes;
     const Pass = struct {
-        fn body(alloc: std.mem.Allocator, m: wasm.Module, table: []const ?u32, n: u32, instructions: []const Instruction) std.mem.Allocator.Error![]const Instruction {
+        fn body(alloc: std.mem.Allocator, m: wasm.Module, table: *const Slots, immutable: []const bool, n: u32, instructions: []const Instruction) std.mem.Allocator.Error![]const Instruction {
             var copy: ?[]Instruction = null;
             for (instructions, 0..) |ins, i| {
                 var op = ins;
                 switch (op) {
                     .block, .loop => |*b| {
-                        const sub = try body(alloc, m, table, n, b.body);
+                        const sub = try body(alloc, m, table, immutable, n, b.body);
                         if (sub.ptr == b.body.ptr) continue;
                         b.body = sub;
                     },
                     .if_ => |*b| {
-                        const yes = try body(alloc, m, table, n, b.then_body);
-                        const no = if (b.else_body) |old| try body(alloc, m, table, n, old) else null;
+                        const yes = try body(alloc, m, table, immutable, n, b.then_body);
+                        const no = if (b.else_body) |old| try body(alloc, m, table, immutable, n, old) else null;
                         if (yes.ptr == b.then_body.ptr and (no == null or no.?.ptr == b.else_body.?.ptr)) continue;
                         b.then_body = yes;
                         b.else_body = no;
                     },
-                    .call_indirect, .return_call_indirect => |sig| {
+                    .call_indirect, .return_call_indirect => |site| {
+                        const sig = site.type_index;
+                        if (site.table >= immutable.len or !immutable[site.table]) continue;
                         if (i == 0 or instructions[i - 1] != .i32_const or sig >= m.types_.len) continue;
                         const index: u32 = @bitCast(instructions[i - 1].i32_const);
-                        if (index >= table.len) continue;
-                        const f = table[index] orelse continue;
-                        if (f < n or !sameFuncType(m.types_[sig], m.types_[m.funcs[f - n]])) continue;
+                        const f = table.get(.{ site.table, index }) orelse continue;
+                        if (f < n or f - n >= m.funcs.len or !sameFuncType(m.types_[sig], m.types_[m.funcs[f - n]])) continue;
                         if (copy == null) copy = try alloc.dupe(Instruction, instructions);
                         copy.?[i - 1] = .nop;
                         op = if (ins == .return_call_indirect) .{ .return_call = f } else .{ .call = f };
@@ -427,7 +487,7 @@ pub fn directTableCalls(a: std.mem.Allocator, mod: wasm.Module, slots: []const ?
     };
     var codes: ?[]wasm.module.Code = null;
     for (mod.codes, 0..) |code, i| {
-        const body = try Pass.body(a, mod, slots, imported, code.body);
+        const body = try Pass.body(a, mod, &slots, fixed, imported, code.body);
         if (body.ptr != code.body.ptr) {
             if (codes == null) codes = try a.dupe(wasm.module.Code, mod.codes);
             codes.?[i].body = body;
@@ -493,7 +553,7 @@ test "call_indirect reaches table functions of the same type only" {
     var codes: [2]wasm.module.Code = undefined;
     var funcs: [2]u32 = undefined;
     // f0 (type 0) does call_indirect of type 0; the table holds f0 and f1.
-    var mod = moduleWithBodies(&.{ &.{.{ .call_indirect = 0 }}, &.{} }, &codes, &funcs, &types);
+    var mod = moduleWithBodies(&.{ &.{.{ .call_indirect = .{ .type_index = 0 } }}, &.{} }, &codes, &funcs, &types);
     funcs[1] = 1;
     mod.funcs = &funcs;
     var info = try analyze(testing.allocator, mod, 0, &.{ 0, 1 });
@@ -540,7 +600,7 @@ test "calls after an unconditional transfer do not create edges" {
 test "many functions calling indirectly into a large table stay linear in edges" {
     const n_funcs = 2000;
     const a = testing.allocator;
-    const body = [_]Instruction{ .{ .call_indirect = 0 }, .{ .call_indirect = 0 }, .{ .call_indirect = 0 } };
+    const body = [_]Instruction{ .{ .call_indirect = .{ .type_index = 0 } }, .{ .call_indirect = .{ .type_index = 0 } }, .{ .call_indirect = .{ .type_index = 0 } } };
     const codes = try a.alloc(wasm.module.Code, n_funcs);
     defer a.free(codes);
     const funcs = try a.alloc(u32, n_funcs);

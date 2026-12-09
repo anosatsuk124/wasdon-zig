@@ -67,12 +67,16 @@ pub const Instr = struct {
 const LabelInfo = struct {
     /// Index of the instruction the label precedes, or `unbound`.
     pos: u32 = unbound,
+    /// Function identities must retain distinct bytecode addresses.
+    preserve_address: bool = false,
     /// Non-empty for labels written to the output with `.export`.
     export_name: []const u8 = "",
 };
 
 pub const Asm = struct {
     gpa: std.mem.Allocator,
+    /// An implicit jump target for zero-initialized function table entries.
+    zero_entry: ?Label = null,
     vars: std.ArrayList(Var) = .empty,
     var_names: std.StringHashMapUnmanaged(Sym) = .empty,
     code: std.ArrayList(Instr) = .empty,

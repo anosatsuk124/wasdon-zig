@@ -18,13 +18,15 @@ The translator accepts WebAssembly Core 1 (MVP) plus:
 | sign-extension operators | two instructions each |
 | non-trapping float-to-int | supported |
 | mutable-global import/export | supported |
-| multi-value | Numeric functions, blocks, loops and ifs can take and return several values. A loop backedge supplies the loop parameters. |
+| multi-value | Functions, blocks, loops and ifs can take and return tuples of numeric and reference values. A loop backedge supplies the loop parameters. |
 | tail calls | `return_call` and `return_call_indirect` reuse the caller's continuation, including across mutual recursion. |
 
-Passive data segments (`memory.init` / `data.drop`) and the LEB-encoded
-table index of `call_indirect` are read as well, so the output of
-toolchains that enable bulk memory and reference types by default
-translates.
+Passive data segments support `memory.init` and `data.drop`. Reference types
+support `funcref`, `externref`, typed `select`, multiple tables and all table
+operations. Both `call_indirect` and `return_call_indirect` name their table and expected signature.
+Use a passive element segment to initialize entries on demand and
+`elem.drop` when the segment is no longer needed. After a drop, only a
+zero-length read from source offset zero is valid. [Reference types and tables](spec_reference_types.md)
 
 A module built with threads — shared memory, atomic instructions — is
 translated as the one thread the Udon VM has executes it: atomics become
@@ -32,9 +34,7 @@ ordinary accesses, and a wait that nothing could end is a trap
 (`docs/spec_linear_memory.md` §12). There is no reason to build for
 threads on purpose; this is for modules that already are.
 
-Reference-typed values, table-manipulation instructions, SIMD, exception
-handling and memory64 remain outside the supported feature set. Both
-indirect call instructions use table 0.
+SIMD, exception handling and memory64 remain outside the supported feature set.
 `wasdon_zig inspect` lists what a given module uses.
 
 | Toolchain | Setup |
@@ -119,7 +119,8 @@ unsafe extern "C" {
 - Instance methods take the receiver as an extra first parameter.
 - `SystemString` parameters are a `(pointer, length)` pair of UTF-8 bytes.
 - `SystemBoolean` is an `i32` 0/1; `SystemSingle` an `f32`; and so on.
-- Every other Udon type is an **opaque `i32` handle**.
+- Object arguments and results can use `externref` or an opaque `i32` handle.
+  Use an `externref` table to retain host objects and `ref.is_null` to test for null.
 
 ### Handles
 

@@ -24,6 +24,7 @@ const Sym = udon.asm_.Sym;
 const Label = udon.asm_.Label;
 const halt = udon.asm_.halt;
 const nodes = udon.nodes;
+const tables = @import("tables.zig");
 const ValType = wasm.types.ValType;
 const FuncType = wasm.types.FuncType;
 const Instruction = wasm.Instruction;
@@ -176,6 +177,8 @@ pub fn udonType(vt: ValType) []const u8 {
         .i64 => "SystemInt64",
         .f32 => "SystemSingle",
         .f64 => "SystemDouble",
+        .funcref => "SystemUInt32",
+        .externref => "SystemObject",
     };
 }
 
@@ -190,6 +193,8 @@ pub fn typeIndex(vt: ValType) usize {
         .i64 => 1,
         .f32 => 2,
         .f64 => 3,
+        .funcref => 4,
+        .externref => 5,
     };
 }
 
@@ -250,6 +255,7 @@ pub const Func = struct {
     shadow_start: usize = 0,
     shadow_end: usize = 0,
     trampoline: Label = 0,
+    ref_sym: ?Sym = null,
     dispatch_id: ?u32 = null,
 };
 
@@ -277,8 +283,9 @@ pub const Translator = struct {
     num_imported_funcs: u32 = 0,
     globals: []Global = &.{},
     cg: callgraph.Info = undefined,
-    /// Function index per table slot.
-    table: []?u32 = &.{},
+    tables_: []tables.Table = &.{},
+    elem_arrays: []?Sym = &.{},
+    empty_elems: [2]?Sym = @splat(null),
     table_funcs: []u32 = &.{},
     events: std.ArrayList(EventBinding) = .empty,
     field_access: std.AutoHashMapUnmanaged(u32, FieldAccess) = .empty,
@@ -313,8 +320,6 @@ pub const Translator = struct {
     rets: std.AutoHashMapUnmanaged(struct { u32, ValType }, Sym) = .empty,
     ind_args: std.AutoHashMapUnmanaged(struct { u32, ValType }, Sym) = .empty,
     ind_ra: ?Sym = null,
-    table_sym: ?Sym = null,
-    dispatch_ids: []?u32 = &.{},
     dispatch_expected: ?Sym = null,
     halt_rac: ?Sym = null,
     rac_count: u32 = 0,
@@ -416,10 +421,15 @@ pub const Translator = struct {
         try self.collectFunctions();
         try self.collectTable();
         if (!self.options.disable.direct_table_calls)
-            self.mod.codes = try callgraph.directTableCalls(self.arena(), self.mod, self.table, self.num_imported_funcs);
+            self.mod.codes = try callgraph.directTableCalls(self.arena(), self.mod, self.num_imported_funcs);
         try self.collectEvents();
         try self.analyzeCalls();
         try self.optimizeWasm();
+        for (self.table_funcs) |fi| {
+            const label = try self.a.newLabel();
+            self.funcs[fi].trampoline = label;
+            self.a.labels.items[label].preserve_address = true;
+        }
         try self.planCallTargets();
         try self.declareMemory();
         try self.declareGlobals();
@@ -427,6 +437,17 @@ pub const Translator = struct {
         if (!self.options.disable.dataflow) self.findConstantGlobals();
         try self.planFunctions();
 
+        // Reserve bytecode address zero for the trap before emitting any
+        // trampoline. Fresh UInt32 arrays then already contain null funcrefs.
+        for (self.tables_) |tbl| if (tbl.ty.elem == .funcref) {
+            _ = try self.trapLabel();
+            break;
+        };
+        if (self.table_funcs.len != 0) _ = try self.trapLabel();
+        if (self.trap_label != null) {
+            self.a.zero_entry = self.trap_label;
+            try self.emitTrap();
+        }
         for (self.funcs, 0..) |*f, i| {
             if (f.import != null or !f.reachable) continue;
             try lower.lowerFunction(self, @intCast(i));
@@ -531,48 +552,54 @@ pub const Translator = struct {
     //  Functions, table, events
     // ------------------------------------------------------------------
 
-    /// Give table entries that name imports a Wasm entry point. The usual
-    /// trampoline then handles signature checks and continuations, while
-    /// the wrapper delegates marshalling to the direct host-call lowering.
+    /// Give each referenced host import a Wasm entry point, including
+    /// imports first captured in globals, passive elements or function bodies.
     fn wrapTableImports(self: *Translator) Error!void {
-        if (self.mod.elements.len == 0 or self.mod.imports.len == 0) return;
         const a = self.arena();
-        const Import = struct { ty: u32, wrapper: ?u32 = null };
-        var imports: std.ArrayList(Import) = .empty;
-        for (self.mod.imports) |imp| if (imp.desc == .func)
-            try imports.append(a, .{ .ty = imp.desc.func });
-        var funcs: std.ArrayList(u32) = .empty;
-        var codes: std.ArrayList(wasm.module.Code) = .empty;
-        var elements: ?[]wasm.module.Element = null;
-        for (self.mod.elements, 0..) |segment, s| {
-            if (!segment.active) continue;
-            var targets: ?[]u32 = null;
-            for (segment.init, 0..) |f, k| {
-                if (f >= imports.items.len) continue;
-                const imp = &imports.items[f];
-                if (imp.ty >= self.mod.types_.len) return self.fail(error.Invalid, "unknown type of table import {d}", .{f});
-                if (imp.wrapper == null) {
-                    const n = self.mod.types_[imp.ty].params.len;
-                    const body = try a.alloc(Instruction, n + 1);
-                    for (body[0..n], 0..) |*arg, i| arg.* = .{ .local_get = @intCast(i) };
-                    body[n] = .{ .return_call = f };
-                    imp.wrapper = @intCast(imports.items.len + self.mod.funcs.len + funcs.items.len);
-                    try funcs.append(a, imp.ty);
-                    try codes.append(a, .{ .locals = &.{}, .body = body });
-                }
-                if (targets == null) targets = try a.dupe(u32, segment.init);
-                targets.?[k] = imp.wrapper.?;
-            }
-            if (targets) |updated| {
-                if (elements == null) elements = try a.dupe(wasm.module.Element, self.mod.elements);
-                elements.?[s].init = updated;
-            }
+        var types: std.ArrayList(u32) = .empty;
+        for (self.mod.imports) |imp| if (imp.desc == .func) {
+            try types.append(a, imp.desc.func);
+        };
+        if (types.items.len == 0) return;
+        const refs = try callgraph.referencedFunctions(a, self.mod, types.items.len);
+        if (refs.len == 0) return;
+
+        const wrappers = try a.alloc(?u32, types.items.len);
+        @memset(wrappers, null);
+        const funcs = try a.alloc(u32, self.mod.funcs.len + refs.len);
+        @memcpy(funcs[0..self.mod.funcs.len], self.mod.funcs);
+        const codes = try a.alloc(wasm.module.Code, funcs.len);
+        for (refs, self.mod.funcs.len..) |f, k| {
+            const ty = types.items[f];
+            if (ty >= self.mod.types_.len) return self.fail(error.Invalid, "unknown type for import {d}", .{f});
+            const n = self.mod.types_[ty].params.len;
+            const body = try a.alloc(Instruction, n + 1);
+            for (body[0..n], 0..) |*arg, i| arg.* = .{ .local_get = @intCast(i) };
+            body[n] = .{ .return_call = f };
+            wrappers[f] = @intCast(types.items.len + k);
+            funcs[k] = ty;
+            codes[k] = .{ .locals = &.{}, .body = body };
         }
-        if (elements) |updated| {
-            self.mod.elements = updated;
-            self.mod.funcs = try std.mem.concat(a, u32, &.{ self.mod.funcs, funcs.items });
-            self.mod.codes = try std.mem.concat(a, wasm.module.Code, &.{ self.mod.codes, codes.items });
+        const Remap = struct {
+            fn replace(map: []?u32, ins: Instruction, out: *std.ArrayList(Instruction), alloc: std.mem.Allocator) error{OutOfMemory}!void {
+                const op = if (ins == .ref_func and ins.ref_func < map.len)
+                    Instruction{ .ref_func = map[ins.ref_func] orelse ins.ref_func }
+                else
+                    ins;
+                try out.append(alloc, op);
+            }
+        };
+        for (codes[0..self.mod.codes.len], self.mod.codes) |*dst, code| {
+            dst.* = .{ .locals = code.locals, .body = try wasm.instruction.rewrite(a, code.body, wrappers, Remap.replace) };
         }
+        const globals = try a.dupe(wasm.module.Global, self.mod.globals);
+        for (globals) |*g| g.init = try wasm.instruction.rewrite(a, g.init, wrappers, Remap.replace);
+        const elems = try a.dupe(wasm.module.Element, self.mod.elements);
+        for (elems) |*e| e.init = try wasm.instruction.rewrite(a, e.init, wrappers, Remap.replace);
+        self.mod.globals = globals;
+        self.mod.elements = elems;
+        self.mod.funcs = funcs;
+        self.mod.codes = codes;
     }
 
     fn collectFunctions(self: *Translator) Error!void {
@@ -623,35 +650,11 @@ pub const Translator = struct {
     }
 
     fn collectTable(self: *Translator) Error!void {
-        const a = self.arena();
-        var size: u32 = if (self.mod.tables.len != 0) self.mod.tables[0].limits.min else 0;
-        for (self.mod.imports) |imp| if (imp.desc == .table) {
-            size = imp.desc.table.limits.min;
-        };
-        var list: std.ArrayList(u32) = .empty;
-        var slots: std.ArrayList(?u32) = .empty;
-        try slots.appendNTimes(a, null, size);
-        for (self.mod.elements) |e| {
-            if (!e.active) continue;
-            const off_i = wasm.const_eval.evalConstI32(self.mod, e.offset) catch
-                return self.fail(error.Unsupported, "element segment offset is not a constant", .{});
-            const off: u32 = @bitCast(off_i);
-            if (off + e.init.len > slots.items.len) try slots.appendNTimes(a, null, off + e.init.len - slots.items.len);
-            for (e.init, 0..) |f, k| {
-                if (f >= self.funcs.len) return self.fail(error.Invalid, "element segment names function {d}, which does not exist", .{f});
-                slots.items[off + k] = f;
-            }
+        try tables.collect(self);
+        self.table_funcs = try callgraph.referencedFunctions(self.arena(), self.mod, self.funcs.len);
+        for (self.table_funcs) |fi| {
+            self.funcs[fi].in_table = true;
         }
-        // Active segments initialize in order. An overwritten element can
-        // no longer be an indirect target.
-        for (slots.items) |slot| {
-            const f = slot orelse continue;
-            if (self.funcs[f].in_table) continue;
-            self.funcs[f].in_table = true;
-            try list.append(a, f);
-        }
-        self.table = slots.items;
-        self.table_funcs = list.items;
     }
 
     fn findExportedFunc(self: *const Translator, export_name: []const u8) ?u32 {
@@ -730,18 +733,14 @@ pub const Translator = struct {
         }
     }
 
-    /// Canonicalize the signatures of reachable indirect sites once. If
-    /// every site expects the same type, incompatible slots can point at
-    /// the trap directly. Otherwise each trampoline checks the caller's
-    /// type before reading its arguments. Storage stays linear in table
-    /// size even for very sparse tables with many distinct signatures.
+    /// Use the call graph's structural signature IDs for dispatch and
+    /// record which callers must forward their continuation.
     fn planCallTargets(self: *Translator) Error!void {
         const a = self.arena();
-        self.dispatch_ids = try a.alloc(?u32, self.mod.types_.len);
-        @memset(self.dispatch_ids, null);
-        const used = try a.alloc(bool, self.mod.types_.len);
+        const used = try a.alloc(bool, self.cg.sig_scc.len);
         @memset(used, false);
         const Sites = struct {
+            canonical: []const u32,
             types: []bool,
             funcs: []Func,
             caller: *Func,
@@ -749,7 +748,7 @@ pub const Translator = struct {
             fn visit(s: @This(), ins: wasm.Instruction) void {
                 switch (ins) {
                     .call_indirect, .return_call_indirect => |ty| {
-                        if (ty < s.types.len) s.types[ty] = true;
+                        if (ty.type_index < s.canonical.len) s.types[s.canonical[ty.type_index]] = true;
                         if (ins == .return_call_indirect) s.caller.forwards_ra = true;
                     },
                     .return_call => |i| if (i < s.funcs.len and &s.funcs[i] != s.caller and s.funcs[i].import == null) {
@@ -761,27 +760,13 @@ pub const Translator = struct {
             }
         };
         for (self.mod.codes, self.funcs[self.num_imported_funcs..]) |code, *f| if (f.reachable) {
-            wasm.instruction.forEach(code.body, Sites{ .types = used, .funcs = self.funcs, .caller = f }, Sites.visit);
+            wasm.instruction.forEach(code.body, Sites{ .canonical = self.cg.canonical_type, .types = used, .funcs = self.funcs, .caller = f }, Sites.visit);
         };
-        var canonical: std.ArrayList(u32) = .empty;
-        for (used, 0..) |seen, i| if (seen) {
-            const id = for (canonical.items) |k| {
-                if (callgraph.sameFuncType(self.mod.types_[k], self.mod.types_[i])) break k;
-            } else new: {
-                try canonical.append(a, @intCast(i));
-                break :new @as(u32, @intCast(i));
-            };
-            self.dispatch_ids[i] = id;
+        if (std.mem.indexOfScalar(bool, used, true) == null) return;
+        self.dispatch_expected = try self.a.declare(.{ .name = "__ind_type", .type_name = "SystemInt32", .init = .{ .int32 = 0 } });
+        for (used, 0..) |needed, sig| if (needed) {
+            for (self.cg.sigFuncs(@intCast(sig))) |fi| self.funcs[fi].dispatch_id = @intCast(sig);
         };
-        for (self.table_funcs) |index| {
-            const f = &self.funcs[index];
-            for (canonical.items) |k| if (callgraph.sameFuncType(f.ty, self.mod.types_[k])) {
-                f.dispatch_id = k;
-                break;
-            };
-        }
-        if (canonical.items.len > 1)
-            self.dispatch_expected = try self.a.declare(.{ .name = "__ind_type", .type_name = "SystemInt32", .init = .{ .int32 = 0 } });
     }
 
     fn planFunctions(self: *Translator) Error!void {
@@ -841,7 +826,8 @@ pub const Translator = struct {
             .i32 => .{ .int32 = 0 },
             .f32 => .{ .single = 0 },
             // Int64 and Double accept no literal; null gives default(T).
-            .i64, .f64 => .null_,
+            .i64, .f64, .externref => .null_,
+            .funcref => .{ .uint32 = 0 },
         };
     }
 
@@ -1156,6 +1142,10 @@ pub const Translator = struct {
         var v: udon.asm_.Var = .{ .name = "", .type_name = udonType(ty), .init = zeroInit(ty) };
         var pooled = false;
         switch (ty) {
+            .funcref, .externref => {
+                std.debug.assert(bits == 0);
+                v.name = try self.name("__null_{t}", .{ty});
+            },
             .i32 => {
                 const x: i32 = @bitCast(@as(u32, @truncate(bits)));
                 v.name = if (x < 0) try self.name("__c_i32_n{d}", .{-@as(i64, x)}) else try self.name("__c_i32_{d}", .{x});
@@ -1207,6 +1197,7 @@ pub const Translator = struct {
         return switch (ty) {
             .i32, .f32 => 4,
             .i64, .f64 => 8,
+            .funcref, .externref => unreachable,
         };
     }
 
@@ -1318,8 +1309,16 @@ pub const Translator = struct {
         return self.once(&self.halt_rac, .{ .name = "__ra_halt", .type_name = "SystemUInt32", .init = .{ .address = halt } });
     }
 
-    pub fn tableSym(self: *Translator) Error!Sym {
-        return self.once(&self.table_sym, .{ .name = "__table", .type_name = "SystemUInt32Array" });
+    pub fn funcRef(self: *Translator, index: u32) Error!Sym {
+        if (index >= self.funcs.len or !self.funcs[index].in_table)
+            return self.fail(error.Invalid, "invalid ref.func index {d}", .{index});
+        const f = &self.funcs[index];
+        if (f.ref_sym == null) f.ref_sym = try self.a.declare(.{
+            .name = try self.name("__ref_{d}", .{index}),
+            .type_name = "SystemUInt32",
+            .init = .{ .address = f.trampoline },
+        });
+        return f.ref_sym.?;
     }
 
     /// A `uint[]` holding the addresses of `labels`, filled at startup.
@@ -1348,6 +1347,7 @@ pub const Translator = struct {
                 .i64 => "SystemInt64Array",
                 .f32 => "SystemSingleArray",
                 .f64 => "SystemDoubleArray",
+                .funcref, .externref => unreachable,
             },
         });
         return slot.*.?;
@@ -1390,7 +1390,7 @@ pub const Translator = struct {
         return slot.*.?;
     }
 
-    fn rtVar(self: *Translator, type_name: []const u8) Error!Sym {
+    pub fn rtVar(self: *Translator, type_name: []const u8) Error!Sym {
         self.rt_count += 1;
         return self.a.declare(.{ .name = try self.name("__rt_{d}", .{self.rt_count}), .type_name = type_name, .init = zeroOf(type_name) });
     }
@@ -1425,17 +1425,19 @@ pub const Translator = struct {
     /// Entry points for indirect calls: move the shared argument slots into
     /// the function's own parameters and fall into its body.
     fn emitTrampolines(self: *Translator) Error!void {
-        if (self.table_sym == null) return;
         const ok = if (self.dispatch_expected != null) try self.a.declare(.{ .name = "__ind_type_ok", .type_name = "SystemBoolean" }) else null;
         for (self.table_funcs) |fi| {
             const f = &self.funcs[fi];
-            if (!f.reachable or f.dispatch_id == null) continue;
-            f.trampoline = try self.a.newLabel();
             self.a.bind(f.trampoline);
+            if (!f.reachable or f.dispatch_id == null) {
+                try self.a.jump(try self.trapLabel());
+                continue;
+            }
             if (self.dispatch_expected) |expected| {
                 try self.a.call("SystemInt32.__op_Equality__SystemInt32_SystemInt32__SystemBoolean", &.{ expected, try self.constI32(@intCast(f.dispatch_id.?)), ok.? });
                 try self.a.jumpIfFalse(ok.?, try self.trapLabel());
             }
+            std.debug.assert(f.import == null);
             for (f.ty.params, 0..) |ty, k| try self.a.copy(try self.indArg(@intCast(k), ty), f.locals[k]);
             try self.a.copy(try self.indRa(), f.ra);
             try self.a.functionJump(.jump, f.entry);
@@ -1490,9 +1492,6 @@ pub const Translator = struct {
                 _ = try self.poolOffset(1, 0);
             } else _ = try self.storeArray(symbolFieldType(sf));
         }
-        // `true` cannot be written as a literal; compute it.
-        try a.call("SystemInt32.__op_Equality__SystemInt32_SystemInt32__SystemBoolean", &.{ c0, c0, inited });
-
         const from_b64 = "SystemConvert.__FromBase64String__SystemString__SystemByteArray";
 
         if (self.mem) |mem| {
@@ -1531,7 +1530,7 @@ pub const Translator = struct {
             const src = try a.declare(.{ .name = "__kpool_b64", .type_name = "SystemString", .init = .{ .string = text } });
             try a.call(from_b64, &.{ src, pool });
             for (self.pooled.items) |k| try a.call(if (k.unsigned) "SystemBitConverter.__ToUInt64__SystemByteArray_SystemInt32__SystemUInt64" else switch (k.ty) {
-                .i32 => unreachable,
+                .i32, .externref, .funcref => unreachable,
                 .i64 => "SystemBitConverter.__ToInt64__SystemByteArray_SystemInt32__SystemInt64",
                 .f32 => "SystemBitConverter.__ToSingle__SystemByteArray_SystemInt32__SystemSingle",
                 .f64 => "SystemBitConverter.__ToDouble__SystemByteArray_SystemInt32__SystemDouble",
@@ -1554,19 +1553,6 @@ pub const Translator = struct {
         if (self.utf8) |s| try a.call("SystemTextEncoding.__get_UTF8__SystemTextEncoding", &.{s});
         if (self.bool_true) |s| try a.call("SystemInt32.__op_Equality__SystemInt32_SystemInt32__SystemBoolean", &.{ c0, c0, s });
 
-        if (self.table_sym) |tbl| {
-            const labels = try self.arena().alloc(Label, self.table.len);
-            for (labels, self.table) |*l, slot| {
-                const f = if (slot) |fi| &self.funcs[fi] else null;
-                l.* = if (f != null and f.?.reachable and f.?.dispatch_id != null) f.?.trampoline else try self.trapLabel();
-            }
-            const src = try a.declare(.{ .name = "__table_b64", .type_name = "SystemString", .init = .{ .address_table = labels } });
-            const raw = try a.declare(.{ .name = "__table_bytes", .type_name = "SystemByteArray" });
-            try a.call(from_b64, &.{ src, raw });
-            try a.call("SystemUInt32Array.__ctor__SystemInt32__SystemUInt32Array", &.{ try self.constI32(@intCast(labels.len)), tbl });
-            try a.call(block_copy, &.{ raw, c0, tbl, c0, try self.constI32(@intCast(labels.len * 4)) });
-        }
-
         if (self.jump_tables.items.len != 0) {
             // One string holds every table's addresses; each table is cut
             // out of the decoded bytes.
@@ -1584,11 +1570,15 @@ pub const Translator = struct {
         }
 
         for (global_inits) |copy| try a.copy(copy.src, copy.dst);
+        try tables.initialize(self);
         if (self.frame_columns.items.len != 0) {
             const depth: u32 = if (self.meta) |m| m.options.call_stack_size orelse 1024 else 1024;
             try @import("frames.zig").initialize(self, try self.constI32(@intCast(depth)));
         }
 
+        // Publish the instance after segment bounds checks, and before
+        // the start function can enter an event through a host call.
+        try a.call("SystemInt32.__op_Equality__SystemInt32_SystemInt32__SystemBoolean", &.{ c0, c0, inited });
         if (self.mod.start) |s| {
             const f = &self.funcs[s];
             if (f.import != null or f.ty.params.len != 0) return self.fail(error.Unsupported, "the start function must be a defined function without parameters", .{});
@@ -1634,11 +1624,15 @@ pub const Translator = struct {
             const dst = self.globals[n_imp + def];
             if (g.init.len != 1) return self.fail(error.Unsupported, "global {d} has a non-constant initializer", .{def});
             const src: ?Sym = switch (g.init[0]) {
+                .ref_null, .ref_func => try tables.refValue(self, g.ty.valtype, g.init[0]),
                 .i32_const => null,
                 .f32_const => |x| if (exactSingle(x)) null else try self.constSym(.f32, @as(u32, @bitCast(x))),
                 .i64_const => |x| if (x == 0) null else try self.constSym(.i64, @bitCast(x)),
                 .f64_const => |x| if (@as(u64, @bitCast(x)) == 0) null else try self.constSym(.f64, @bitCast(x)),
-                .global_get => |gi| if (gi < self.globals.len) self.globals[gi].sym else return self.fail(error.Invalid, "global initializer reads global {d}, which does not exist", .{gi}),
+                .global_get => |gi| if (gi < n_imp + def and self.globals[gi].ty == dst.ty)
+                    self.globals[gi].sym
+                else
+                    return self.fail(error.Invalid, "global {d} initializer requires an earlier global of type {t}", .{ n_imp + def, dst.ty }),
                 else => return self.fail(error.Unsupported, "global {d} has a non-constant initializer", .{def}),
             };
             if (src) |s| try copies.append(self.arena(), .{ .src = s, .dst = dst.sym });
@@ -1652,14 +1646,17 @@ pub const Translator = struct {
         return enc.encode(buf, bytes);
     }
 
+    fn emitTrap(self: *Translator) Error!void {
+        self.a.bind(self.trap_label.?);
+        const msg = try self.a.declare(.{ .name = "__trap_msg", .type_name = "SystemString", .init = .{ .string = "wasdon: WebAssembly trap (unreachable executed or invalid function reference)" } });
+        try self.a.call("UnityEngineDebug.__LogError__SystemObject__SystemVoid", &.{msg});
+        try self.a.jump(halt);
+    }
+
     fn emitRuntime(self: *Translator) Error!void {
         const a = &self.a;
-        if (self.trap_label) |l| {
-            a.bind(l);
-            const msg = try a.declare(.{ .name = "__trap_msg", .type_name = "SystemString", .init = .{ .string = "wasdon: WebAssembly trap (unreachable executed or invalid function reference)" } });
-            try a.call("UnityEngineDebug.__LogError__SystemObject__SystemVoid", &.{msg});
-            try a.jump(halt);
-        }
+        try tables.emitRoutines(self);
+        if (self.trap_label) |trap| if (!a.isBound(trap)) try self.emitTrap();
         const add = "SystemInt32.__op_Addition__SystemInt32_SystemInt32__SystemInt32";
         const sub = "SystemInt32.__op_Subtraction__SystemInt32_SystemInt32__SystemInt32";
         const shl = "SystemInt32.__op_LeftShift__SystemInt32_SystemInt32__SystemInt32";

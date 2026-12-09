@@ -5,6 +5,19 @@ translator versions. The Unity benchmarks below include their measurement
 conditions. Reproduce static sizes and emulator instruction counts with
 `zig build stats` as described in “How the numbers are produced” at the end.
 
+## Reference types and mutable tables
+
+The following fixture scenarios include one-time initialization. The earlier
+measurements use commit `11fd562` and the same Zig 0.16.0 toolchain and node
+catalog. Table initialization now allocates per-table storage, and a dynamic
+call checks its structural signature after loading the trampoline address.
+
+| Example | Heap slots, before → after | Code bytes, before → after | Executed instructions, before → after | Executed externs, before → after |
+|---|---:|---:|---:|---:|
+| `wasm-bench` | 694 → 700 | 77,252 → 77,504 | 36,870 → 36,888 | 6,952 → 6,956 |
+| `image-codec` | 289 → 299 | 23,840 → 24,124 | 1,605,780 → 1,605,810 | 359,163 → 359,170 |
+| `wasi-hello` | 1,548 → 1,552 | 260,872 → 261,500 | 41,403 → 41,421 | 7,537 → 7,541 |
+
 ## Language packs: the conformance Julia kernel
 
 Every language pack must implement the same integer Julia-set kernel

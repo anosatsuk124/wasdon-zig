@@ -107,6 +107,7 @@ fn bitsOf(v: Value) u64 {
 
 fn valueOf(ty: ValType, bits: u64) Value {
     return switch (ty) {
+        .funcref, .externref => unreachable,
         .i32 => .{ .int32 = @bitCast(@as(u32, @truncate(bits))) },
         .i64 => .{ .int64 = @bitCast(bits) },
         .f32 => .{ .single = @bitCast(@as(u32, @truncate(bits))) },
@@ -116,6 +117,7 @@ fn valueOf(ty: ValType, bits: u64) Value {
 
 fn constOf(ty: ValType, bits: u64) I {
     return switch (ty) {
+        .funcref, .externref => unreachable,
         .i32 => .{ .i32_const = @bitCast(@as(u32, @truncate(bits))) },
         .i64 => .{ .i64_const = @bitCast(bits) },
         .f32 => .{ .f32_const = @bitCast(@as(u32, @truncate(bits))) },
@@ -296,6 +298,7 @@ fn grid(ty: ValType) []const u64 {
         const f64_ = bitsList(f64, &f64_values);
     };
     return switch (ty) {
+        .funcref, .externref => unreachable,
         .i32 => &lists.i32_,
         .i64 => &lists.i64_,
         .f32 => &lists.f32_,
@@ -1803,7 +1806,9 @@ fn callModule(a: std.mem.Allocator, fns: []const Fn, table: []const u32, start: 
     };
     if (table.len != 0) {
         mod.tables = try a.dupe(wasm.types.TableType, &.{.{ .elem = .funcref, .limits = .{ .min = @intCast(table.len + 2), .max = null } }});
-        mod.elements = try a.dupe(wasm.module.Element, &.{.{ .table_index = 0, .offset = try a.dupe(I, &.{.{ .i32_const = 1 }}), .init = table }});
+        const refs = try a.alloc(I, table.len);
+        for (refs, table) |*ref, f| ref.* = .{ .ref_func = f };
+        mod.elements = try a.dupe(wasm.module.Element, &.{.{ .table_index = 0, .offset = try a.dupe(I, &.{.{ .i32_const = 1 }}), .init = refs }});
     }
     return mod;
 }
@@ -1954,10 +1959,10 @@ test "mutual tail calls forward the original call site through direct and indire
     const a = arena.allocator();
     for ([_]bool{ false, true }) |indirect| {
         // even -> odd has a constant index, odd -> even a dynamic one.
-        const even_tail: []const I = if (indirect) &.{ .{ .i32_const = 2 }, .{ .return_call_indirect = 1 } } else &.{.{ .return_call = 2 }};
-        const odd_tail: []const I = if (indirect) &.{ .{ .global_get = 3 }, .{ .return_call_indirect = 2 } } else &.{.{ .return_call = 1 }};
+        const even_tail: []const I = if (indirect) &.{ .{ .i32_const = 2 }, .{ .return_call_indirect = .{ .type_index = 1 } } } else &.{.{ .return_call = 2 }};
+        const odd_tail: []const I = if (indirect) &.{ .{ .global_get = 3 }, .{ .return_call_indirect = .{ .type_index = 2 } } } else &.{.{ .return_call = 1 }};
         const subtract: []const I = if (indirect)
-            &.{ .{ .local_get = 0 }, .{ .local_get = 1 }, .{ .i32_const = 3 }, .{ .return_call_indirect = 3 } }
+            &.{ .{ .local_get = 0 }, .{ .local_get = 1 }, .{ .i32_const = 3 }, .{ .return_call_indirect = .{ .type_index = 3 } } }
         else
             &.{ .{ .local_get = 0 }, .{ .local_get = 1 }, .{ .return_call = 4 } };
         const dec = [_]I{ .{ .local_get = 0 }, .{ .i32_const = 1 }, .i32_sub };
@@ -2035,7 +2040,7 @@ test "tail calls to WASI shims and host externs return to the original caller" {
         },
         .funcs = &.{ 0, 1, 1, 0, 1 },
         .tables = &.{.{ .elem = .funcref, .limits = .{ .min = 1, .max = null } }},
-        .elements = &.{.{ .table_index = 0, .offset = &.{.{ .i32_const = 0 }}, .init = &.{1} }},
+        .elements = &.{.{ .table_index = 0, .offset = &.{.{ .i32_const = 0 }}, .init = &.{.{ .ref_func = 1 }} }},
         .codes = &.{
             .{ .locals = &.{}, .body = &.{.{ .return_call = 5 }} },
             .{ .locals = &.{}, .body = &.{ .{ .local_get = 0 }, .{ .return_call = 0 } } },
@@ -2045,7 +2050,7 @@ test "tail calls to WASI shims and host externs return to the original caller" {
                 .{ .i32_const = -91 }, .{ .call = 4 }, .{ .i32_const = -7 },
                 .{ .call = 6 },        .i32_add,       .{ .global_set = 1 },
             } },
-            .{ .locals = &.{}, .body = &.{ .{ .local_get = 0 }, .{ .global_get = 0 }, .{ .return_call_indirect = 1 } } },
+            .{ .locals = &.{}, .body = &.{ .{ .local_get = 0 }, .{ .global_get = 0 }, .{ .return_call_indirect = .{ .type_index = 1 } } } },
         },
         .globals = &.{
             .{ .ty = .{ .valtype = .i32, .mut = .mutable }, .init = &.{.{ .i32_const = -1 }} },
@@ -2081,6 +2086,458 @@ test "multi-value tail returns preserve overlapping return registers on every br
         try testing.expectEqual(Value{ .int32 = 17 }, p.global("__G__g0"));
         try testing.expectEqual(Value{ .int32 = if (branch == 0) 42 else 31 }, p.global("__G__g1"));
     }
+}
+
+fn refTable(ty: wasm.types.RefType, min: u32, max: ?u32) wasm.types.TableType {
+    return .{ .elem = ty, .limits = .{ .min = min, .max = max } };
+}
+
+test "indirect tail call on table one returns a funcref and i32 through a typed block" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pair: []const ValType = &.{ .funcref, .i32 };
+    const returns_pair: FuncType = .{ .params = &.{}, .results = pair };
+    var mod = try callModule(a, &.{
+        .{ .ty = void_type, .locals = &.{.{ .ty = .i32, .count = 1 }}, .body = &.{
+            .{ .i32_const = 0 },                                         .{ .call = 1 },
+            .{ .block = .{ .bt = .{ .type_index = 4 }, .body = &.{} } }, .{ .global_set = 0 },
+            .{ .table_set = 1 },                                         .{ .i32_const = 0 },
+            .{ .call_indirect = .{ .type_index = 3, .table = 1 } },      .{ .global_set = 1 },
+            .{ .i32_const = 1 },
+            .{ .block = .{ .bt = .{ .type_index = 5 }, .body = &.{
+                .drop, .{ .i32_const = 777 }, .{ .ref_func = 3 },
+            } } },
+            .drop,                                                       .{ .local_set = 0 },
+            .{ .local_get = 0 },                                         .{ .global_set = 3 },
+        } },
+        .{ .ty = returns_pair, .body = &.{ .{ .global_get = 2 }, .{ .return_call_indirect = .{ .type_index = 2, .table = 1 } } } },
+        .{ .ty = returns_pair, .body = &.{ .{ .ref_func = 3 }, .{ .i32_const = 42 } } },
+        .{ .ty = .{ .params = &.{}, .results = &.{.i32} }, .body = &.{.{ .i32_const = 17 }} },
+    }, &.{}, null);
+    mod.types_ = try std.mem.concat(a, FuncType, &.{ mod.types_, &.{ .{ .params = pair, .results = pair }, .{ .params = &.{.i32}, .results = &.{ .i32, .funcref } } } });
+    mod.tables = &.{ refTable(.externref, 0, null), refTable(.funcref, 1, null) };
+    mod.elements = &.{.{ .table_index = 1, .offset = &.{.{ .i32_const = 0 }}, .init = &.{.{ .ref_func = 2 }} }};
+    for ([_]translate_.Disable{ .{}, optimizationsOff }) |disable| {
+        var p = try loadWith(mod, null, disable);
+        defer p.deinit();
+        try testing.expect(try p.vm.runEvent("run"));
+        try testing.expectEqual(Value{ .int32 = 42 }, p.global("__G__g0"));
+        try testing.expectEqual(Value{ .int32 = 17 }, p.global("__G__g1"));
+        try testing.expectEqual(Value{ .int32 = 777 }, p.global("__G__g3"));
+    }
+}
+
+test "funcref globals, recursive frames and typed selects preserve the trampoline" {
+    const mod: wasm.Module = .{
+        .types_ = &.{ void_type, .{ .params = &.{ .funcref, .i32 }, .results = &.{.funcref} }, .{ .params = &.{}, .results = &.{.i32} } },
+        .funcs = &.{ 0, 1, 2 },
+        .exports = &.{.{ .name = "run", .desc = .{ .func = 0 } }},
+        .globals = &.{
+            .{ .ty = .{ .valtype = .funcref, .mut = .immutable }, .init = &.{.{ .ref_func = 2 }} },
+            .{ .ty = .{ .valtype = .funcref, .mut = .mutable }, .init = &.{.{ .ref_null = .funcref }} },
+            .{ .ty = .{ .valtype = .i32, .mut = .mutable }, .init = &.{.{ .i32_const = -1 }} },
+        },
+        .tables = &.{refTable(.funcref, 1, 1)},
+        .elements = &.{.{ .mode = .declarative, .init = &.{.{ .ref_func = 2 }} }},
+        .codes = &.{
+            .{ .locals = &.{.{ .ty = .funcref, .count = 1 }}, .body = &.{
+                .{ .local_get = 0 },                                                              .ref_is_null,
+                ifElse(null, &.{ .{ .global_get = 0 }, .{ .local_set = 0 } }, &.{.unreachable_}), .{ .local_get = 0 },
+                .{ .i32_const = 4 },                                                              .{ .call = 1 },
+                .{ .global_set = 1 },                                                             .{ .i32_const = 0 },
+                .{ .global_get = 1 },                                                             .{ .table_set = 0 },
+                .{ .i32_const = 0 },                                                              .{ .call_indirect = .{ .type_index = 2 } },
+                .{ .global_set = 2 },
+            } },
+            .{ .locals = &.{}, .body = &.{
+                .{ .local_get = 1 },
+                ifElse(null, &.{ .{ .ref_null = .funcref }, .{ .local_get = 1 }, .{ .i32_const = 1 }, .i32_sub, .{ .call = 1 }, .drop }, null),
+                .{ .local_get = 0 },
+                .{ .ref_null = .funcref },
+                .{ .local_get = 1 },
+                .{ .select_t = &.{.funcref} },
+            } },
+            .{ .locals = &.{}, .body = &.{ .{ .i32_const = 42 }, .{ .i32_const = 17 }, .{ .global_get = 1 }, .ref_is_null, .i32_eqz, .{ .select_t = &.{.i32} } } },
+        },
+    };
+    var p = try load(mod, unrolled(0));
+    defer p.deinit();
+    for (0..2) |_| {
+        _ = try p.vm.runEvent("run");
+        try testing.expectEqual(Value{ .int32 = 42 }, p.global("__G__g2"));
+        try testing.expectEqual(Value{ .int32 = 0 }, p.global("__frame_depth"));
+    }
+}
+
+test "imported externref table, host object results and passive global.get retain object identity" {
+    const mod: wasm.Module = .{
+        .types_ = &.{ .{ .params = &.{ .externref, .i32 }, .results = &.{.externref} }, void_type },
+        .imports = &.{
+            .{ .module = "env", .name = "SystemObjectArray.__Get__SystemInt32__SystemObject", .desc = .{ .func = 0 } },
+            .{ .module = "env", .name = "input", .desc = .{ .global = .{ .valtype = .externref, .mut = .immutable } } },
+            .{ .module = "env", .name = "refs", .desc = .{ .table = refTable(.externref, 1, 5) } },
+        },
+        .funcs = &.{1},
+        .exports = &.{.{ .name = "run", .desc = .{ .func = 1 } }},
+        .globals = &.{
+            .{ .ty = .{ .valtype = .externref, .mut = .mutable }, .init = &.{.{ .global_get = 0 }} },
+            .{ .ty = .{ .valtype = .externref, .mut = .mutable }, .init = &.{.{ .ref_null = .externref }} },
+        },
+        .elements = &.{.{ .mode = .passive, .ty = .externref, .init = &.{.{ .global_get = 0 }} }},
+        .codes = &.{.{ .locals = &.{.{ .count = 1, .ty = .externref }}, .body = &.{
+            .{ .global_get = 1 },                          .{ .i32_const = 0 }, .{ .call = 0 },       .{ .local_set = 0 },
+            .{ .local_get = 0 },                           .{ .i32_const = 2 }, .{ .table_grow = 0 }, .drop,
+            .{ .i32_const = 1 },                           .{ .table_get = 0 }, .{ .i32_const = 0 },  .{ .table_get = 0 },
+            .{ .local_get = 0 },                           .ref_is_null,        .i32_eqz,             .{ .select_t = &.{.externref} },
+            .{ .global_set = 2 },                          .{ .i32_const = 1 }, .{ .global_get = 2 }, .{ .i32_const = 2 },
+            .{ .table_fill = 0 },                          .{ .i32_const = 2 }, .{ .i32_const = 1 },  .{ .i32_const = 1 },
+            .{ .table_copy = .{ .dst = 0, .src = 0 } },    .{ .i32_const = 1 }, .{ .i32_const = 0 },  .{ .i32_const = 1 },
+            .{ .table_init = .{ .elem = 0, .table = 0 } },
+        } }},
+    };
+    var p = try load(mod, null);
+    defer p.deinit();
+    const input = try p.vm.newArray("SystemObjectArray", 1);
+    const obj = Value{ .object = try p.vm.newObject("UnityEngineGameObject") };
+    input.values[0] = obj;
+    const initial = try p.vm.newArray("SystemObjectArray", 1);
+    _ = p.vm.setVar("__G__imp_input", .{ .array = input });
+    _ = p.vm.setVar("__table_0", .{ .array = initial });
+    _ = try p.vm.runEvent("run");
+    try testing.expectEqual(obj, p.global("__G__g2"));
+    const refs = p.global("__table_0").array.values;
+    try testing.expectEqual(@as(usize, 3), refs.len);
+    try testing.expectEqual(Value.null_, refs[0]);
+    try testing.expectEqual(Value{ .array = input }, refs[1]);
+    try testing.expectEqual(obj, refs[2]);
+}
+
+test "mutations of table one, overlap in both directions and cross-table dispatch" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var mod = try callModule(arena.allocator(), &.{
+        .{
+            .ty = void_type,
+            .body = &.{
+                // Start with A B C _, then copy A B C one slot to the right.
+                .{ .i32_const = 1 },                        .{ .i32_const = 0 },                                    .{ .i32_const = 3 },                                    .{ .table_copy = .{ .dst = 1, .src = 1 } },
+                .{ .i32_const = 3 },                        .{ .call_indirect = .{ .type_index = 1, .table = 1 } }, .{ .global_set = 0 },
+                // Copy back to the left. Table one is now A B C C.
+                                                  .{ .i32_const = 0 },
+                .{ .i32_const = 1 },                        .{ .i32_const = 3 },                                    .{ .table_copy = .{ .dst = 1, .src = 1 } },             .{ .i32_const = 0 },
+                .{ .i32_const = 0 },                        .{ .i32_const = 3 },                                    .{ .table_copy = .{ .dst = 0, .src = 1 } },             .{ .i32_const = 0 },
+                .{ .call_indirect = .{ .type_index = 1 } }, .{ .global_set = 1 },                                   .{ .i32_const = 1 },                                    .{ .call_indirect = .{ .type_index = 1 } },
+                .{ .global_set = 2 },
+                // Change a constant-index target twice, then call it.
+                                      .{ .i32_const = 0 },                                    .{ .ref_func = 3 },                                     .{ .i32_const = 3 },
+                .{ .table_fill = 1 },                       .{ .i32_const = 0 },                                    .{ .i32_const = 1 },                                    .{ .table_get = 0 },
+                .{ .table_set = 1 },                        .{ .i32_const = 0 },                                    .{ .call_indirect = .{ .type_index = 1, .table = 1 } }, .{ .global_set = 3 },
+            },
+        },
+        .{ .ty = .{ .params = &.{}, .results = &.{.i32} }, .body = &.{.{ .i32_const = 10 }} },
+        .{ .ty = .{ .params = &.{}, .results = &.{.i32} }, .body = &.{.{ .i32_const = 20 }} },
+        .{ .ty = .{ .params = &.{}, .results = &.{.i32} }, .body = &.{.{ .i32_const = 30 }} },
+    }, &.{}, null);
+    mod.tables = &.{ refTable(.funcref, 3, null), refTable(.funcref, 4, null), refTable(.externref, 2, null) };
+    mod.elements = &.{.{ .table_index = 1, .offset = &.{.{ .i32_const = 0 }}, .init = &.{ .{ .ref_func = 1 }, .{ .ref_func = 2 }, .{ .ref_func = 3 } } }};
+    var p = try load(mod, null);
+    defer p.deinit();
+    _ = try p.vm.runEvent("run");
+    try testing.expectEqual(Value{ .int32 = 30 }, p.global("__G__g0"));
+    try testing.expectEqual(Value{ .int32 = 10 }, p.global("__G__g1"));
+    try testing.expectEqual(Value{ .int32 = 20 }, p.global("__G__g2"));
+    try testing.expectEqual(Value{ .int32 = 20 }, p.global("__G__g3"));
+}
+
+test "growing an imported table updates its aliases and respects their limits" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var mod = try callModule(arena.allocator(), &.{.{ .ty = void_type, .body = &.{
+        .{ .ref_null = .externref }, .{ .i32_const = 1 },  .{ .table_grow = 0 },        .{ .global_set = 0 },
+        .{ .table_size = 1 },        .{ .global_set = 1 }, .{ .ref_null = .externref }, .{ .i32_const = 1 },
+        .{ .table_grow = 0 },        .{ .global_set = 2 }, .{ .table_size = 2 },        .{ .global_set = 3 },
+    } }}, &.{}, null);
+    mod.imports = &.{
+        .{ .module = "env", .name = "a", .desc = .{ .table = refTable(.externref, 1, 3) } },
+        .{ .module = "env", .name = "b", .desc = .{ .table = refTable(.externref, 1, 2) } },
+        .{ .module = "env", .name = "c", .desc = .{ .table = refTable(.externref, 1, 1) } },
+    };
+    var p = try load(mod, null);
+    defer p.deinit();
+    const shared = Value{ .array = try p.vm.newArray("SystemObjectArray", 1) };
+    _ = p.vm.setVar("__table_0", shared);
+    _ = p.vm.setVar("__table_1", shared);
+    _ = try p.vm.runEvent("run");
+    try testing.expectEqual(Value{ .int32 = 1 }, p.global("__G__g0"));
+    try testing.expectEqual(Value{ .int32 = 2 }, p.global("__G__g1"));
+    try testing.expectEqual(Value{ .int32 = -1 }, p.global("__G__g2"));
+    try testing.expectEqual(Value{ .int32 = 1 }, p.global("__G__g3"));
+    try testing.expectEqual(p.global("__table_0"), p.global("__table_1"));
+}
+
+test "table.grow returns the old size, initializes the suffix and rejects unsigned overflow" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var mod = try callModule(arena.allocator(), &.{
+        .{ .ty = void_type, .body = &.{
+            .{ .table_size = 0 }, .{ .ref_func = 1 },                         .{ .i32_const = 2 },       .{ .table_grow = 0 },      .i32_add,             .{ .global_set = 0 },
+            .{ .i32_const = 2 },  .{ .call_indirect = .{ .type_index = 1 } }, .{ .global_set = 1 },      .{ .ref_null = .funcref }, .{ .i32_const = 1 },  .{ .table_grow = 0 },
+            .drop,                .{ .i32_const = 3 },                        .{ .table_get = 0 },       .ref_is_null,              .{ .global_set = 2 }, .{ .ref_func = 1 },
+            .{ .i32_const = 1 },  .{ .table_grow = 0 },                       .{ .ref_null = .funcref }, .{ .i32_const = -1 },      .{ .table_grow = 0 }, .i32_add,
+            .{ .global_set = 3 },
+        } },
+        .{ .ty = .{ .params = &.{}, .results = &.{.i32} }, .body = &.{.{ .i32_const = 88 }} },
+    }, &.{}, null);
+    mod.tables = &.{refTable(.funcref, 1, 4)};
+    var p = try load(mod, null);
+    defer p.deinit();
+    _ = try p.vm.runEvent("run");
+    try testing.expectEqual(Value{ .int32 = 2 }, p.global("__G__g0"));
+    try testing.expectEqual(Value{ .int32 = 88 }, p.global("__G__g1"));
+    try testing.expectEqual(Value{ .int32 = 1 }, p.global("__G__g2"));
+    try testing.expectEqual(Value{ .int32 = -2 }, p.global("__G__g3"));
+    try testing.expectEqual(Value{ .int32 = 4 }, p.global("__table_0_size"));
+}
+
+test "binary reference operations initialize a passive segment then drop it" {
+    // Types () -> i32 and () -> (). Function 0 returns 37. Function 1
+    // runs the encoded sequence against table 1 and records its progress.
+    const body = "\x00" ++
+        "\x41\x00\x41\x00\x41\x01\xfc\x0c\x00\x01" ++ // table.init 0 1
+        "\x41\x00\x11\x00\x01\x24\x00" ++ // call_indirect (type 0) (table 1)
+        "\xfc\x0d\x00\xfc\x0d\x00" ++ // dropping twice is idempotent
+        "\x41\x01\x41\x00\x41\x00\xfc\x0c\x00\x01" ++ // empty source, end of destination
+        "\x02\x70\xd0\x70\xd2\x00\x41\x00\x1c\x01\x70\x0b" ++ // block and select funcref
+        "\xd1\x45\x24\x01" ++ // non-null -> progress = 1
+        "\x41\x00\x41\x00\x41\x01\xfc\x0c\x00\x01\x0b"; // trapped read after drop
+    const binary = "\x00asm\x01\x00\x00\x00" ++
+        "\x01\x08\x02\x60\x00\x01\x7f\x60\x00\x00" ++
+        "\x03\x03\x02\x00\x01" ++
+        "\x04\x07\x02\x6f\x00\x00\x70\x00\x01" ++
+        "\x06\x0b\x02\x7f\x01\x41\x00\x0b\x7f\x01\x41\x00\x0b" ++
+        "\x07\x07\x01\x03run\x00\x01" ++
+        "\x09\x0b\x02\x05\x70\x01\xd2\x00\x0b\x03\x00\x01\x00" ++
+        "\x0a" ++ [_]u8{7 + body.len} ++ "\x02\x04\x00\x41\x25\x0b" ++ [_]u8{body.len} ++ body;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const mod = try wasm.parseModule(arena.allocator(), binary);
+    var p = try load(mod, null);
+    defer p.deinit();
+    try testing.expectError(error.UdonFault, p.vm.runEvent("run"));
+    try testing.expectEqual(Value{ .int32 = 37 }, p.global("__G__g0"));
+    try testing.expectEqual(Value{ .int32 = 1 }, p.global("__G__g1"));
+}
+
+test "null and wrong-signature funcrefs trap after dynamic insertion" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_]I{ .{ .ref_null = .funcref }, .{ .ref_func = 1 } }, 0..) |ref, i| {
+        var mod = try callModule(arena.allocator(), &.{
+            .{
+                .ty = void_type,
+                .body = &.{
+                    .{ .i32_const = 0 },  ref,                                        .{ .table_set = 0 },
+                    .{ .i32_const = 0 },  .{ .table_get = 0 },                        .ref_is_null,
+                    .{ .global_set = 0 }, .{ .i32_const = 0 },                        .{ .call_indirect = .{ .type_index = 0 } },
+                    .{ .i32_const = 42 }, .{ .global_set = 1 },
+                    // Makes the second signature reachable to the dispatch planner.
+                                          .{ .i32_const = 1 },
+                    .{ .i32_const = 0 },  .{ .call_indirect = .{ .type_index = 1 } }, .drop,
+                },
+            },
+            .{ .ty = i_i, .body = &.{.{ .local_get = 0 }} },
+        }, &.{}, null);
+        mod.tables = &.{refTable(.funcref, 1, null)};
+        mod.elements = &.{.{ .mode = .declarative, .init = &.{.{ .ref_func = 1 }} }};
+        var p = try load(mod, null);
+        defer p.deinit();
+        _ = try p.vm.runEvent("run");
+        try testing.expectEqual(Value{ .int32 = @intFromBool(i == 0) }, p.global("__G__g0"));
+        try testing.expectEqual(Value{ .int32 = 0 }, p.global("__G__g1"));
+        try testing.expectEqual(udon.vm.LogLevel.err, p.vm.logs.items[0].level);
+    }
+}
+
+test "indirect host calls preserve externrefs across recursive calls" {
+    const ref_i_ref: FuncType = .{ .params = &.{ .externref, .i32 }, .results = &.{.externref} };
+    const mod: wasm.Module = .{
+        .types_ = &.{ ref_i_ref, void_type },
+        .imports = &.{
+            .{ .name = "SystemObjectArray.__Get__SystemInt32__SystemObject", .module = "env", .desc = .{ .func = 0 } },
+            .{ .name = "objects", .module = "env", .desc = .{ .global = .{ .valtype = .externref, .mut = .immutable } } },
+        },
+        .funcs = &.{ 1, 0 },
+        .exports = &.{.{ .name = "run", .desc = .{ .func = 1 } }},
+        .tables = &.{refTable(.funcref, 1, null)},
+        .globals = &.{.{ .ty = .{ .valtype = .externref, .mut = .mutable }, .init = &.{.{ .ref_null = .externref }} }},
+        .elements = &.{.{ .mode = .declarative, .init = &.{.{ .ref_func = 0 }} }},
+        .codes = &.{
+            .{ .locals = &.{}, .body = &.{
+                .{ .i32_const = 0 },                        .{ .ref_func = 0 },  .{ .table_set = 0 },
+                .{ .global_get = 0 },                       .{ .i32_const = 0 }, .{ .i32_const = 0 },
+                .{ .call_indirect = .{ .type_index = 0 } }, .{ .i32_const = 3 }, .{ .call = 2 },
+                .{ .global_set = 1 },
+            } },
+            .{ .locals = &.{}, .body = &.{
+                .{ .local_get = 1 },
+                ifElse(null, &.{ .{ .ref_null = .externref }, .{ .local_get = 1 }, .{ .i32_const = 1 }, .i32_sub, .{ .call = 2 }, .drop }, null),
+                .{ .local_get = 0 },
+            } },
+        },
+    };
+    var p = try load(mod, unrolled(0));
+    defer p.deinit();
+    const arr = try p.vm.newArray("SystemObjectArray", 1);
+    arr.values[0] = .{ .object = try p.vm.newObject("UnityEngineTransform") };
+    _ = p.vm.setVar("__G__imp_objects", .{ .array = arr });
+    _ = try p.vm.runEvent("run");
+    try testing.expectEqual(arr.values[0], p.global("__G__g1"));
+    try testing.expectEqual(Value{ .int32 = 0 }, p.global("__frame_depth"));
+}
+
+test "each table mutation blocks constant-index devirtualization for its destination" {
+    const zero: I = .{ .i32_const = 0 };
+    const one: I = .{ .i32_const = 1 };
+    const replacement: I = .{ .ref_func = 2 };
+    const changes = [_][]const I{
+        &.{ zero, replacement, .{ .table_set = 0 } },
+        &.{ zero, replacement, one, .{ .table_fill = 0 } },
+        &.{ zero, one, one, .{ .table_copy = .{ .dst = 0, .src = 0 } } },
+        &.{ zero, zero, one, .{ .table_init = .{ .table = 0, .elem = 1 } } },
+        &.{ replacement, zero, .{ .table_grow = 0 }, .drop },
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (changes, 0..) |change, k| {
+        var code: std.ArrayList(I) = .empty;
+        // A write in a nested body must also disqualify the outer call.
+        try code.appendSlice(a, &.{ one, ifElse(null, change, null), zero, .{ .call_indirect = .{ .type_index = 1 } }, .{ .global_set = 0 } });
+        const result: FuncType = .{ .params = &.{}, .results = &.{.i32} };
+        var mod = try callModule(a, &.{
+            .{ .ty = void_type, .body = code.items },
+            .{ .ty = result, .body = &.{one} },
+            .{ .ty = result, .body = &.{.{ .i32_const = 2 }} },
+        }, &.{}, null);
+        mod.tables = &.{refTable(.funcref, 2, 3)};
+        mod.elements = &.{
+            .{ .offset = &.{zero}, .init = &.{ .{ .ref_func = 1 }, replacement } },
+            .{ .mode = .passive, .init = &.{replacement} },
+        };
+        var p = try load(mod, null);
+        defer p.deinit();
+        _ = try p.vm.runEvent("run");
+        try testing.expectEqual(Value{ .int32 = if (k + 1 == changes.len) 1 else 2 }, p.global("__G__g0"));
+        const rewritten = try @import("callgraph.zig").directTableCalls(a, mod, 0);
+        try testing.expectEqual(I.call_indirect, std.meta.activeTag(rewritten[0].body[3]));
+    }
+}
+
+fn tableLookups(vm: *Vm) !u64 {
+    for (try vm.profile()) |ext| if (std.mem.eql(u8, ext.text, "SystemUInt32Array.__Get__SystemInt32__SystemUInt32")) return ext.count;
+    return 0;
+}
+
+test "linking remaps ref.func in globals, segments and bodies with imported table offsets" {
+    const mod: wasm.Module = .{
+        .types_ = &.{ .{ .params = &.{}, .results = &.{.i32} }, i_i, void_type },
+        .imports = &.{
+            .{ .module = "env", .name = "answer", .desc = .{ .func = 0 } },
+            .{ .module = "env", .name = "SystemMath.__Abs__SystemInt32__SystemInt32", .desc = .{ .func = 1 } },
+            .{ .module = "env", .name = "offset", .desc = .{ .global = .{ .valtype = .i32, .mut = .immutable } } },
+        },
+        .funcs = &.{2},
+        .globals = &.{
+            .{ .ty = .{ .valtype = .funcref, .mut = .immutable }, .init = &.{.{ .ref_func = 0 }} },
+            .{ .ty = .{ .valtype = .i32, .mut = .mutable }, .init = &.{.{ .i32_const = -1 }} },
+        },
+        .tables = &.{refTable(.funcref, 3, null)},
+        .elements = &.{
+            .{ .offset = &.{.{ .global_get = 0 }}, .init = &.{.{ .ref_func = 0 }} },
+            .{ .mode = .passive, .init = &.{.{ .global_get = 1 }} },
+        },
+        .exports = &.{.{ .name = "run", .desc = .{ .func = 2 } }},
+        .codes = &.{.{ .locals = &.{}, .body = &.{
+            .{ .i32_const = 0 },                           .{ .ref_func = 0 },                         .{ .table_set = 0 },
+            .{ .i32_const = 2 },                           .{ .i32_const = 0 },                        .{ .i32_const = 1 },
+            .{ .table_init = .{ .elem = 1, .table = 0 } }, .{ .i32_const = 0 },                        .{ .call_indirect = .{ .type_index = 0 } },
+            .{ .i32_const = 1 },                           .{ .call_indirect = .{ .type_index = 0 } }, .i32_add,
+            .{ .i32_const = 2 },                           .{ .call_indirect = .{ .type_index = 0 } }, .i32_add,
+            .{ .global_set = 2 },
+        } }},
+    };
+    var p = try load(mod, .{ .version = 1, .imports = &.{.{ .pattern = "env.answer", .returns = 27 }} });
+    defer p.deinit();
+    _ = p.vm.setVar("__G__imp_offset", .{ .int32 = 1 });
+    _ = try p.vm.runEvent("run");
+    try testing.expectEqual(Value{ .int32 = 81 }, p.global("__G__g2"));
+}
+
+test "out-of-bounds table operations trap before modifying a destination" {
+    const zero: I = .{ .i32_const = 0 };
+    const one: I = .{ .i32_const = 1 };
+    const two: I = .{ .i32_const = 2 };
+    const neg: I = .{ .i32_const = -1 };
+    const nullref: I = .{ .ref_null = .funcref };
+    const copy: I = .{ .table_copy = .{ .src = 0, .dst = 0 } };
+    const init: I = .{ .table_init = .{ .elem = 0, .table = 0 } };
+    const cases = [_][]const I{
+        &.{ neg, .{ .table_get = 0 }, .drop },
+        &.{ one, nullref, .{ .table_set = 0 } },
+        &.{ zero, nullref, two, .{ .table_fill = 0 } },
+        &.{ neg, nullref, two, .{ .table_fill = 0 } },
+        &.{ zero, nullref, neg, .{ .table_fill = 0 } },
+        &.{ two, nullref, zero, .{ .table_fill = 0 } },
+        &.{ one, zero, one, copy },
+        &.{ zero, one, one, copy },
+        &.{ neg, one, zero, copy },
+        &.{ zero, zero, neg, copy },
+        // An active segment was dropped by instantiation. Even when n=0
+        // its source offset must be within its current length.
+        &.{ zero, one, zero, init },
+        &.{ zero, zero, one, init },
+        &.{ zero, zero, one, .{ .table_init = .{ .elem = 1, .table = 0 } } },
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for (cases) |ops| {
+        var code: std.ArrayList(I) = .empty;
+        try code.appendSlice(arena.allocator(), ops);
+        try code.appendSlice(arena.allocator(), &.{ one, .{ .global_set = 0 } });
+        var mod = try callModule(arena.allocator(), &.{
+            .{ .ty = void_type, .body = code.items }, .{ .ty = void_type, .body = &.{} },
+        }, &.{}, null);
+        mod.tables = &.{refTable(.funcref, 1, 1)};
+        mod.elements = &.{
+            .{ .offset = &.{zero}, .init = &.{.{ .ref_func = 1 }} },
+            .{ .mode = .declarative, .init = &.{.{ .ref_func = 0 }} },
+        };
+        var p = try load(mod, null);
+        defer p.deinit();
+        if (ops[ops.len - 1] == .table_fill) {
+            _ = try p.vm.runEvent("run");
+            try testing.expectEqual(udon.vm.LogLevel.err, p.vm.logs.items[0].level);
+        } else try testing.expectError(error.UdonFault, p.vm.runEvent("run"));
+        try testing.expectEqual(Value{ .int32 = 0 }, p.global("__G__g0"));
+        try testing.expectEqual(p.global("__ref_1"), try udon.externs.arrayGet(p.vm, p.global("__table_0").array, 0));
+    }
+}
+
+test "active elements cannot extend a table or publish a failed instance" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var mod = try callModule(arena.allocator(), &.{
+        .{ .ty = void_type, .body = &.{ .{ .i32_const = 1 }, .{ .global_set = 0 } } },
+    }, &.{}, null);
+    mod.tables = &.{refTable(.funcref, 1, 8)};
+    mod.elements = &.{.{ .offset = &.{.{ .i32_const = 1 }}, .init = &.{.{ .ref_func = 0 }} }};
+    var p = try load(mod, null);
+    defer p.deinit();
+    try testing.expectError(error.UdonFault, p.vm.runEvent("run"));
+    try testing.expectEqual(Value{ .boolean = false }, p.global("__inited"));
+    try testing.expectEqual(Value{ .int32 = 0 }, p.global("__G__g0"));
+    try testing.expectEqual(@as(u32, 1), p.global("__table_0").array.len);
 }
 
 test "direct calls, argument order, results, and the start function" {
@@ -2176,10 +2633,10 @@ test "a signature mismatch traps even when the table function is reachable direc
     // signature for slot 1, which holds the separately reachable function 1.
     const mod = try callModule(arena.allocator(), &.{
         .{ .ty = void_type, .body = &.{
-            .{ .i32_const = 5 },     .{ .call = 1 },          .drop,
-            .{ .global_get = 3 },    .{ .call_indirect = 0 }, .{ .i32_const = 99 },
-            .{ .global_set = 0 },    .{ .i32_const = 4 },     .{ .global_get = 3 },
-            .{ .call_indirect = 1 }, .drop,
+            .{ .i32_const = 5 },                        .{ .call = 1 },                             .drop,
+            .{ .global_get = 3 },                       .{ .call_indirect = .{ .type_index = 0 } }, .{ .i32_const = 99 },
+            .{ .global_set = 0 },                       .{ .i32_const = 4 },                        .{ .global_get = 3 },
+            .{ .call_indirect = .{ .type_index = 1 } }, .drop,
         } },
         .{ .ty = i_i, .body = &.{.{ .local_get = 0 }} },
         .{ .ty = void_type, .body = &.{} },
@@ -2197,8 +2654,8 @@ test "single-signature indirect call traps on mismatched table entry" {
     defer arena.deinit();
     const mod = try callModule(arena.allocator(), &.{
         .{ .ty = void_type, .body = &.{
-            .{ .i32_const = 5 },  .{ .call = 1 },          .drop,
-            .{ .global_get = 3 }, .{ .call_indirect = 0 }, .{ .i32_const = 99 },
+            .{ .i32_const = 5 },  .{ .call = 1 },                             .drop,
+            .{ .global_get = 3 }, .{ .call_indirect = .{ .type_index = 0 } }, .{ .i32_const = 99 },
             .{ .global_set = 0 },
         } },
         .{ .ty = i_i, .body = &.{.{ .local_get = 0 }} },
@@ -2353,19 +2810,19 @@ test "private constant table slots use the final element and structural type equ
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const mod = try callModule(arena.allocator(), &.{
-        .{ .ty = void_type, .body = &.{ .{ .i32_const = 1 }, .{ .call_indirect = 1 } } },
+        .{ .ty = void_type, .body = &.{ .{ .i32_const = 1 }, .{ .call_indirect = .{ .type_index = 1 } } } },
         .{ .ty = void_type, .body = &.{ .{ .i32_const = 3 }, .{ .global_set = 0 } } },
         .{ .ty = void_type, .body = &.{ .{ .i32_const = 7 }, .{ .global_set = 0 } } },
     }, &.{1}, null);
     var overlay = mod;
     var last = mod.elements[0];
-    last.init = &.{2};
+    last.init = &.{.{ .ref_func = 2 }};
     overlay.elements = &.{ mod.elements[0], last };
     var p = try load(overlay, null);
     defer p.deinit();
     _ = try p.vm.runEvent("run");
     try testing.expectEqual(Value{ .int32 = 7 }, p.global("__G__g0"));
-    try testing.expect(std.mem.indexOf(u8, p.text, "__table:") == null);
+    try testing.expectEqual(@as(u64, 0), try tableLookups(p.vm));
 }
 
 test "a nested invocation may overwrite a rematerialized caller constant" {
@@ -2521,7 +2978,7 @@ test "unrolled recursion: mutual recursion and functions reached through the tab
         .{ .ty = i_i, .body = &self_call },
         .{ .ty = i_i, .body = &.{ .{ .local_get = 0 }, .{ .call = 3 } } },
         .{ .ty = i_i, .body = &.{ .{ .local_get = 0 }, .{ .call = 2 } } },
-        .{ .ty = i_i, .body = &.{ .{ .local_get = 0 }, .{ .call = 4 }, .{ .i32_const = 1 }, .{ .call_indirect = 1 } } },
+        .{ .ty = i_i, .body = &.{ .{ .local_get = 0 }, .{ .call = 4 }, .{ .i32_const = 1 }, .{ .call_indirect = .{ .type_index = 1 } } } },
         .{ .ty = i_i, .body = &.{ .{ .local_get = 0 }, .{ .call = 4 } } },
     };
     const mod = try callModule(a, &fns, &.{5}, null);
@@ -2550,7 +3007,7 @@ test "call_indirect dispatches through the table; an empty slot traps" {
             .ty = void_type,
             .body = &.{
                 // table = [_, f1, f2, _]; index from g3
-                .{ .i32_const = 21 }, .{ .global_get = 3 }, .{ .call_indirect = 1 }, .{ .global_set = 0 },
+                .{ .i32_const = 21 }, .{ .global_get = 3 }, .{ .call_indirect = .{ .type_index = 1 } }, .{ .global_set = 0 },
             },
         },
         .{ .ty = i_i, .body = &.{ .{ .local_get = 0 }, .{ .i32_const = 2 }, .i32_mul } },
@@ -4192,6 +4649,7 @@ test "shadow-stack replacements preserve typed bytes, loop-carried reads and ext
         const store_op: I = @unionInit(I, @tagName(ty) ++ "_store", mem);
         const address = [_]I{ ast.get(0), ast.literal(1), .i32_add };
         const iterations = address ++ address ++ [_]I{ load_op, constOf(ty, switch (ty) {
+            .funcref, .externref => unreachable,
             .i32, .i64 => 1,
             .f32 => @as(u32, @bitCast(@as(f32, 1))),
             .f64 => @as(u64, @bitCast(@as(f64, 1))),
@@ -4207,6 +4665,7 @@ test "shadow-stack replacements preserve typed bytes, loop-carried reads and ext
             _ = p.vm.setVar("__G__g0", .{ .int32 = 24 });
             _ = try p.vm.runEvent("run");
             const expected: u64 = switch (ty) {
+                .funcref, .externref => unreachable,
                 .i32, .i64 => 16,
                 .f32 => @as(u32, @bitCast(@as(f32, 16))),
                 .f64 => @bitCast(@as(f64, 16)),

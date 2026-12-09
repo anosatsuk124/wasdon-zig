@@ -45,7 +45,11 @@ pub const Census = struct {
     active_segments: usize = 0,
     passive_segments: usize = 0,
     data_bytes: u64 = 0,
-    table_size: u32 = 0,
+    tables: usize = 0,
+    table_operations: u64 = 0,
+    reference_operations: u64 = 0,
+    element_segments: std.enums.EnumFieldStruct(@FieldType(wasm.module.Element, "mode"), usize, 0) = .{},
+    table_size: u64 = 0,
     globals: usize = 0,
     exports: usize = 0,
     /// Exported functions without parameters or results: the ones that
@@ -137,7 +141,8 @@ pub fn census(arena: std.mem.Allocator, mod: wasm.Module, meta: ?wasm.UdonMeta) 
             try c.imports.append(arena, .{ .module = imp.module, .name = imp.name, .kind = "memory", .status = .non_func });
         },
         .table => |t| {
-            c.table_size = t.limits.min;
+            c.tables += 1;
+            c.table_size += t.limits.min;
             try c.imports.append(arena, .{ .module = imp.module, .name = imp.name, .kind = "table", .status = .non_func });
         },
         .global => {
@@ -146,8 +151,12 @@ pub fn census(arena: std.mem.Allocator, mod: wasm.Module, meta: ?wasm.UdonMeta) 
     };
     try func_types.appendSlice(arena, mod.funcs);
     if (mod.memories.len != 0) c.memory = mod.memories[0];
-    if (mod.tables.len != 0) c.table_size = mod.tables[0].limits.min;
+    c.tables += mod.tables.len;
+    for (mod.tables) |t| c.table_size += t.limits.min;
 
+    for (mod.elements) |segment| switch (segment.mode) {
+        inline else => |mode| @field(c.element_segments, @tagName(mode)) += 1,
+    };
     for (mod.datas) |d| {
         if (d.passive) c.passive_segments += 1 else c.active_segments += 1;
         c.data_bytes += d.init.len;
@@ -182,6 +191,8 @@ fn walk(c: *Census, mod: wasm.Module, body: []const Instruction, depth: u32) voi
             },
             .call, .return_call => c.calls += 1,
             .call_indirect, .return_call_indirect => c.indirect_calls += 1,
+            .ref_func, .ref_is_null, .ref_null => c.reference_operations += 1,
+            .table_get, .table_set, .table_fill, .table_copy, .table_init, .table_grow, .table_size, .elem_drop => c.table_operations += 1,
             .memory_init => c.memory_init += 1,
             .data_drop => c.data_drop += 1,
             .atomic => |a| c.atomics[@intFromEnum(a.kind().?)] += 1,
@@ -263,6 +274,14 @@ pub fn reportJson(c: *const Census, w: *std.Io.Writer) !void {
     try json.write(c.active_segments);
     try json.objectField("passiveSegments");
     try json.write(c.passive_segments);
+    try json.objectField("tables");
+    try json.write(c.tables);
+    try json.objectField("tableOperations");
+    try json.write(c.table_operations);
+    try json.objectField("referenceInstructions");
+    try json.write(c.reference_operations);
+    try json.objectField("elementSegments");
+    try json.write(c.element_segments);
     try json.objectField("tableSize");
     try json.write(c.table_size);
     try json.objectField("globals");
@@ -319,13 +338,17 @@ pub fn reportJson(c: *const Census, w: *std.Io.Writer) !void {
 pub fn report(c: *const Census, w: *std.Io.Writer) !void {
     try w.print("functions            {d} defined, {d} imported\n", .{ c.functions, c.imported_functions });
     try w.print("instructions         {d} (blocks nest up to {d} deep)\n", .{ c.instructions, c.max_block_depth });
-    try w.print("calls                {d} direct, {d} indirect; table of {d}\n", .{ c.calls, c.indirect_calls, c.table_size });
+    try w.print("calls                {d} direct, {d} indirect\n", .{ c.calls, c.indirect_calls });
+    try w.print("tables               {d} ({d} initial slots, {d} table operations)\n", .{ c.tables, c.table_size, c.table_operations });
     try w.print("memory accesses      {d}\n", .{c.memory_accesses});
     if (c.memory) |m| {
         try w.print("memory               {d} pages initially", .{m.min});
         if (m.max) |max| try w.print(", at most {d}", .{max});
         try w.print("{s}{s}\n", .{ if (m.shared) ", shared" else "", if (c.memory_imported) ", imported" else "" });
     } else try w.writeAll("memory               none\n");
+    if (c.reference_operations != 0) try w.print("reference operations {d}\n", .{c.reference_operations});
+    if (c.element_segments.active + c.element_segments.passive + c.element_segments.declarative != 0)
+        try w.print("element segments     {d} active, {d} passive, {d} declarative\n", .{ c.element_segments.active, c.element_segments.passive, c.element_segments.declarative });
     try w.print("data                 {d} bytes in {d} active and {d} passive segments\n", .{ c.data_bytes, c.active_segments, c.passive_segments });
     try w.print("globals, exports     {d}, {d} ({d} exported functions could be events)\n", .{ c.globals, c.exports, c.event_candidates });
     try w.print("imports              {d} Udon externs, {d} bound by __udon_meta, {d} unknown\n", .{ c.extern_imports, c.bound_imports, c.unknown_imports.items.len });
@@ -431,11 +454,11 @@ test "typed blocks and both tail call forms are translatable" {
             .{ .locals = &.{}, .body = &.{
                 .{ .i32_const = 4 }, .{ .block = .{ .bt = .{ .type_index = 1 }, .body = &.{} } }, .{ .return_call = 1 },
             } },
-            .{ .locals = &.{}, .body = &.{ .{ .i32_const = 0 }, .{ .return_call_indirect = 0 } } },
+            .{ .locals = &.{}, .body = &.{ .{ .i32_const = 0 }, .{ .return_call_indirect = .{ .type_index = 0 } } } },
             .{ .locals = &.{}, .body = &.{ .{ .i32_const = 37 }, .{ .global_set = 0 } } },
         },
         .tables = &.{.{ .elem = .funcref, .limits = .{ .min = 1, .max = null } }},
-        .elements = &.{.{ .table_index = 0, .offset = &.{.{ .i32_const = 0 }}, .init = &.{2} }},
+        .elements = &.{.{ .table_index = 0, .offset = &.{.{ .i32_const = 0 }}, .init = &.{.{ .ref_func = 2 }} }},
         .globals = &.{.{ .ty = .{ .valtype = .i32, .mut = .mutable }, .init = &.{.{ .i32_const = 0 }} }},
         .exports = &.{ .{ .name = "run", .desc = .{ .func = 0 } }, .{ .name = "value", .desc = .{ .global = 0 } } },
     };

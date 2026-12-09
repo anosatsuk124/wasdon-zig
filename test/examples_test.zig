@@ -160,9 +160,8 @@ fn expectGuestGridKernels(bytes: []const u8) !void {
     for (mod.imports) |imp| {
         if (imp.desc == .func) imports += 1;
     }
-    var table: std.ArrayList(u32) = .empty;
-    for (mod.elements) |segment| try table.appendSlice(a, segment.init);
-    const graph = try wasdon.translator.callgraph.analyze(a, mod, imports, table.items);
+    const table = try wasdon.translator.callgraph.referencedFunctions(a, mod, imports + mod.codes.len);
+    const graph = try wasdon.translator.callgraph.analyze(a, mod, imports, table);
     var pending: std.ArrayList(u32) = .empty;
     for (mod.exports) |exp| {
         if (std.mem.eql(u8, exp.name, "Run") or std.mem.eql(u8, exp.name, "Step"))

@@ -196,9 +196,14 @@ fn Walk(comptime P: type) type {
                         try s.appendSlice(a, outs);
                         continue;
                     },
-                    .call, .call_indirect, .return_call, .return_call_indirect => |i| {
+                    .call, .call_indirect, .return_call, .return_call_indirect => {
                         const direct = op == .call or op == .return_call;
-                        const call: I = if (direct) .{ .call = i } else .{ .call_indirect = i };
+                        const call: I = switch (op) {
+                            .return_call => |i| .{ .call = i },
+                            .return_call_indirect => |target| .{ .call_indirect = target },
+                            else => op,
+                        };
+                        const i = if (direct) call.call else call.call_indirect.type_index;
                         const ty = if (direct) blk: {
                             if (i >= m.t.funcs.len) return error.Invalid;
                             break :blk m.t.funcs[i].ty;
@@ -225,7 +230,7 @@ fn Walk(comptime P: type) type {
                         _ = pop(&s);
                         continue;
                     },
-                    .select => blk: {
+                    .select, .select_t => blk: {
                         _ = pop(&s);
                         const rhs = pop(&s);
                         break :blk try p.selectArms(pop(&s), rhs, w);
@@ -236,6 +241,28 @@ fn Walk(comptime P: type) type {
                         try p.set(op == .global_set, i, v, w);
                         if (op != .local_tee) continue;
                         break :blk p.get(false, i);
+                    },
+                    .elem_drop => continue,
+                    .ref_null, .ref_func, .table_size => P.unknown,
+                    .ref_is_null, .table_get => blk: {
+                        p.boundary(pop(&s), w);
+                        break :blk P.unknown;
+                    },
+                    .table_grow => blk: {
+                        p.boundary(pop(&s), w);
+                        p.boundary(pop(&s), w);
+                        break :blk P.unknown;
+                    },
+                    .table_set => {
+                        p.boundary(pop(&s), w);
+                        p.boundary(pop(&s), w);
+                        continue;
+                    },
+                    .table_copy, .table_init, .table_fill => {
+                        p.boundary(pop(&s), w);
+                        p.boundary(pop(&s), w);
+                        p.boundary(pop(&s), w);
+                        continue;
                     },
                     .memory_copy, .memory_fill, .memory_init => {
                         for (0..3) |_| p.boundary(pop(&s), w);
@@ -302,7 +329,7 @@ const HandleFlow = struct {
         return p.t.cg.sigFuncs(p.t.cg.canonical_type[i]);
     }
     fn arguments(p: *HandleFlow, op: I, args: []const bool, _: i64) !void {
-        if (op == .call) p.argsTo(op.call, args) else for (p.targets(op.call_indirect)) |i| p.argsTo(i, args);
+        if (op == .call) p.argsTo(op.call, args) else for (p.targets(op.call_indirect.type_index)) |i| p.argsTo(i, args);
     }
     fn returned(p: *HandleFlow, i: u32, k: usize) bool {
         if (p.t.field_access.get(i)) |f| if (!f.is_setter) return p.fields[f.sym];
@@ -310,7 +337,7 @@ const HandleFlow = struct {
     }
     fn result(p: *HandleFlow, op: I, k: usize) bool {
         if (op == .call) return p.returned(op.call, k);
-        for (p.targets(op.call_indirect)) |i| if (p.returned(i, k)) return true;
+        for (p.targets(op.call_indirect.type_index)) |i| if (p.returned(i, k)) return true;
         return false;
     }
     fn join(_: *HandleFlow, d: *bool, v: bool, _: i64) !void {

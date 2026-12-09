@@ -465,7 +465,7 @@ const Narrow = struct {
                     p.cost(pop(&s), -1);
                     continue;
                 },
-                .select => blk: {
+                .select, .select_t => blk: {
                     _ = pop(&s);
                     const b = pop(&s);
                     const a = pop(&s);
@@ -475,7 +475,10 @@ const Narrow = struct {
                     _ = pop(&s);
                     try p.scan(b.then_body);
                     if (b.else_body) |other| try p.scan(other);
-                    if (b.bt == .empty) continue;
+                    // A type index can consume or produce an arbitrary tuple.
+                    // Without its signature the enclosing stack is unknown.
+                    if (b.bt == .type_index) s.clearRetainingCapacity();
+                    if (b.bt != .value) continue;
                     break :blk .{};
                 },
                 .block, .loop => |b| blk: {
@@ -483,7 +486,10 @@ const Narrow = struct {
                     if (op == .loop) p.weight = @min(4096, old * 8);
                     try p.scan(b.body);
                     p.weight = old;
-                    if (b.bt == .empty) continue;
+                    // A type index can consume or produce an arbitrary tuple.
+                    // Without its signature the enclosing stack is unknown.
+                    if (b.bt == .type_index) s.clearRetainingCapacity();
+                    if (b.bt != .value) continue;
                     break :blk .{};
                 },
                 .br_if, .drop => {
@@ -494,7 +500,7 @@ const Narrow = struct {
                     _ = pop(&s);
                     break :blk .{ .fits = !p.boolean, .raw = true };
                 },
-                .i32_eqz, .i64_eqz => blk: {
+                .i32_eqz, .i64_eqz, .ref_is_null => blk: {
                     _ = pop(&s);
                     break :blk .{ .fits = true };
                 },

@@ -37,6 +37,8 @@ pub const If = struct {
 };
 
 /// One variant per entry of `opcode.spec`; keep the two in lockstep.
+pub const IndirectCall = struct { type_index: u32, table: u32 = 0 };
+
 pub const Instruction = union(enum) {
     // control
     unreachable_,
@@ -49,9 +51,21 @@ pub const Instruction = union(enum) {
     br_table: BrTable,
     return_,
     call: u32,
-    call_indirect: u32,
     return_call: u32,
-    return_call_indirect: u32,
+    return_call_indirect: IndirectCall,
+    call_indirect: IndirectCall,
+    ref_null: types.RefType,
+    ref_is_null,
+    ref_func: u32,
+    table_get: u32,
+    table_set: u32,
+    table_init: struct { elem: u32, table: u32 },
+    elem_drop: u32,
+    table_copy: struct { dst: u32, src: u32 },
+    table_grow: u32,
+    table_size: u32,
+    table_fill: u32,
+    select_t: []const types.ValType,
 
     // parametric
     drop,
@@ -363,13 +377,19 @@ pub fn rewrite(
     return out.items;
 }
 
-/// Remap function indices in direct calls, preserving tail position.
+/// Retarget direct calls while preserving first-class function identities.
 pub fn mapCalls(arena: std.mem.Allocator, body: []const Instruction, ctx: anytype, comptime target: fn (@TypeOf(ctx), u32) u32) error{OutOfMemory}![]const Instruction {
+    return mapFunctionIndices(arena, body, ctx, false, target);
+}
+
+/// When linking changes the function index space, remap ref.func as well.
+pub fn mapFunctionIndices(arena: std.mem.Allocator, body: []const Instruction, ctx: anytype, comptime include_references: bool, comptime target: fn (@TypeOf(ctx), u32) u32) error{OutOfMemory}![]const Instruction {
     return rewrite(arena, body, ctx, struct {
         fn replace(c: @TypeOf(ctx), ins: Instruction, out: *std.ArrayList(Instruction), a: std.mem.Allocator) error{OutOfMemory}!void {
             try out.append(a, switch (ins) {
                 .call => |f| .{ .call = target(c, f) },
                 .return_call => |f| .{ .return_call = target(c, f) },
+                .ref_func => |f| if (include_references) .{ .ref_func = target(c, f) } else ins,
                 else => ins,
             });
         }
@@ -426,19 +446,18 @@ fn decodeAtDepth(allocator: std.mem.Allocator, r: *Reader, depth: usize) errors.
         if (s.opcode == op and s.ext == ext) {
             switch (s.imm) {
                 .none => return @unionInit(Instruction, s.tag, {}),
-                .labelidx, .funcidx, .localidx, .globalidx => {
+                .labelidx, .funcidx, .localidx, .globalidx, .tableidx, .elemidx => {
                     const idx = try leb128.readULEB128(u32, r);
                     return @unionInit(Instruction, s.tag, idx);
                 },
-                .typeidx_reserved => {
+                .type_table => {
                     const tidx = try leb128.readULEB128(u32, r);
-                    // Core 1 has a zero byte here. With reference types it
-                    // is a table index, which linkers write as a padded
-                    // LEB128; only table 0 exists for this translator.
-                    const table = try leb128.readULEB128(u32, r);
-                    if (table != 0) return error.MalformedReserved;
-                    return @unionInit(Instruction, s.tag, tidx);
+                    return @unionInit(Instruction, s.tag, .{ .type_index = tidx, .table = try leb128.readULEB128(u32, r) });
                 },
+                .elem_table => return .{ .table_init = .{ .elem = try leb128.readULEB128(u32, r), .table = try leb128.readULEB128(u32, r) } },
+                .two_tables => return .{ .table_copy = .{ .dst = try leb128.readULEB128(u32, r), .src = try leb128.readULEB128(u32, r) } },
+                .ref_type => return .{ .ref_null = try types.decodeRefType(r) },
+                .value_types => return .{ .select_t = try types.decodeResultType(allocator, r) },
                 .br_table => {
                     const bt = try readBrTable(allocator, r);
                     return @unionInit(Instruction, s.tag, bt);
@@ -658,23 +677,48 @@ test "decode memory.grow" {
 test "decode call_indirect" {
     var r = mk(&[_]u8{ 0x11, 0x07, 0x00 });
     const inst = try decodeInstruction(std.testing.allocator, &r);
-    try std.testing.expectEqual(@as(u32, 7), inst.call_indirect);
+    try std.testing.expectEqual(@as(u32, 7), inst.call_indirect.type_index);
 }
 
-test "decode call_indirect bad reserved" {
-    var r = mk(&[_]u8{ 0x11, 0x07, 0x01 });
-    try std.testing.expectError(
-        error.MalformedReserved,
-        decodeInstruction(std.testing.allocator, &r),
-    );
+test "decode call_indirect with a padded nonzero table index" {
+    var r = mk(&.{ 0x11, 0x07, 0x81, 0x00 });
+    try std.testing.expectEqual(@as(u32, 1), (try decodeInstruction(std.testing.allocator, &r)).call_indirect.table);
+}
+
+test "decode reference, typed select and bulk table immediates" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var r = mk(&.{
+        0xd0, 0x6f, 0xd1, 0xd2, 0x80, 0x01,
+        0x1c, 2,    0x70, 0x7f, 0x25, 2,
+        0x26, 3,    0xfc, 12,   3,    2,
+        0xfc, 13,   3,    0xfc, 14,   2,
+        1,    0xfc, 15,   1,    0xfc, 16,
+        2,    0xfc, 17,   3,    0x0b,
+    });
+    const xs = try decodeExpr(arena.allocator(), &r);
+    try std.testing.expectEqual(types.RefType.externref, xs[0].ref_null);
+    try std.testing.expect(xs[1] == .ref_is_null);
+    try std.testing.expectEqual(@as(u32, 128), xs[2].ref_func);
+    try std.testing.expectEqualSlices(types.ValType, &.{ .funcref, .i32 }, xs[3].select_t);
+    try std.testing.expectEqual(@as(u32, 2), xs[4].table_get);
+    try std.testing.expectEqual(@as(u32, 3), xs[5].table_set);
+    try std.testing.expectEqual(@as(u32, 3), xs[6].table_init.elem);
+    try std.testing.expectEqual(@as(u32, 2), xs[6].table_init.table);
+    try std.testing.expectEqual(@as(u32, 3), xs[7].elem_drop);
+    try std.testing.expectEqual(@as(u32, 2), xs[8].table_copy.dst);
+    try std.testing.expectEqual(@as(u32, 1), xs[8].table_copy.src);
+    try std.testing.expectEqual(@as(u32, 1), xs[9].table_grow);
+    try std.testing.expectEqual(@as(u32, 2), xs[10].table_size);
+    try std.testing.expectEqual(@as(u32, 3), xs[11].table_fill);
 }
 
 test "decode tail calls with multibyte indices and a padded table zero" {
     var r = mk(&.{ 0x12, 0x81, 0x01, 0x13, 0x82, 0x01, 0x80, 0x00 });
     try std.testing.expectEqual(@as(u32, 129), (try decodeInstruction(std.testing.allocator, &r)).return_call);
-    try std.testing.expectEqual(@as(u32, 130), (try decodeInstruction(std.testing.allocator, &r)).return_call_indirect);
-    var bad = mk(&.{ 0x13, 0x00, 0x01 });
-    try std.testing.expectError(error.MalformedReserved, decodeInstruction(std.testing.allocator, &bad));
+    try std.testing.expectEqual(@as(u32, 130), (try decodeInstruction(std.testing.allocator, &r)).return_call_indirect.type_index);
+    var indexed = mk(&.{ 0x13, 0x00, 0x01 });
+    try std.testing.expectEqual(@as(u32, 1), (try decodeInstruction(std.testing.allocator, &indexed)).return_call_indirect.table);
 }
 
 test "decode br_table" {
@@ -702,8 +746,7 @@ test "decode unknown opcode rejected" {
     );
     var r2 = mk(&[_]u8{0xC5});
     try std.testing.expectError(error.UnknownOpcode, decodeInstruction(std.testing.allocator, &r2));
-    // 0xFC 12 is table.init, which this parser does not support.
-    var r3 = mk(&[_]u8{ 0xFC, 0x0C });
+    var r3 = mk(&[_]u8{ 0xFC, 0x7F });
     try std.testing.expectError(error.UnknownOpcode, decodeInstruction(std.testing.allocator, &r3));
 }
 
