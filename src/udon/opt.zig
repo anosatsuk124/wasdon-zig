@@ -19,6 +19,7 @@ pub const Options = struct {
     guard_elimination: bool = true,
     load_skipping_store_packing: bool = true,
     relative_aligned_swaps: bool = true,
+    value_folding: bool = true,
 };
 
 const Group = struct {
@@ -876,6 +877,33 @@ const Forward = struct {
             if (x > std.math.maxInt(i32)) return false;
             try f.copy(g, try f.p.literal(x, .unsigned), args[1].arg);
             return true;
+        }
+        if (f.p.options.value_folding and info.reflexive != .none and args.len == 3 and f.number(a) == f.number(args[1].arg)) {
+            const dst = args[2].arg;
+            switch (info.reflexive) {
+                .none => unreachable,
+                .true_ => {
+                    if (f.p.to_bool == none) return false;
+                    g.count = 2;
+                    g.ins.arg = f.p.to_bool;
+                    args[0].arg = try f.p.literal(1, .signed);
+                    args[1].arg = dst;
+                    return false;
+                },
+                .false_ => {
+                    try f.copy(g, try f.p.literal(0, .boolean), dst);
+                    return true;
+                },
+                .identity => {
+                    try f.copy(g, a, dst);
+                    return true;
+                },
+                .zero => {
+                    const kind: @FieldType(Pass.Literal, "kind") = if (same(info.types[2], "SystemUInt32")) .unsigned else .signed;
+                    try f.copy(g, try f.p.literal(0, kind), dst);
+                    return true;
+                },
+            }
         }
         const op = info.int_op orelse return false;
         const b = args[1].arg;
@@ -1811,10 +1839,37 @@ const Forward = struct {
         const cmp = p.groups.items[i - 1];
         if (cmp.ins.op != .extern_ or p.effect(cmp) != .pure) return;
         const info = p.operationInfo(cmp.ins);
+        const args = p.operands(cmp);
+        if (args.len != 3 or args[2].arg != p.operands(branch)[0].arg) return;
+        if (args[2].arg == args[0].arg or args[2].arg == args[1].arg) return;
+        if (p.options.value_folding and info.eq_kind != .none and ((info.eq_kind == .eq) == taken)) {
+            const lhs = args[0].arg;
+            const rhs = args[1].arg;
+            if (lhs != rhs and lhs < f.slots.items.len and rhs < f.slots.items.len and
+                p.stable(lhs) and p.stable(rhs) and p.typeEqual(lhs, rhs))
+            {
+                const lb = f.bits(lhs);
+                const rb = f.bits(rhs);
+                if (lb == null and rb != null) {
+                    try f.write(lhs, f.copyFact(rhs, lhs));
+                    return;
+                } else if (rb == null and lb != null) {
+                    try f.write(rhs, f.copyFact(lhs, rhs));
+                    return;
+                } else if (lb == null and rb == null) {
+                    const ls = p.a.vars.items[lhs].call_scratch;
+                    const rs = p.a.vars.items[rhs].call_scratch;
+                    const src = if (ls != rs) (if (ls) rhs else lhs) else if (f.fact(lhs).at <= f.fact(rhs).at) lhs else rhs;
+                    const dst = if (src == lhs) rhs else lhs;
+                    if (f.nonnegative(dst) and !f.nonnegative(src)) try f.checkedIndex(src);
+                    try f.write(dst, f.copyFact(src, dst));
+                    return;
+                }
+            }
+        }
+        if (!p.options.guard_elimination) return;
         const op = info.int_op orelse return;
         if (!op.comparison() or !same(info.types[0], i32_type)) return;
-        const args = p.operands(cmp);
-        if (args[2].arg != p.operands(branch)[0].arg) return;
         const swapped = f.bits(args[1].arg) == null;
         const k: i32 = @bitCast(f.bits(args[@intFromBool(!swapped)].arg) orelse return);
         const greater = switch (op) {
@@ -1861,7 +1916,7 @@ const Forward = struct {
                 f.epoch = f.clock;
             } else {
                 try f.join(graph, b, dom.parent[b], seen);
-                if (p.options.guard_elimination and !p.reflects_heap) try f.refineBranch(graph, b, dom.parent[b]);
+                if ((p.options.guard_elimination or p.options.value_folding) and !p.reflects_heap) try f.refineBranch(graph, b, dom.parent[b]);
             }
             if (b < root and p.blocks.items[b].reachable) {
                 f.block_id = b;
@@ -2428,7 +2483,7 @@ fn optimizeMergeBlocks(p: *Pass) !void {
     const mem = arena.allocator();
     var live = try Liveness.init(p, mem);
     const graph = live.graph orelse return;
-    var writes: std.ArrayList(*Instr) = .empty;
+    var writes: std.ArrayList(MergeWrite) = .empty;
     for (p.blocks.items, 0..) |block, index| {
         if (!block.reachable) continue;
         const first = p.firstLive(block) orelse continue;
@@ -2454,7 +2509,11 @@ fn optimizeMergeBlocks(p: *Pass) !void {
             const output = mergeProducer(p, p.blocks.items[pred], src, dst) orelse break;
             try writes.append(mem, output);
         } else {
-            for (writes.items) |output| output.arg = dst;
+            for (writes.items) |w| {
+                w.output.arg = dst;
+                const g = &p.groups.items[w.group];
+                if (g.ins.op == .copy and g.count == 2 and p.operands(g.*)[0].arg == dst) g.deleted = true;
+            }
             copy.deleted = true;
         }
     }
@@ -2549,21 +2608,39 @@ fn deadMergeSource(p: *const Pass, block: Block, start: u32, src: Sym, live_out:
     return !live_out;
 }
 
-fn mergeProducer(p: *const Pass, block: Block, src: Sym, dst: Sym) ?*Instr {
+const MergeWrite = struct { group: u32, output: *Instr };
+
+fn mergeProducer(p: *const Pass, block: Block, src: Sym, dst: Sym) ?MergeWrite {
     var i = block.hi;
     while (i > block.lo) {
         i -= 1;
         const g = p.groups.items[i];
         if (g.deleted) continue;
         if (g.ins.clobbers_call_scratch) return null;
+        const is_load = p.options.value_folding and g.ins.op == .extern_ and (p.effect(g) == .read or p.effect(g) == .get);
         switch (g.ins.op) {
             .jump => if (g.count == 0) continue else return null,
             .copy => if (g.count != 2) return null,
-            .extern_ => if (p.effect(g) != .pure) return null,
+            .extern_ => if (p.effect(g) != .pure and !is_load) return null,
             else => return null,
         }
         const args = p.operands(g);
         var masks = p.masks(g);
+        if (p.options.value_folding and (masks.read & masks.write) == 0) {
+            var w = masks.write;
+            var hit: ?*Instr = null;
+            var writes_dst = false;
+            while (w != 0) {
+                const output = &args[take(&w)];
+                if (output.arg == dst) writes_dst = true;
+                if (output.arg == src) hit = output;
+            }
+            if (writes_dst) return null;
+            if (hit) |output| return .{ .group = i, .output = output };
+            if (is_load) return null;
+        } else if (is_load) {
+            return null;
+        }
         while (masks.read != 0) {
             const s = args[take(&masks.read)].arg;
             if (s == src or s == dst) return null;
@@ -2571,7 +2648,7 @@ fn mergeProducer(p: *const Pass, block: Block, src: Sym, dst: Sym) ?*Instr {
         while (masks.write != 0) {
             const output = &args[take(&masks.write)];
             if (output.arg == dst) return null;
-            if (output.arg == src) return output;
+            if (output.arg == src) return .{ .group = i, .output = output };
         }
     }
     return null;
@@ -4779,4 +4856,72 @@ test "sparse liveness keeps dead-write removal and merge copies above the dense 
     try testing.expectEqual(@as(usize, 2), writes);
     try emit(&p);
     try execute(&a, "dst", 42);
+}
+
+test "value_folding folds reflexive comparisons, propagates branch equalities and removes self-copy merges" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const mem = arena.allocator();
+    for ([_]bool{ false, true }) |enabled| {
+        var a: Asm = .init(mem);
+        const flag = try a.declare(.{ .name = "flag", .type_name = "SystemBoolean", .is_export = true });
+        const input = try a.declare(.{ .name = "input", .type_name = i32_type, .is_export = true, .init = .{ .int32 = 7 } });
+        const byte_val = try a.declare(.{ .name = "byte_val", .type_name = "SystemByte", .is_export = true });
+        const other = try integer(&a, "other", 11);
+        const seven = try integer(&a, "__c_i32_7", 7);
+        const three = try integer(&a, "__c_i32_3", 3);
+        const dst = try a.declare(.{ .name = "dst", .type_name = i32_type, .is_export = true, .init = .{ .int32 = 5 } });
+        const out_eq = try a.declare(.{ .name = "out_eq", .type_name = i32_type, .is_export = true });
+        const out_sum = try a.declare(.{ .name = "out_sum", .type_name = i32_type, .is_export = true });
+        const tmp = try a.declare(.{ .name = "__f_T0__", .type_name = i32_type, .call_scratch = true });
+        const bcopy = try a.declare(.{ .name = "__f_L0__", .type_name = "SystemByte" });
+        const cmp = try a.declare(.{ .name = "__f_B0__", .type_name = "SystemBoolean", .call_scratch = true });
+        const alt = try a.newLabel();
+        const join = try a.newLabel();
+        const skip_eq = try a.newLabel();
+
+        try a.exportHere("Go");
+        // Reflexive byte equality followed by ToInt32(Boolean).
+        try a.copy(byte_val, bcopy);
+        try a.call("SystemByte.__op_Equality__SystemByte_SystemByte__SystemBoolean", &.{ byte_val, bcopy, cmp });
+        try a.call("SystemConvert.__ToInt32__SystemBoolean__SystemInt32", &.{ cmp, out_eq });
+        // Branch equality propagation: input == 7 => input + 3 folds to 10.
+        try a.call("SystemInt32.__op_Equality__SystemInt32_SystemInt32__SystemBoolean", &.{ input, seven, cmp });
+        try a.jumpIfFalse(cmp, skip_eq);
+        try a.call("SystemInt32.__op_Addition__SystemInt32_SystemInt32__SystemInt32", &.{ input, three, out_sum });
+        a.bind(skip_eq);
+        // Self-copy merge: dst = flag ? other : dst.
+        try a.jumpIfFalse(flag, alt);
+        try a.copy(other, tmp);
+        try a.jump(join);
+        a.bind(alt);
+        try a.copy(dst, tmp);
+        a.bind(join);
+        try a.copy(tmp, dst);
+        try a.jump(none);
+
+        try optimizeWithOptions(&a, .{ .value_folding = enabled });
+        var byte_eq_count: usize = 0;
+        var add_count: usize = 0;
+        var copy_count: usize = 0;
+        for (a.code.items) |ins| {
+            if (ins.op == .copy) copy_count += 1;
+            if (ins.op == .extern_) {
+                const name = a.externs.items[ins.arg];
+                if (same(name, "SystemByte.__op_Equality__SystemByte_SystemByte__SystemBoolean")) byte_eq_count += 1;
+                if (same(name, "SystemInt32.__op_Addition__SystemInt32_SystemInt32__SystemInt32")) add_count += 1;
+            }
+        }
+        if (enabled) {
+            try testing.expectEqual(@as(usize, 0), byte_eq_count);
+            try testing.expectEqual(@as(usize, 0), add_count);
+            try testing.expect(copy_count <= 3);
+        } else {
+            try testing.expectEqual(@as(usize, 1), byte_eq_count);
+            try testing.expectEqual(@as(usize, 1), add_count);
+        }
+        try execute(&a, "out_eq", 1);
+        try execute(&a, "out_sum", 10);
+        try execute(&a, "dst", 5);
+    }
 }

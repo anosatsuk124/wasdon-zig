@@ -83,6 +83,11 @@ const Entry = struct {
     addend: ?u64 = null,
     additive_op: enum { add, sub_rhs, sub_lhs } = .add,
     hoist_depth: ?usize = null,
+    /// Loop-invariant operand in the most recent i32.add (`1` = rhs, `2` = lhs).
+    inv_add_slot: u2 = 0,
+    inv_add_sym: Sym = 0,
+    inv_add_local: ?u32 = null,
+    inv_add_depth: ?usize = null,
     /// Index of the `PUSH` that names `sym` as an extern's result slot.
     def: u32 = no_def,
     /// `Asm.here()` right after that extern.
@@ -129,7 +134,22 @@ const Entry = struct {
         return switch (e.base) {
             .konst => .{ .ty = .i32, .kind = .konst, .bits = e.bits },
             .local => .{ .ty = .i32, .kind = .local, .sym = e.sym, .local = e.local, .nonneg = e.base_nonneg, .u32_max = e.base_max },
-            else => .{ .ty = .i32, .kind = e.base, .sym = e.sym, .owned = e.owned, .pool = e.pool, .nonneg = e.base_nonneg, .u32_max = e.base_max, .hoist_depth = e.hoist_depth },
+            else => .{
+                .ty = .i32,
+                .kind = e.base,
+                .sym = e.sym,
+                .owned = e.owned,
+                .pool = e.pool,
+                .nonneg = e.base_nonneg,
+                .u32_max = e.base_max,
+                .hoist_depth = e.hoist_depth,
+                .def = e.def,
+                .def_end = e.def_end,
+                .inv_add_slot = e.inv_add_slot,
+                .inv_add_sym = e.inv_add_sym,
+                .inv_add_local = e.inv_add_local,
+                .inv_add_depth = e.inv_add_depth,
+            },
         };
     }
 
@@ -1798,9 +1818,11 @@ const Lowerer = struct {
             pos += 2;
         }
         // Enclosing labels at the old loop entry enter the preheader.
-        // The header and labels allocated inside this loop follow it.
-        for (self.a.labels.items[head..]) |*label| {
-            if (label.pos != std.math.maxInt(u32) and label.pos >= start) label.pos += n;
+        // Labels bound inside the loop body (including pre-allocated direct
+        // call return labels) and the header itself shift past the preheader.
+        for (self.a.labels.items, 0..) |*label, idx| {
+            if (label.pos == std.math.maxInt(u32)) continue;
+            if (label.pos > start or (idx >= head and label.pos == start)) label.pos += n;
         }
     }
 
@@ -1840,6 +1862,18 @@ const Lowerer = struct {
                 }
             };
             try self.loops.append(self.t.gpa, region);
+        } else if (!self.t.options.disable.loop_reassoc and !@import("wasm_pass.zig").hasExceptions(b.body) and ty.params.len == 0 and !self.t.options.disable.loop_invariants) {
+            // Even when a loop contains calls, an unconditional entry-path
+            // offset access on a loop-unwritten base can hoist its single
+            // non-negativity guard to the preheader without speculation or
+            // extra heap slots.
+            if (loop_site) |site| if (self.flow.guards.get(site)) |base| {
+                if (!@import("wasm_pass.zig").written(b.body, base) and !self.f.byte_locals[base] and self.f.short_locals[base] == null and !self.f.bool_locals[base] and !self.f.unsigned[base]) {
+                    guarded_base = base;
+                    const header = self.flow.headers.get(site).?;
+                    if (!self.localNonneg(base) and !header[base].nonneg) try self.checkBase(self.f.locals[base]);
+                }
+            };
         }
         self.bindJoin(head, if (loop_site) |site| self.flow.headers.get(site) else null);
         try self.pushSlotCopies(params, ty.params);
@@ -2763,6 +2797,10 @@ const Lowerer = struct {
                 a.addend = sum;
                 return self.push(a);
             }
+            if (ty == .i32 and (op == .add or op == .sub) and b.kind == .konst and b.bits != 0) {
+                const delta: u32 = if (op == .add) @truncate(b.bits) else 0 -% @as(u32, @truncate(b.bits));
+                if (try self.tryReassocInvariantAdd(&a, delta)) return self.push(a);
+            }
             // (x & m) & c is x & (m & c): narrow the constant of the `&`
             // just emitted instead of emitting another.
             if (op == .and_ and b.kind == .konst and a.mask != null and a.kind == .temp and a.def_end == self.a.here() and !self.t.options.disable.masks) {
@@ -2846,8 +2884,58 @@ const Lowerer = struct {
         } else if (op == .sub and a.kind == .konst) {
             top.addend = a.bits;
             top.additive_op = .sub_lhs;
+        } else if (ty == .i32 and op == .add and !self.t.options.disable.loop_reassoc and self.loops.items.len != 0) {
+            if (self.isLoopInvariantOperand(a)) {
+                top.inv_add_slot = 2;
+                top.inv_add_sym = sa;
+                top.inv_add_local = if (a.kind == .local) a.local else null;
+                top.inv_add_depth = a.hoist_depth;
+            } else if (self.isLoopInvariantOperand(b)) {
+                top.inv_add_slot = 1;
+                top.inv_add_sym = sb;
+                top.inv_add_local = if (b.kind == .local) b.local else null;
+                top.inv_add_depth = b.hoist_depth;
+            }
         }
         if (op == .and_ and b.kind == .konst) top.mask = b.bits;
+    }
+
+    fn isLoopInvariantOperand(self: *const Lowerer, e: Entry) bool {
+        if (e.uint or e.kind == .konst) return false;
+        if (e.kind != .local and !(e.kind == .alias and e.hoist_depth != null)) return false;
+        for (self.loops.items, 0..) |*region, depth| {
+            if (!region.calls and region.immutable(e, depth)) return true;
+        }
+        return false;
+    }
+
+    /// Reassociate `(inv + var) + offset` into `(inv + offset) + var` when
+    /// `inv` is loop-invariant and the prior addition's result temp has not
+    /// been observed yet.
+    fn tryReassocInvariantAdd(self: *Lowerer, e: *Entry, offset: u32) Error!bool {
+        if (self.t.options.disable.loop_reassoc or self.loops.items.len == 0) return false;
+        if (e.kind != .temp or !e.owned or e.uint or e.inv_add_slot == 0 or e.def == no_def) return false;
+        const slot: u32 = e.inv_add_slot;
+        const code = self.a.code.items;
+        if (e.def < slot or e.def_end > code.len or e.def >= code.len) return false;
+        if (code[e.def].op != .push or code[e.def].arg != e.sym) return false;
+        if (code[e.def - slot].op != .push or code[e.def - slot].arg != e.inv_add_sym) return false;
+        for (code[e.def_end..]) |ins| {
+            if (ins.op == .jump or ins.op == .jump_if_false or ins.op == .jump_indirect) return false;
+            if ((ins.op == .push or ins.op == .jump_indirect) and ins.arg == e.sym) return false;
+        }
+        const inv_entry: Entry = if (e.inv_add_local) |l|
+            .{ .ty = .i32, .kind = .local, .local = l, .sym = e.inv_add_sym }
+        else
+            .{ .ty = .i32, .kind = .alias, .sym = e.inv_add_sym, .hoist_depth = e.inv_add_depth };
+        const hoisted = (try self.invariantBinary(.i32, .add, inv_entry, .{ .ty = .i32, .kind = .konst, .bits = offset })) orelse return false;
+        self.a.code.items[e.def - slot].arg = hoisted.sym;
+        e.inv_add_sym = hoisted.sym;
+        e.inv_add_local = null;
+        e.inv_add_depth = hoisted.hoist_depth;
+        e.addend = null;
+        e.nonneg = false;
+        return true;
     }
 
     /// `SystemByte` operator for an i32 operation on two unsigned bytes.
@@ -3542,9 +3630,12 @@ const Lowerer = struct {
         if (e.kind == .konst) return self.t.constI32(if (e.bits + offset <= std.math.maxInt(i32)) @intCast(e.bits + offset) else -1);
         // If the unsigned sum cannot wrap, a high-bit base yields a
         // negative CLR index and the array access supplies the trap.
-        if (!e.nonneg and e.u32_max > std.math.maxInt(u32) - offset and !(e.kind == .local and self.localNonneg(e.local))) {
+        const guarded = !e.nonneg and e.u32_max > std.math.maxInt(u32) - offset and !(e.kind == .local and self.localNonneg(e.local));
+        if (guarded) {
             try self.checkBase(try self.operand(e));
             if (e.kind == .local and e.local < self.local_nonneg.len) self.local_nonneg[e.local] = true;
+        } else if (try self.tryReassocInvariantAdd(e, offset)) {
+            return e.sym;
         }
         if (e.kind == .local) return self.derive(.add, e.local, e.sym, offset);
         e.addend = null;
@@ -3576,6 +3667,12 @@ const Lowerer = struct {
                 e.sym = addr.sym;
                 e.owned = addr.owned;
                 e.pool = addr.pool;
+                e.def = addr.def;
+                e.def_end = addr.def_end;
+                e.inv_add_slot = addr.inv_add_slot;
+                e.inv_add_sym = addr.inv_add_sym;
+                e.inv_add_local = addr.inv_add_local;
+                e.inv_add_depth = addr.inv_add_depth;
             },
             .alias => {
                 e.sym = addr.sym;

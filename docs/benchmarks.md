@@ -2008,6 +2008,85 @@ includes every changed workload from the baseline suites.
 | `short_locals` | `rhai-bench-rs` | -20 | +106 | +836 | +4,108 | +1,334 | +10,748 |
 | `short_locals` | `mruby-bench` | -41 | +13 | +104 | +1,765 | +589 | +4,702 |
 
+## Interprocedural dataflow, value folding, loop reassociation, and scoped frame typing
+
+The baseline is `7c08ab1` on `main`. Both revisions used Zig 0.16.0,
+`-Doptimize=ReleaseFast`, `-Drust -Drhai -Dmruby`, the same node catalog,
+and the stock fixture scenarios. Each pair gives baseline → current.
+
+### Suite totals
+
+| Suite | Heap slots | Static instructions | Code bytes | Executed instructions | Executed externs | Weighted cost |
+|---|---:|---:|---:|---:|---:|---:|
+| `std-bench` (14 workloads) | 2,588 → 2,589 | 29,769 → 29,751 | 234,876 → 234,748 | 5,170,946 → 5,142,586 | 1,088,961 → 1,085,890 | 13,139,401 → 13,087,762 |
+| `all` with Rust, Rhai and mruby (36 workloads) | 72,161 → 72,136 | 1,897,268 → 1,893,594 | 14,782,064 → 14,754,248 | 742,419,602 → 738,424,677 | 139,928,270 → 139,069,880 | 1,876,870,513 → 1,866,325,391 |
+
+Standard-suite geometric means (instructions / externs / weighted cost / code bytes / heap slots): `1.0050× / 1.0025× / 1.0035× / 1.0011× / 0.9995×`.
+All-suite geometric means (36 workloads): `1.0021× / 1.0012× / 1.0016× / 1.0018× / 0.9997×`.
+
+### Changed workloads
+
+| Workload | Heap slots | Static instructions | Code bytes | Executed instructions | Executed externs | Weighted cost |
+|---|---:|---:|---:|---:|---:|---:|
+| `wasm-bench` | 700 → 702 | 9,953 → 9,886 | 77,504 → 76,980 | 36,888 → 36,974 | 6,956 → 6,979 | 88,682 → 88,904 |
+| `mandelbrot` | 209 → 210 | 1,082 → 1,078 | 8,508 → 8,476 | 3,424,014 → 3,424,006 | 770,839 → 770,837 | 8,268,012 → 8,267,992 |
+| `image-codec` | 299 → 299 | 3,038 → 3,034 | 24,004 → 23,972 | 1,605,778 → 1,605,682 | 359,164 → 359,140 | 4,055,550 → 4,055,310 |
+| `ragdoll` | 325 → 325 | 3,644 → 3,638 | 28,840 → 28,800 | 9,838,742 → 9,837,914 | 2,266,265 → 2,266,265 | 27,554,176 → 27,553,072 |
+| `blockfall` | 370 → 371 | 4,401 → 4,369 | 34,720 → 34,464 | 459,972 → 459,232 | 97,147 → 96,962 | 1,213,786 → 1,211,936 |
+| `grid-bench` | 314 → 314 | 5,757 → 5,714 | 45,548 → 45,212 | 543,791 → 543,791 | 125,549 → 125,549 | 1,325,977 → 1,325,977 |
+| `wasi-hello` | 1,558 → 1,557 | 33,394 → 33,270 | 261,388 → 260,388 | 41,418 → 41,402 | 7,541 → 7,536 | 92,720 → 92,669 |
+| `wasm-bench-alloc-rs` | 610 → 612 | 10,037 → 10,042 | 78,564 → 78,596 | 554,813 → 555,086 | 113,045 → 113,045 | 1,432,956 → 1,433,332 |
+| `grid-bench-rs` | 316 → 316 | 5,923 → 5,855 | 46,700 → 46,192 | 545,029 → 545,029 | 122,262 → 122,262 | 1,314,150 → 1,314,150 |
+| `bench-wasi-rs` | 2,346 → 2,332 | 63,594 → 63,475 | 496,824 → 495,872 | 536,276 → 536,219 | 92,872 → 92,853 | 1,159,266 → 1,159,078 |
+| `rhai-bench-rs` | 44,938 → 44,958 | 1,216,679 → 1,214,644 | 9,460,664 → 9,445,832 | 602,558,741 → 598,740,986 | 108,490,558 → 107,684,606 | 1,500,640,360 → 1,490,543,589 |
+| `mruby-bench` | 14,429 → 14,392 | 473,045 → 471,886 | 3,701,396 → 3,692,188 | 108,620,551 → 108,473,127 | 24,791,176 → 24,742,021 | 296,825,111 → 296,431,254 |
+| `bench-algo-sort` | 124 → 124 | 842 → 835 | 6,620 → 6,572 | 408,488 → 400,150 | 84,778 → 84,778 | 1,100,511 → 1,089,653 |
+| `bench-algo-dijkstra` | 157 → 158 | 1,241 → 1,230 | 9,832 → 9,752 | 417,433 → 397,411 | 90,745 → 87,674 | 1,080,869 → 1,040,088 |
+
+In addition to the instruction and extern reductions, `scoped_frame_types`
+eliminates all boxed `SystemObjectArray` recursive-frame accesses in both
+interpreter workloads (`8,281,696 → 0` in `rhai-bench-rs` and
+`1,099,150 → 0` in `mruby-bench`), keeping every `Int32` spill in typed
+`SystemInt32Array` columns.
+
+### Per-pass ablations
+
+Each run disabled one pass with `--without`. A positive delta means
+disabling the pass increased that counter relative to the enabled build.
+
+| Disabled pass | Workload | Heap slots | Static instructions | Code bytes | Executed instructions | Executed externs | Weighted cost |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `interproc_dataflow` | `wasm-bench` | 0 | +60 | +476 | +14 | +2 | +28 |
+| `interproc_dataflow` | `blockfall` | 0 | +28 | +224 | +160 | +40 | +400 |
+| `interproc_dataflow` | `wasi-hello` | 0 | +103 | +832 | +7 | +2 | +18 |
+| `interproc_dataflow` | `bench-wasi-rs` | 0 | +59 | +472 | +21 | +7 | +56 |
+| `interproc_dataflow` | `rhai-bench-rs` | -40 | +1,685 | +12,128 | +3,673,191 | +764,294 | +9,702,750 |
+| `interproc_dataflow` | `mruby-bench` | +1 | +1,036 | +8,252 | +146,194 | +48,745 | +390,478 |
+| `value_folding` | `wasm-bench` | 0 | +7 | +48 | 0 | 0 | 0 |
+| `value_folding` | `ragdoll` | 0 | +6 | +40 | +828 | 0 | +1,104 |
+| `value_folding` | `grid-bench` | 0 | +7 | +48 | 0 | 0 | 0 |
+| `value_folding` | `wasm-bench-alloc-rs` | -2 | -5 | -32 | -273 | 0 | -376 |
+| `value_folding` | `grid-bench-rs` | 0 | +35 | +240 | 0 | 0 | 0 |
+| `value_folding` | `rhai-bench-rs` | -1 | +225 | +1,704 | 0 | 0 | 0 |
+| `value_folding` | `mruby-bench` | 0 | +24 | +164 | 0 | 0 | 0 |
+| `value_folding` | `bench-algo-sort` | 0 | +7 | +48 | +8,338 | 0 | +10,858 |
+| `value_folding` | `bench-algo-dijkstra` | 0 | +7 | +48 | +7,738 | 0 | +10,071 |
+| `loop_reassoc` | `wasm-bench` | -2 | 0 | 0 | -100 | -25 | -250 |
+| `loop_reassoc` | `mandelbrot` | -1 | +4 | +32 | +8 | +2 | +20 |
+| `loop_reassoc` | `image-codec` | 0 | +4 | +32 | +96 | +24 | +240 |
+| `loop_reassoc` | `blockfall` | -1 | +4 | +32 | +580 | +145 | +1,450 |
+| `loop_reassoc` | `grid-bench` | 0 | +36 | +288 | 0 | 0 | 0 |
+| `loop_reassoc` | `wasi-hello` | -5 | +12 | +96 | 0 | 0 | 0 |
+| `loop_reassoc` | `grid-bench-rs` | 0 | +33 | +268 | 0 | 0 | 0 |
+| `loop_reassoc` | `bench-wasi-rs` | -1 | +24 | +192 | 0 | 0 | 0 |
+| `loop_reassoc` | `rhai-bench-rs` | -5 | +56 | +448 | 0 | 0 | 0 |
+| `loop_reassoc` | `mruby-bench` | 0 | 0 | 0 | +1,131 | +377 | +3,016 |
+| `loop_reassoc` | `bench-algo-dijkstra` | -1 | +4 | +32 | +12,284 | +3,071 | +30,710 |
+| `scoped_frame_types` | `wasi-hello` | +6 | +10 | +84 | +9 | +3 | +33 |
+| `scoped_frame_types` | `bench-wasi-rs` | +15 | +36 | +288 | +36 | +12 | +132 |
+| `scoped_frame_types` | `rhai-bench-rs` | +28 | +75 | +600 | +75 | +25 | +275 |
+| `scoped_frame_types` | `mruby-bench` | +36 | +99 | +792 | +99 | +33 | +363 |
+
 ## How the numbers are produced
 
 ```sh

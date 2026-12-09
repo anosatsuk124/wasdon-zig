@@ -118,6 +118,9 @@ pub const Conversion = enum {
     }
 };
 
+pub const Reflexive = enum { none, true_, false_, identity, zero };
+pub const EqKind = enum { none, eq, ne };
+
 pub const Info = struct {
     argc: u8 = 255,
     reads: u32 = 0,
@@ -130,6 +133,8 @@ pub const Info = struct {
     inverse: ?[]const u8 = null,
     reflects_heap: bool = false,
     int_op: ?IntOp = null,
+    reflexive: Reflexive = .none,
+    eq_kind: EqKind = .none,
     conversion: ?Conversion = null,
     converts_u32: bool = false,
     bool_to_int: bool = false,
@@ -152,6 +157,33 @@ pub const Info = struct {
         }
         info.effect = classify(&sig, &info);
         info.int_op = IntOp.of(&sig);
+        if (info.effect == .pure and sig.receiver == null and sig.args_len == 2 and
+            eq(u8, sig.args()[0].type_name, sig.args()[1].type_name) and
+            one(sig.args()[0].type_name, numbers) and !one(sig.args()[0].type_name, floats))
+        {
+            const op_ty = sig.args()[0].type_name;
+            if (eq(u8, sig.type_name, op_ty)) {
+                if (eq(u8, sig.ret, "SystemBoolean")) {
+                    if (eq(u8, sig.method, "op_Equality")) {
+                        info.reflexive = .true_;
+                        info.eq_kind = .eq;
+                    } else if (eq(u8, sig.method, "op_Inequality")) {
+                        info.reflexive = .false_;
+                        info.eq_kind = .ne;
+                    } else if (one(sig.method, &.{ "op_LessThanOrEqual", "op_GreaterThanOrEqual" })) {
+                        info.reflexive = .true_;
+                    } else if (one(sig.method, &.{ "op_LessThan", "op_GreaterThan" })) {
+                        info.reflexive = .false_;
+                    }
+                } else if (eq(u8, sig.ret, op_ty) and one(sig.method, &.{ "op_LogicalAnd", "op_LogicalOr" })) {
+                    info.reflexive = .identity;
+                } else if (one(sig.ret, &.{ "SystemInt32", "SystemUInt32" }) and one(sig.method, &.{ "op_Subtraction", "op_LogicalXor" })) {
+                    info.reflexive = .zero;
+                }
+            } else if (eq(u8, sig.type_name, "SystemMath") and eq(u8, sig.ret, op_ty) and one(sig.method, &.{ "Min", "Max" })) {
+                info.reflexive = .identity;
+            }
+        }
         info.conversion = std.StaticStringMap(Conversion).initComptime(.{
             .{ "SystemConvert.__ToInt64__SystemInt32__SystemInt64", .widen },
             .{ "SystemConvert.__ToInt32__SystemInt64__SystemInt32", .narrow },

@@ -6478,3 +6478,114 @@ test "two pending halfword loads feed one operator in operand order" {
     try testing.expectEqual(Value{ .int32 = -32767 }, p.global("__G__g2"));
     try testing.expectEqual(1, externCount(&p, "SystemUInt16.__op_Subtraction__SystemUInt16_SystemUInt16__SystemInt32"));
 }
+
+test "interproc_dataflow propagates recursive parameter and return bounds" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const m0 = wasm.instruction.MemArg{ .@"align" = 0, .offset = 0 };
+    const m4 = wasm.instruction.MemArg{ .@"align" = 0, .offset = 4 };
+    const i_ii = wasm.types.FuncType{ .params = &.{ .i32, .i32 }, .results = &.{.i32} };
+    const mod = try callModule(arena.allocator(), &.{
+        // f0 (run): writes mem[16] = 5, mem[20] = 7, calls recursive f1(16, 4), checks f2(16) <u 10
+        .{ .ty = void_type, .body = &.{
+            .{ .i32_const = 16 }, .{ .i32_const = 5 },  .{ .i32_store = m0 },
+            .{ .i32_const = 20 }, .{ .i32_const = 7 },  .{ .i32_store = m0 },
+            .{ .i32_const = 16 }, .{ .i32_const = 4 },  .{ .call = 1 },
+            .{ .global_set = 0 }, .{ .i32_const = 16 }, .{ .call = 2 },
+            .{ .i32_const = 10 }, .i32_lt_u,            .{ .global_set = 1 },
+        } },
+        // f1 (recursive): reads mem[ptr + 4] and recurses with (ptr, n - 1)
+        .{ .ty = i_ii, .body = &.{
+            .{ .local_get = 1 },                                     .i32_eqz,
+            ifElse(null, &.{ .{ .i32_const = 0 }, .return_ }, null), .{ .local_get = 0 },
+            .{ .i32_load = m4 },                                     .{ .local_get = 0 },
+            .{ .local_get = 1 },                                     .{ .i32_const = 1 },
+            .i32_sub,                                                .{ .call = 1 },
+            .i32_add,
+        } },
+        // f2 (helper returning byte in 0..255)
+        .{ .ty = i_i, .body = &.{
+            .{ .local_get = 0 }, .{ .i32_load8_u = m0 },
+        } },
+    }, &.{}, null);
+    const guard_sig = "SystemConvert.__ToUInt32__SystemInt32__SystemUInt32";
+    const xor_sig = "SystemInt32.__op_LogicalXor__SystemInt32_SystemInt32__SystemInt32";
+    var guards_on: u64 = 0;
+    var guards_off: u64 = 0;
+    for ([_]bool{ false, true }) |off| {
+        var p = try loadWith(mod, unrolled(0), .{
+            .interproc_dataflow = off,
+            .inlining = true,
+            .recursion_peel = true,
+            .unsigned_locals = true,
+        });
+        defer p.deinit();
+        try testing.expect(try p.vm.runEvent("run"));
+        try testing.expectEqual(Value{ .int32 = 28 }, p.global("__G__g0"));
+        try testing.expectEqual(Value{ .int32 = 1 }, p.global("__G__g1"));
+        if (off) {
+            guards_off = externCount(&p, guard_sig);
+        } else {
+            guards_on = externCount(&p, guard_sig);
+            try testing.expectEqual(@as(u64, 0), externCount(&p, xor_sig));
+        }
+    }
+    try testing.expect(guards_on < guards_off);
+}
+
+test "loop_reassoc hoists invariant base offset out of indexed loop" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const m0 = wasm.instruction.MemArg{ .@"align" = 0, .offset = 0 };
+    const m4 = wasm.instruction.MemArg{ .@"align" = 0, .offset = 4 };
+    // Initialize 4 structs at base=32 (stride 8, field at +4) and sum field+4 in a loop.
+    const body = [_]I{
+        .{ .i32_const = 36 }, .{ .i32_const = 10 }, .{ .i32_store = m0 },
+        .{ .i32_const = 44 }, .{ .i32_const = 20 }, .{ .i32_store = m0 },
+        .{ .i32_const = 52 }, .{ .i32_const = 30 }, .{ .i32_store = m0 },
+        .{ .i32_const = 60 }, .{ .i32_const = 40 }, .{ .i32_store = m0 },
+        .{ .global_get = 0 }, .{ .i32_const = 255 }, .i32_and, .{ .local_set = 0 }, // base in 0..255 (invariant in loop)
+        .{ .i32_const = 0 }, .{ .local_set = 1 }, // i = 0
+        .{ .i32_const = 0 }, .{ .local_set = 2 }, // sum = 0
+        loop(&.{
+            // sum += mem[(base + ((i & 3) << 3)) + 4]
+            .{ .local_get = 2 },
+            .{ .local_get = 0 },
+            .{ .local_get = 1 },
+            .{ .i32_const = 3 },
+            .i32_and,
+            .{ .i32_const = 3 },
+            .i32_shl,
+            .i32_add,
+            .{ .i32_load = m4 },
+            .i32_add,
+            .{ .local_set = 2 },
+            .{ .local_get = 1 },
+            .{ .i32_const = 1 },
+            .i32_add,
+            .{ .local_tee = 1 },
+            .{ .global_get = 1 },
+            .i32_lt_s,
+            .{ .br_if = 0 },
+        }),
+        .{ .local_get = 2 }, .{ .global_set = 2 },
+    };
+    const mod = try simpleModule(arena.allocator(), &.{ .i32, .i32, .i32 }, &.{.{ .count = 3, .ty = .i32 }}, &body);
+    const add_sig = "SystemInt32.__op_Addition__SystemInt32_SystemInt32__SystemInt32";
+    var adds_on: u64 = 0;
+    var adds_off: u64 = 0;
+    for ([_]bool{ false, true }) |off| {
+        var p = try loadWith(mod, null, .{
+            .loop_reassoc = off,
+            .iv_strength_reduction = true,
+            .loop_unroll = true,
+        });
+        defer p.deinit();
+        _ = p.vm.setVar("__G__g0", .{ .int32 = 32 });
+        _ = p.vm.setVar("__G__g1", .{ .int32 = 4 });
+        try testing.expect(try p.vm.runEvent("run"));
+        try testing.expectEqual(Value{ .int32 = 100 }, p.global("__G__g2"));
+        if (off) adds_off = externCount(&p, add_sig) else adds_on = externCount(&p, add_sig);
+    }
+    try testing.expect(adds_on < adds_off);
+}
