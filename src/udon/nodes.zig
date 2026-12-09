@@ -216,6 +216,26 @@ fn portOf(text: []const u8, first: bool, generic: bool, event: bool) Port {
     };
 }
 
+/// Ordered SDK operand ports, including receivers and every out/ref operand.
+pub const Ports = struct {
+    fields: std.mem.SplitIterator(u8, .scalar),
+    first: bool = true,
+    generic: bool,
+
+    pub fn next(self: *Ports) ?Port {
+        const field = self.fields.next() orelse return null;
+        const port = portOf(field, self.first, self.generic, false);
+        self.first = false;
+        return port;
+    }
+};
+
+pub fn ports(name: []const u8) ?Ports {
+    var fields = std.mem.splitScalar(u8, lookup(name) orelse return null, '\t');
+    _ = fields.next();
+    return .{ .fields = fields, .generic = genericName(name) };
+}
+
 fn genericName(name: []const u8) bool {
     const dot = std.mem.indexOf(u8, name, ".__") orelse return false;
     const method_end = std.mem.indexOfPos(u8, name, dot + 3, "__") orelse return false;

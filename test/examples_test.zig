@@ -92,18 +92,11 @@ test "the Unity Linux console boots in bounded events and reload starts fresh" {
 }
 
 test "the Unity assets hold the current example binaries" {
-    inline for (.{ "wasm-bench", "udon-orbit", "pi", "mandelbrot", "image-codec", "ragdoll", "blockfall", "bench-zig", "wasi-hello", "sort-bench-zig", "grid-bench" }) |name| {
-        try expectUnityAsset(name, @embedFile("unity/" ++ name ++ ".wasm"));
+    inline for (fixtures.examples) |ex| {
+        if (comptime fixtures.hasUnityAsset(ex)) {
+            try expectUnityAsset(ex.name, @embedFile("unity/" ++ ex.name ++ ".wasm"));
+        }
     }
-    const with_rust = comptime fixtures.find("sort-bench-rs") != null;
-    if (with_rust) {
-        try expectUnityAsset("sort-bench-rs", @embedFile("unity/sort-bench-rs.wasm"));
-        try expectUnityAsset("grid-bench-rs", @embedFile("unity/grid-bench-rs.wasm"));
-    }
-    // Every example with an asset is in the list above.
-    var with_asset: usize = 0;
-    for (fixtures.examples) |ex| with_asset += @intFromBool(fixtures.hasUnityAsset(ex));
-    try testing.expectEqual(@as(usize, 11) + @as(usize, if (with_rust) 2 else 0), with_asset);
 }
 
 test "every Julia gallery lane is valid Udon Assembly and renders the reference kernel" {

@@ -28,11 +28,35 @@ conversions with sign extension and non-trapping truncation, locals,
 `block`/`loop`/`if`/`br_if`/`br_table`, direct calls with bounded
 recursion, and loads and stores of every width and alignment. The same
 program is evaluated by a reference interpreter while it is generated.
-The differential test also draws the translator options that only trade
-speed for size (`Options.disable`, `optimize`, `recursion_unroll`): every
-combination must compute the same result. `harness.zig` gives both modes
-one byte source and a step budget, so a fuzzer input and a seed replay
-identically.
+Every normal module runs under the default translator options, all 23
+`Disable` fields set with `optimize = false`, and a random subset of disabled
+passes with `int64_xor_hash = true` and randomized recursion unrolling.
+All three results must equal the reference memory and exported globals.
+Debug runs 8 deterministic modules; ReleaseSafe runs 500.
+
+The generator includes direct local addresses and repeated offsets
+(`address_cse`, `scalar_addressing`, `derived`), byte loads and Boolean locals
+(`byte_operators`, `bool_locals`, `masks`), counted and sentinel loops
+(`induction`, `loop_offsets`, `loop_strip_mining`, `loop_paths`), nested
+invariant expressions (`loop_invariants`), wide arithmetic and repeated low
+words (`narrowing`, `projection_cse`, `local_projections`), constant and dynamic
+table calls (`direct_table_calls`), value-carrying and loop `br_table`
+(`jump_tables`), bounded recursion with live values (`frame_constants`,
+`liveness`, `stack_return`, `typed_frames`, `unroll`), and load/store pairs
+(`pending_loads`, `memory_copies`). Passive segments exercise `memory.init`
+and `data.drop`. These are input shapes targeting the passes, not assertions
+that every pass fires on every module.
+
+A second differential target checks runtime-trap agreement using OOB loads
+and stores, 33-bit effective addresses, null and mismatched indirect calls,
+`unreachable`, integer division by zero and signed overflow, and trapping
+float-to-integer conversions. Unsigned conversion inputs avoid the documented
+boundary deviations in `spec_numeric_conversion.md`. Each case also has a
+non-trapping variant. Explicit WebAssembly trap logs and VM faults count as
+traps; translation errors, checker findings and step limits never do.
+Non-trapping cases compare full memory and exported globals as above.
+Debug runs 48 cases; ReleaseSafe runs 1,000. `harness.zig` supplies both modes
+with the same byte source and step budget for deterministic replay.
 
 ## When a target fails
 

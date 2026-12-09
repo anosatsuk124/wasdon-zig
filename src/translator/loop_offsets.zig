@@ -34,7 +34,8 @@ pub fn plan(arena: Allocator, body: []const I, first: u32, live_out: std.Dynamic
         if (c.limit != none and written(body, c.limit)) continue;
         // The biased representation removes both sign flips in an unsigned
         // comparison. A plain address removes each per-element base addition.
-        if (c.ordered and bounded(result.body, c, 0, true) != null) {
+        var exits: [64]u3 = @splat(0);
+        if (c.ordered and bounded(result.body, c, &exits, 0, unguarded) != null) {
             c.until_limit = true;
         }
         if (c.ordered and !c.until_limit) {
@@ -152,38 +153,47 @@ fn scan(body: []const I, c: *Cursor) bool {
     return true;
 }
 
-// Explore the path on which index < limit is false. If no increment
-// is reachable there, a unit-stride index can be tested for inequality
-// with its sentinel. Only accept this one order relation for every use
-// of the limit. Other writes or non-unit steps invalidate the proof.
-fn bounded(body: []const I, c: Cursor, depth: u32, reachable: bool) ?u64 {
-    if (depth >= 60) return null;
-    var flow: u64 = @intFromBool(reachable); // bit 0 falls through; bit d+1 branches to label d
+// Each reachable path has either not passed the bound, passed it without
+// advancing, or advanced once. Joining unions these possibilities.
+const unguarded: u3 = 1;
+const guarded: u3 = 2;
+const advanced: u3 = 4;
+
+fn bounded(body: []const I, c: Cursor, exits: *[64]u3, depth: usize, entry: u3) ?u3 {
+    if (depth == exits.len) return null;
+    var flow = entry;
     for (body, 0..) |ins, i| {
-        const active = flow & 1 != 0;
         if (pair(body[i..], c.index)) |other| {
             if (other == c.limit and body[i + 2] != .i32_add and
                 !(body[i].local_get == c.index and body[i + 2] == .i32_lt_u)) return null;
         }
         if (step(body[i..]) == c.index and body[i + 1].i32_const != 1) return null;
+        const checks_bound = i >= 3 and body[i - 3] == .local_get and body[i - 3].local_get == c.index and
+            body[i - 2] == .local_get and body[i - 2].local_get == c.limit and body[i - 1] == .i32_lt_u;
+        const taken = if (checks_bound and flow & unguarded != 0) (flow & ~unguarded) | guarded else flow;
+        const missed = if (checks_bound) flow & ~guarded else flow;
         switch (ins) {
-            .local_set, .local_tee => |l| if (active and l == c.index) return null,
+            .local_set, .local_tee => |l| if (l == c.index and flow != 0) {
+                if (flow != guarded) return null;
+                flow = advanced;
+            },
             .block => |b| {
-                const child = bounded(b.body, c, depth + 1, active) orelse return null;
-                if (active) flow = (flow & ~@as(u64, 1)) | (child & 1) | (child >> 1);
+                exits[depth] = 0;
+                flow = bounded(b.body, c, exits, depth + 1, flow) orelse return null;
+                flow |= exits[depth];
             },
-            .if_, .br_table, .loop => return null,
+            .if_ => |b| {
+                exits[depth] = 0;
+                const yes = bounded(b.then_body, c, exits, depth + 1, taken) orelse return null;
+                const no = if (b.else_body) |e| bounded(e, c, exits, depth + 1, missed) orelse return null else missed;
+                flow = yes | no | exits[depth];
+            },
+            .br_table, .loop => return null,
             .br, .br_if => |d| {
-                if (d >= 60) return null;
-                const always_false = ins == .br_if and i >= 3 and
-                    body[i - 3] == .local_get and body[i - 3].local_get == c.index and
-                    body[i - 2] == .local_get and body[i - 2].local_get == c.limit and body[i - 1] == .i32_lt_u;
-                if (active and !always_false) {
-                    if (ins == .br) flow &= ~@as(u64, 1);
-                    flow |= @as(u64, 2) << @intCast(d);
-                }
+                if (d < depth) exits[depth - 1 - d] |= if (ins == .br_if) taken else flow;
+                flow = if (ins == .br_if) missed else 0;
             },
-            .return_, .unreachable_ => flow &= ~@as(u64, 1),
+            .return_, .unreachable_ => flow = 0,
             else => {},
         }
     }

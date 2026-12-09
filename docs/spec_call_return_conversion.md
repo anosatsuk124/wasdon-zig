@@ -25,7 +25,7 @@ Each reachable function owns a fixed set of heap slots:
 |---|---|---|
 | parameter *i* | `__{fn}_P{i}__` | by WASM type |
 | declared local *i* (index continues after the parameters) | `__{fn}_L{i}__` | by WASM type |
-| temporary | `__{fn}_T{n}__` | whatever the value needs |
+| temporary | `__tmp_{type}_{n}` or `__{fn}_T{n}__` | whatever the value needs |
 | return address (only in `indirect` mode, §4) | `__{fn}_RA__` | `SystemUInt32` |
 
 `{fn}` is the function's export name, else its name from the `name` section,
@@ -86,9 +86,11 @@ Three rules keep this correct:
    rewritten (to a local, a parameter slot, a join slot, a return register)
    only if that extern is still the last instruction emitted.
 
-Temporaries are pooled per function and per Udon type and reused as soon as
-their entry is consumed, so a slot is only ever used at one type
-(`docs/udon_vm.md` §3).
+Consumed temporaries return to a pool of their Udon type. Functions can
+share a physical slot when its values die before calls. A temporary that
+carries an operand across a call gets a private slot, and recursion saves
+the live value in the caller's frame. Ref/out write-backs retain their
+inputs across host calls. `--without shared_temps` uses private pools.
 
 ## 4. Calls and returns
 
@@ -98,7 +100,7 @@ their entry is consumed, so a slot is only ever used at one type
 |---|---|---|---|
 | `halt` | only Udon events call the function | `JUMP, 0xFFFFFFFC` | nothing |
 | `direct` | exactly one call site, not in the function table | `JUMP` to the label after that call site | nothing |
-| `stack` | the function can be active more than once (it is on a call-graph cycle, §6) and is not in the function table | `PUSH, __return_to; COPY; JUMP_INDIRECT, __return_to` | `PUSH` a return-address constant and leave it there |
+| `stack` | a non-table function needs a dynamic return address | `PUSH, __return_to; COPY; JUMP_INDIRECT, __return_to` | `PUSH` a return-address constant and leave it there |
 | `indirect` | everything else | `JUMP_INDIRECT, __{fn}_RA__` | `COPY` a return-address constant into `__{fn}_RA__` |
 
 In `stack` mode the return address lives on the Udon VM's own stack — the
@@ -128,6 +130,8 @@ JUMP, <callee entry>
 
 The last argument is passed first; if it was just computed, its computation
 writes the parameter slot directly (§3 rule 3) and no `COPY` is emitted.
+A private direct callee can use unsigned integer parameter slots when the
+caller and callee benefit from carrying the same representation.
 
 ### Results
 
@@ -136,6 +140,8 @@ A function leaves result *k* in the **return register** `__ret{k}_{type}`
 next instruction usually consumes it straight from the register; it is
 copied to a temporary only if another call intervenes. Returning a value
 that was just computed retargets the computation to the register.
+A private direct callee with one unsigned result has a typed return slot.
+Its callers track the slot across intervening calls using the same rules.
 
 ### `call_indirect`
 
@@ -177,7 +183,7 @@ function performs an indirect call.
 | `br` | move carried values to the target's join slots, `JUMP` |
 | `br_if` (no values) | `PUSH !cond; JUMP_IF_FALSE target` — or, with only `cond` at hand, `PUSH cond; JUMP_IF_FALSE skip; JUMP target; skip:` |
 | `br_if` (values / return) | `PUSH cond; JUMP_IF_FALSE skip`, copy values, `JUMP target` |
-| `br_table` | fewer than five non-default cases: one equality test per case; otherwise an indexed jump (below) |
+| `br_table` | indexed dispatch for a small proven domain or at least five non-default cases, otherwise one equality test per non-default case |
 | `return` | results to return registers, then return (§4) |
 | `unreachable` | `JUMP` to the trap routine (logs an error, ends the event) |
 
@@ -204,17 +210,19 @@ slot holds the other sense and the comparison cannot be swapped (a float
 last instruction), the branch is emitted as a `JUMP_IF_FALSE` over an
 unconditional `JUMP`. That is one extra cheap instruction on one of the two
 paths, where `SystemBoolean.op_UnaryNegation` would be an extern on both.
-`if` and `select` do the same.
+A two-arm `if` or a `select` can exchange arms to use the available Boolean directly.
 
 **A local that only holds a condition is a Boolean.** Compilers often
 compute a loop's exit condition early and test it after the last statements
 of the body — `c = n < 4; n -= 2; br_if c` — which stores the condition in
 a local. As an `i32` that costs a conversion at the store and a comparison
 with zero at the test. `liveness.boolLocals` finds the locals of which
-every stored value comes straight from a comparison (or is the constant 0
-or 1) and every read goes straight into `br_if`, `if`, `select` or
-`i32.eqz`; these are declared `SystemBoolean`, the comparison writes them
-directly, and the test reads them directly. Parameters never qualify.
+all definitions preserve a Boolean value. Comparisons, Boolean constants,
+copies, bitwise Boolean operators and selects of Booleans qualify.
+`local.tee` leaves the same value on the operand stack. A corresponding
+byte analysis accepts byte loads, small constants, byte copies and
+masking with a byte-sized mask. Both analyses follow copies to a fixed
+point. Parameters never qualify.
 
 **A byte in memory is tested where it lies.** A condition that is an
 unsigned byte load (`if (flags[i])`, `while (*p)`) becomes one
@@ -241,6 +249,12 @@ assembled; the init routine decodes it once and cuts each table out with
 one constructor and one `Buffer.BlockCopy`. A case that leaves the function
 points at a return sequence emitted after the jump. A constant index is
 resolved at translation time and becomes a plain `br`.
+
+For three or more labels, an index proven to lie in `[0, M]` with
+`M ≤ 255` can use exactly `M + 1` entries. Unused indices map to the
+default target, including a return when the default leaves the function.
+This path needs one array get and one indirect jump.
+`--without direct_jump_tables` disables the bounded-domain extension.
 
 **Carried values are made ready before the paths part.** The code between
 the test of a `br_if` (or the dispatch of a `br_table`) and the jump runs
@@ -284,18 +298,27 @@ The recursion stack is stored by column: `__frame{k}` holds the *k*-th saved
 slot of every active frame, indexed by one counter (`__frame_depth`). After
 lowering all functions and trampolines, `src/translator/frames.zig` analyzes
 `COPY` edges and `EXTERN` outputs so columns storing proven scalar value
-types (`Int32`, `Int64`, `Single`, `Double`, `UInt32`, and where present in
+types (`Int32`, `Int64`, `Single`, `Double`, `UInt32`, `UInt64`, and where present in
 the catalog `Boolean` and `Byte`) use typed arrays (`SystemInt32Array`, …)
 instead of `SystemObjectArray`, eliminating managed boxing and GC allocation
 (`--without typed_frames` keeps `SystemObjectArray`). Slots that may carry
-opaque SDK handles, mixed types, or `ref`/`out` writes stay in
-`SystemObjectArray`. When different callers save different types at the same
+opaque SDK handles, mixed types, or dynamically typed `ref`/`out` writes stay in
+`SystemObjectArray`. A concrete `Int32Ref` output, such as the remainder from
+`Math.DivRem`, preserves its argument slot’s scalar type. When different callers save different types at the same
 ordinal `k`, additional typed arrays `__frame{k}_{Type}` are declared. Live
 locals whose reaching value is a known literal are restored with `COPY` on
 return rather than spilled to frame columns (`--without frame_constants`).
 Saving *n* slots is therefore *n* + 1 externs and restoring them *n* + 1 —
 one `Set` or `Get` per slot plus the counter — where a single stack with a
 moving top needs two per slot each way.
+
+Consecutive re-entrant calls in straight-line code can reuse saved values.
+An unchanged slot keeps its column even when the next call has a different
+live set. An intervening read or call argument still needs the first
+restore. A write requires a fresh save. When every intermediate array
+access is redundant and the intervening instructions cannot trap, the two
+calls also share the depth increment. `--without frame_coalescing`
+restores independent spills.
 
 **Only live slots are saved.** The slots are
 
@@ -331,6 +354,55 @@ caller's component cost nothing extra.
 if no function is ever actually re-entered; it exists for programs where
 indirect calls make the conservative call graph look cyclic.
 
+### Self-tail calls and direct-call inlining
+
+After linking WASI shims and resolving constant table calls, the translator
+computes reachability from the event bindings and module start. A direct
+self-call followed by a return, or at the end of an arm that returns its
+result, can reuse the current activation. The arguments have already been
+evaluated. Reverse-order stores assign them to the parameters, then typed
+zeroes reset declared locals whose incoming values are live. A branch starts
+the next iteration. A result block retains the original function label for
+branches, including branch tables. This also works in functions with a mix
+of tail and non-tail calls. Only the remaining recursive calls can need
+frames. Use `--without tail_rec` to retain the recursive calls.
+
+Direct-call inlining visits callees before callers. It copies a callee with
+one reachable call site, up to 512 Wasm instructions, when it has no table
+entry, event binding or start role. Other sites can copy up to 40 instructions,
+or 80 inside a loop. For those sites the caller gets a growth allowance equal
+to its initial size, clamped to 40–512 instructions. The shared duplication
+allowance is 8,192 instructions. Both allowances charge for parameter and
+local initialization. The inliner also caps local count and expanded site
+size. Imports, recursive callees and multi-result calls retain their calls.
+
+Each copied site has fresh typed locals. Its entry assigns parameters and
+resets any declared locals that can be read before assignment, including on
+repeated visits to the same site. A result-typed block replaces the implicit
+function label. A return branches to that block, leaving the caller's earlier
+operands and continuation intact. Recomputing reachability removes the code
+and heap slots of helpers whose last call disappeared. Use
+`--without inlining` to measure the effect independently.
+
+### One level of self-recursion inlining
+
+Before recursive function cloning, a reachable function that calls itself
+directly can inline one level at each self-call. A call that immediately
+reaches the base case then returns through a local block. Calls in the
+copied body still use the function entry. Each site has separate parameter
+and local slots, with the same initialization and return handling as
+ordinary direct-call inlining.
+
+The function must be the sole member of its recursive component, have at
+most one result, and have no event binding. Functions converted by the
+tail-recursion pass keep their existing loop. The pre-expansion budget
+is 40 cost units. A scalar load counts as three units and a store as
+four to account for their Udon address and byte operations. Other Wasm
+instructions count as one. The estimated cost over all copied sites and
+the final instruction count, including local initialization, must each
+fit within 140. The recursive cloning budget below applies to the expanded
+body. Use `--without recursion_peel` to measure this pass independently.
+
 ### The first levels save nothing
 
 Frames are saved because both activations of a function use the same
@@ -354,7 +426,7 @@ deeper than the copies simply continues in the original.
 
 A function qualifies when
 
-- it calls itself directly, and is the only member of its call-graph
+- it remains reachable after inlining, calls itself directly, and is the only member of its call-graph
   component — nothing it calls, directly or through the table, can lead
   back to it;
 - 16 copies of it fit in the budget of 2048 WebAssembly instructions, i.e.

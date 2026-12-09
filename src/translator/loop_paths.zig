@@ -135,10 +135,19 @@ pub fn optimize(a: *A, head: Label, dead: anytype, backend: anytype, loop_site: 
                 const signature = udon.nodes.parseSignature(a.externs.items[ins.arg]) orelse return false;
                 const numeric = numericOperator(signature);
                 const array = std.mem.endsWith(u8, signature.type_name, "Array");
-                if (numeric or (array and std.mem.eql(u8, signature.method, "Get"))) {
+                const scalar = signature.returnsValue() and udon.nodes.AbiType.of(signature.ret) != .handle and
+                    (std.mem.eql(u8, signature.type_name, "SystemMath") or std.mem.eql(u8, signature.type_name, "SystemConvert") or
+                        (std.mem.eql(u8, signature.type_name, "SystemBitConverter") and std.mem.startsWith(u8, signature.method, "To")));
+                for (signature.args()) |arg| {
+                    if (arg.is_ref) return false;
+                    if (scalar and udon.nodes.AbiType.of(arg.type_name) == .handle and
+                        !std.mem.eql(u8, arg.type_name, "SystemByteArray")) return false;
+                }
+                if (numeric or scalar or (array and std.mem.eql(u8, signature.method, "Get"))) {
                     if (args.len < 2) return false;
                     op.writes = args[args.len - 1].arg;
-                } else if (!(array and std.mem.eql(u8, signature.method, "Set"))) return false;
+                } else if (!(array and std.mem.eql(u8, signature.method, "Set")) and
+                    !std.mem.eql(u8, a.externs.items[ins.arg], "SystemBuffer.__BlockCopy__SystemArray_SystemInt32_SystemArray_SystemInt32_SystemInt32__SystemVoid")) return false;
                 // A scratch Boolean consumed only by this following jump
                 // can disappear with the comparison. It is dead on exit.
                 if (g.ntests < max_tests and args.len == 3 and numeric and
@@ -276,9 +285,12 @@ fn stripPlan(g: *const Graph, a: *A, raw: []const Instr, one: Sym) ?Strip {
 
 fn emitStrips(g: *const Graph, a: *A, raw: []const Instr, plan: Strip, backend: anytype, done: Label, loop_site: anytype) !void {
     const factor = 4;
-    const span = try backend.freshTemp("SystemInt32");
-    const stop = try backend.freshTemp("SystemInt32");
-    const flag = try backend.freshTemp("SystemBoolean");
+    const span_temp = try backend.loopTemp("SystemInt32", raw);
+    const span = span_temp.sym;
+    const stop_temp = try backend.loopTemp("SystemInt32", raw);
+    const stop = stop_temp.sym;
+    const flag_temp = try backend.loopTemp("SystemBoolean", raw);
+    const flag = flag_temp.sym;
     const dead_update = try finalDead(g, a, raw, backend, loop_site);
     const guard = try a.newLabel();
     const scalar = try a.newLabel();
@@ -311,7 +323,8 @@ fn emitStrips(g: *const Graph, a: *A, raw: []const Instr, plan: Strip, backend: 
     const entries = try backend.t.arena().alloc(Label, factor + 1);
     entries[0] = scalar; // Zero trips in a do-while with i32 wrap denote 2^32 iterations.
     for (entries[1..]) |*entry| entry.* = try a.newLabel();
-    const target = try backend.freshTemp("SystemUInt32");
+    const target_temp = try backend.loopTemp("SystemUInt32", raw);
+    const target = target_temp.sym;
     try a.call("SystemUInt32Array.__Get__SystemInt32__SystemUInt32", &.{ try backend.t.jumpTable(entries), span, target });
     try a.jumpIndirect(target);
     const unknown: [max_ins]?bool = @splat(null);
@@ -322,6 +335,7 @@ fn emitStrips(g: *const Graph, a: *A, raw: []const Instr, plan: Strip, backend: 
     }
     try a.jump(done);
     a.bind(scalar);
+    for ([_]@TypeOf(span_temp){ span_temp, stop_temp, flag_temp, target_temp }) |tmp| try backend.release(tmp);
 }
 
 // With the latch peeled off, the last iteration is an acyclic CFG. Drop

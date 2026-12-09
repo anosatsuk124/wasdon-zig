@@ -29,9 +29,18 @@ pub const Config = struct {
     disable: translator.Disable = .{},
     optimize: bool = true,
     unroll: ?u32 = null,
+    int64_xor_hash: bool = false,
+    trap_suite: bool = false,
+    expect_trap: bool = false,
+
+    fn plain() Config {
+        var c: Config = .{ .optimize = false };
+        inline for (@typeInfo(translator.Disable).@"struct".fields) |f| @field(c.disable, f.name) = true;
+        return c;
+    }
 
     fn draw(src: *Src) Config {
-        var c: Config = .{};
+        var c: Config = .{ .int64_xor_hash = true };
         inline for (@typeInfo(translator.Disable).@"struct".fields) |f| {
             @field(c.disable, f.name) = src.chance(1, 8);
         }
@@ -45,7 +54,7 @@ pub const Config = struct {
     }
 
     fn describe(c: Config, w: *std.Io.Writer) !void {
-        try w.print("optimize={} recursion_unroll={?d} disable={{", .{ c.optimize, c.unroll });
+        try w.print("optimize={} recursion_unroll={?d} int64_xor_hash={} trap_suite={} disable={{", .{ c.optimize, c.unroll, c.int64_xor_hash, c.trap_suite });
         inline for (@typeInfo(translator.Disable).@"struct".fields) |f| {
             if (@field(c.disable, f.name)) try w.writeAll(" " ++ f.name);
         }
@@ -92,6 +101,7 @@ pub fn runOne(a: Allocator, bytes: []const u8, want: gen.Outcome, exported: []co
         .strict = true,
         .optimize = cfg.optimize,
         .disable = cfg.disable,
+        .int64_xor_hash = cfg.int64_xor_hash,
         .diagnostics = &diag,
     }) catch |e| return .{ .translate = try std.fmt.allocPrint(a, "{t}: {s}", .{ e, diag.message }) };
 
@@ -111,11 +121,15 @@ pub fn runOne(a: Allocator, bytes: []const u8, want: gen.Outcome, exported: []co
     defer vm.deinit();
     const found = vm.runEvent("_start") catch |e| switch (e) {
         error.StepLimit => return .hang,
-        error.UdonFault => return .{ .fault = try a.dupe(u8, if (vm.fault) |f| f.message else "?") },
+        error.UdonFault => return if (cfg.expect_trap) null else .{ .fault = try a.dupe(u8, if (vm.fault) |f| f.message else "?") },
         else => return e,
     };
     if (!found) return .{ .mismatch = "_start is not an exported event" };
 
+    // Explicit WASM traps log and halt the event; CLR numeric/array traps fault.
+    if (std.mem.indexOf(u8, try vm.logText(), "wasdon: WebAssembly trap") != null)
+        return if (cfg.expect_trap) null else .{ .fault = "WebAssembly trap" };
+    if (cfg.expect_trap) return .{ .mismatch = "reference trapped but translation completed" };
     var msg: std.Io.Writer.Allocating = .init(a);
     const w = &msg.writer;
     const mem = vm.getVar("__G__memory") orelse return .{ .mismatch = "no __G__memory" };
@@ -186,16 +200,18 @@ fn attempt(a: Allocator, mod: *const gen.Module, mask: *const gen.Mask, cfg: Con
     var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer scratch.deinit();
     const s = scratch.allocator();
-    const want = gen.evaluate(s, mod, mask, fuel) catch |e| switch (e) {
+    var actual_cfg = cfg;
+    const want: gen.Outcome = gen.evaluate(s, mod, mask, fuel) catch |e| switch (e) {
         error.OutOfFuel => return null,
-        error.Trap => {
-            std.debug.print("reference trapped: the generator made a program that traps\n", .{});
-            return e;
+        error.Trap => trap_outcome: {
+            if (!cfg.trap_suite) return null; // A shrink candidate can introduce a trap.
+            actual_cfg.expect_trap = true;
+            break :trap_outcome .{ .memory = &.{}, .globals = &.{}, .steps = fuel };
         },
         else => return e,
     };
     const bytes = try gen.encode(s, mod, mask);
-    const failure = try runOne(s, bytes, want, try exportedGlobals(s, mod), cfg) orelse return null;
+    const failure = try runOne(s, bytes, want, try exportedGlobals(s, mod), actual_cfg) orelse return null;
     // Messages outlive the scratch arena.
     return switch (failure) {
         .hang => .hang,
@@ -204,15 +220,31 @@ fn attempt(a: Allocator, mod: *const gen.Module, mask: *const gen.Mask, cfg: Con
 }
 
 fn testOne(src: *Src) anyerror!void {
+    return testGenerated(src, false);
+}
+
+fn testTrap(src: *Src) anyerror!void {
+    return testGenerated(src, true);
+}
+
+fn testGenerated(src: *Src, traps: bool) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const mod = try gen.generate(a, src);
-    const cfg = Config.draw(src);
+    const mod = if (traps) try gen.generateTrap(a, src) else try gen.generate(a, src);
     var mask = try gen.Mask.init(a, &mod);
-    const failure = try attempt(a, &mod, &mask, cfg) orelse return;
-    try report(a, &mod, &mask, cfg, failure);
-    return error.TranslationMismatch;
+    // Require successful generation before shrinking; shrink candidates may trap.
+    if (!traps) _ = gen.evaluate(a, &mod, &mask, fuel) catch |e| switch (e) {
+        error.OutOfFuel => return,
+        else => return e,
+    };
+    for ([_]Config{ .{}, Config.plain(), Config.draw(src) }) |base| {
+        var cfg = base;
+        cfg.trap_suite = traps;
+        const failure = try attempt(a, &mod, &mask, cfg) orelse continue;
+        try report(a, &mod, &mask, cfg, failure);
+        return error.TranslationMismatch;
+    }
 }
 
 /// Shrink, then print the reproducer.
@@ -390,7 +422,7 @@ test "regression: a load copied by a store to a hoisted address keeps its source
 }
 
 test "fuzz: translator agrees with the reference interpreter" {
-    try harness.run(testOne, &corpus, harness.iterations(24));
+    try harness.run(testOne, &corpus, if (@import("builtin").mode == .Debug) 8 else 500);
 }
 
 test "generated programs evaluate, encode and parse" {
@@ -414,4 +446,8 @@ test "generated programs evaluate, encode and parse" {
     }
     // Programs the reference gives up on are rare.
     try std.testing.expect(dropped < 10);
+}
+
+test "fuzz: runtime traps agree with the reference interpreter" {
+    try harness.run(testTrap, &corpus, if (@import("builtin").mode == .Debug) 48 else 1000);
 }

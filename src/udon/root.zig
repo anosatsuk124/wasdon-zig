@@ -9,6 +9,7 @@
 
 const std = @import("std");
 
+pub const opt = @import("opt.zig");
 pub const asm_ = @import("asm.zig");
 pub const program = @import("program.zig");
 pub const nodes = @import("nodes.zig");

@@ -874,10 +874,845 @@ arrays at the same instruction count (avoiding CLR boxing and GC allocation on
 Unity's `UdonVM`), and `i64`-heavy workloads benefit further from narrowing,
 low-word shadows, and the opt-in `--target-int64-xor-hash` flag.
 
+## Standard WebAssembly suite baseline
+
+Zig 0.16.0 built the guests at `-OReleaseSmall`. These measurements use the
+portable translator defaults and count the `Run` event. All 14 results
+matched the native kernels byte for byte. The [methodology](benchmark_methodology.md)
+defines the workload inputs, weighting model, and baseline comparison.
+
+| Benchmark | Wasm bytes | Heap slots | Static instr | Static EXTERNs | Code bytes | UASM bytes | Run instr | Run EXTERNs | Weighted cost |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `bench-poly-matmul` | 1158 | 90 | 364 | 69 | 2844 | 16381 | 276031 | 64609 | 724937 |
+| `bench-poly-stencil` | 1079 | 82 | 293 | 54 | 2284 | 13687 | 365340 | 86098 | 994816 |
+| `bench-embench-crc32` | 1997 | 70 | 237 | 45 | 1856 | 12522 | 722991 | 165895 | 1747064 |
+| `bench-embench-sha256` | 7213 | 373 | 12232 | 3023 | 97764 | 493041 | 189324 | 46391 | 486106 |
+| `bench-embench-fsm` | 1356 | 123 | 634 | 120 | 4948 | 26637 | 605378 | 119239 | 1427773 |
+| `bench-coremark-list` | 1377 | 77 | 508 | 83 | 3920 | 20564 | 125959 | 24084 | 306490 |
+| `bench-algo-sort` | 1376 | 386 | 3972 | 666 | 30488 | 148373 | 767452 | 152390 | 1951147 |
+| `bench-algo-dijkstra` | 1517 | 130 | 888 | 180 | 6988 | 37068 | 479708 | 107627 | 1238351 |
+| `bench-clbg-nbody` | 2275 | 171 | 993 | 198 | 7844 | 44838 | 706753 | 161911 | 1982945 |
+| `bench-clbg-bintree` | 1155 | 1001 | 8745 | 1540 | 67572 | 340228 | 363065 | 66025 | 944376 |
+| `bench-int64-mont` | 1205 | 127 | 507 | 98 | 3948 | 22985 | 417280 | 90123 | 978020 |
+| `bench-vm-dispatch` | 1083 | 83 | 286 | 43 | 2188 | 12377 | 190164 | 36121 | 450429 |
+| `bench-lz-codec` | 1702 | 116 | 791 | 141 | 6152 | 32067 | 879877 | 178381 | 2126281 |
+| `bench-kmp-search` | 1434 | 97 | 532 | 100 | 4144 | 22407 | 616854 | 140200 | 1527580 |
+
+Per-opcode execution counts for the same `Run` events.
+
+| Benchmark | NOP | PUSH | POP | JUMP_IF_FALSE | JUMP | EXTERN | ANNOTATION | JUMP_INDIRECT | COPY |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `bench-poly-matmul` | 0 | 201353 | 0 | 4642 | 4369 | 64609 | 0 | 0 | 1058 |
+| `bench-poly-stencil` | 0 | 270722 | 0 | 4242 | 4058 | 86098 | 0 | 0 | 220 |
+| `bench-embench-crc32` | 0 | 516129 | 0 | 20482 | 18434 | 165895 | 0 | 0 | 2051 |
+| `bench-embench-sha256` | 0 | 141471 | 0 | 703 | 681 | 46391 | 0 | 9 | 69 |
+| `bench-embench-fsm` | 0 | 418109 | 0 | 34964 | 12032 | 119239 | 0 | 3072 | 17962 |
+| `bench-coremark-list` | 0 | 89243 | 0 | 6037 | 2399 | 24084 | 0 | 0 | 4196 |
+| `bench-algo-sort` | 0 | 545671 | 0 | 26737 | 20508 | 152390 | 0 | 3422 | 18724 |
+| `bench-algo-dijkstra` | 0 | 348289 | 0 | 12359 | 4577 | 107627 | 0 | 418 | 6438 |
+| `bench-clbg-nbody` | 0 | 529019 | 0 | 5608 | 4407 | 161911 | 0 | 0 | 5808 |
+| `bench-clbg-bintree` | 0 | 262768 | 0 | 5098 | 6342 | 66025 | 0 | 2560 | 20272 |
+| `bench-int64-mont` | 0 | 297988 | 0 | 6146 | 7682 | 90123 | 0 | 3072 | 12269 |
+| `bench-vm-dispatch` | 0 | 129367 | 0 | 5354 | 4705 | 36121 | 0 | 4560 | 10057 |
+| `bench-lz-codec` | 0 | 625124 | 0 | 55875 | 4771 | 178381 | 0 | 0 | 15726 |
+| `bench-kmp-search` | 0 | 424600 | 0 | 32612 | 17360 | 140200 | 0 | 0 | 2082 |
+
+The `Load` event includes first-event initialization. Each `Read` event
+executed 13 instructions, including one EXTERN.
+
+| Benchmark | Load instr | Load EXTERNs |
+| --- | ---: | ---: |
+| `bench-poly-matmul` | 32172 | 7239 |
+| `bench-poly-stencil` | 37489 | 8649 |
+| `bench-embench-crc32` | 84006 | 18438 |
+| `bench-embench-sha256` | 21013 | 4612 |
+| `bench-embench-fsm` | 138334 | 30741 |
+| `bench-coremark-list` | 5289 | 1159 |
+| `bench-algo-sort` | 8495 | 1801 |
+| `bench-algo-dijkstra` | 39344 | 8328 |
+| `bench-clbg-nbody` | 613 | 129 |
+| `bench-clbg-bintree` | 52 | 12 |
+| `bench-int64-mont` | 34393 | 8211 |
+| `bench-vm-dispatch` | 1643 | 347 |
+| `bench-lz-codec` | 103602 | 21384 |
+| `bench-kmp-search` | 93029 | 20664 |
+
+## Forward dataflow and address guards
+
+Across 35 workloads, the geometric mean for weighted Udon instruction cost
+improved by **1.0104×**. The ratios below divide the baseline count by the
+optimized count and weight each workload equally. They describe deterministic
+emulator work. Unity frame times require a separate measurement.
+
+The baseline is `c3d5aa0`. The paired builds use Zig 0.16.0, the portable
+Int64 contract, and the same compiled guest files, catalog and event scenarios.
+The 27 default rows match the original baseline snapshot. The extended suite
+adds seven Rust examples and the Rhai interpreter. The last row isolates
+the dataflow pass with both builds using the corrected translator.
+
+| Comparison | Instructions | EXTERNs | Weighted cost | Code bytes | Heap slots |
+|---|---:|---:|---:|---:|---:|
+| Standard kernels (14) | 1.0119× | 1.0167× | 1.0125× | 1.0077× | 1.0107× |
+| Default suite (27) | 1.0111× | 1.0152× | 1.0115× | 1.0067× | 1.0065× |
+| Rust and Rhai enabled (35) | 1.0100× | 1.0142× | 1.0104× | 1.0075× | 1.0054× |
+| Rhai alone | 1.0225× | 1.0410× | 1.0242× | 1.0214× | 1.0038× |
+| Dataflow disabled / enabled (35) | 1.0100× | 1.0142× | 1.0104× | 1.0078× | 1.0054× |
+
+Each cell gives the baseline and optimized counts in that order. Standard
+kernels count their `Run` event. Examples count their configured scenarios.
+
+| Workload | Executed instructions | Executed EXTERNs | Weighted cost | Code bytes | Heap slots |
+|---|---:|---:|---:|---:|---:|
+| `wasm-bench` | 41,949 → 41,029 | 7,669 → 7,402 | 98,939 → 96,565 | 94,280 → 92,760 | 998 → 997 |
+| `udon-orbit` | 8,123 → 8,123 | 1,926 → 1,926 | 22,536 → 22,536 | 1,484 → 1,484 | 68 → 68 |
+| `pi` | 316,043 → 316,043 | 65,317 → 65,317 | 807,724 → 807,724 | 4,908 → 4,908 | 106 → 106 |
+| `mandelbrot` | 4,173,722 → 4,173,716 | 866,657 → 866,655 | 9,712,358 → 9,712,342 | 7,704 → 7,680 | 208 → 208 |
+| `image-codec` | 1,776,984 → 1,762,652 | 381,514 → 377,654 | 4,388,274 → 4,351,890 | 24,504 → 24,352 | 295 → 292 |
+| `ragdoll` | 10,590,085 → 10,277,167 | 2,471,337 → 2,367,142 | 29,538,386 → 28,704,160 | 21,660 → 21,484 | 306 → 304 |
+| `blockfall` | 592,125 → 583,715 | 122,347 → 119,697 | 1,507,976 → 1,485,856 | 24,724 → 24,460 | 376 → 375 |
+| `sort-bench-zig` | 3,473 → 3,473 | 652 → 652 | 8,268 → 8,268 | 16,124 → 16,124 | 127 → 127 |
+| `grid-bench` | 543,844 → 543,844 | 125,555 → 125,555 | 1,326,081 → 1,326,081 | 36,988 → 36,988 | 260 → 260 |
+| `julia-reference` | 2,662,611 → 2,517,399 | 620,767 → 584,464 | 6,532,247 → 6,169,217 | 10,056 → 9,992 | 175 → 175 |
+| `wasi-hello` | 50,257 → 50,142 | 9,618 → 9,580 | 114,021 → 113,707 | 291,340 → 285,008 | 2,331 → 2,321 |
+| `bench-usharp` | 3,656,398 → 3,656,398 | 686,199 → 686,199 | 8,863,942 → 8,863,942 | 8,396 → 8,396 | 171 → 171 |
+| `bench-zig` | 1,204,697 → 1,204,697 | 153,673 → 153,673 | 2,341,962 → 2,341,962 | 90,216 → 90,216 | 1,297 → 1,297 |
+| `wasm-bench-rs` | 39,723 → 39,576 | 7,826 → 7,777 | 100,108 → 99,716 | 37,128 → 36,960 | 656 → 655 |
+| `wasm-bench-alloc-rs` | 625,345 → 612,173 | 121,711 → 117,391 | 1,565,290 → 1,530,306 | 75,816 → 74,080 | 702 → 702 |
+| `udon-orbit-rs` | 6,928 → 6,928 | 1,628 → 1,628 | 18,661 → 18,661 | 1,320 → 1,320 | 64 → 64 |
+| `bench-rs` | 1,097,602 → 1,097,602 | 153,673 → 153,673 | 2,202,993 → 2,202,993 | 91,752 → 91,752 | 1,356 → 1,356 |
+| `sort-bench-rs` | 3,504 → 3,504 | 665 → 665 | 8,377 → 8,377 | 16,180 → 16,180 | 128 → 128 |
+| `grid-bench-rs` | 545,103 → 545,103 | 122,273 → 122,273 | 1,314,318 → 1,314,318 | 45,228 → 44,956 | 296 → 295 |
+| `bench-wasi-rs` | 562,107 → 561,163 | 98,850 → 98,543 | 1,220,415 → 1,217,883 | 544,788 → 529,644 | 3,276 → 3,257 |
+| `rhai-bench-rs` | 651,454,224 → 637,116,534 | 118,692,398 → 114,019,413 | 1,609,852,439 → 1,571,830,133 | 10,302,116 → 10,086,004 | 67,075 → 66,824 |
+| `bench-poly-matmul` | 276,031 → 276,031 | 64,609 → 64,609 | 724,937 → 724,937 | 2,844 → 2,844 | 90 → 90 |
+| `bench-poly-stencil` | 365,340 → 365,340 | 86,098 → 86,098 | 994,816 → 994,816 | 2,284 → 2,284 | 82 → 82 |
+| `bench-embench-crc32` | 722,991 → 710,703 | 165,895 → 161,799 | 1,747,064 → 1,714,296 | 1,856 → 1,808 | 70 → 68 |
+| `bench-embench-sha256` | 189,324 → 189,258 | 46,391 → 46,374 | 486,106 → 485,940 | 97,764 → 97,620 | 373 → 371 |
+| `bench-embench-fsm` | 605,378 → 596,162 | 119,239 → 116,167 | 1,427,773 → 1,403,197 | 4,948 → 4,924 | 123 → 121 |
+| `bench-coremark-list` | 125,959 → 125,927 | 24,084 → 24,076 | 306,490 → 306,410 | 3,920 → 3,888 | 77 → 77 |
+| `bench-algo-sort` | 767,452 → 767,446 | 152,390 → 152,389 | 1,951,147 → 1,951,134 | 30,488 → 30,440 | 386 → 386 |
+| `bench-algo-dijkstra` | 479,708 → 472,805 | 107,627 → 105,326 | 1,238,351 → 1,219,943 | 6,988 → 6,964 | 130 → 130 |
+| `bench-clbg-nbody` | 706,753 → 700,753 | 161,911 → 159,911 | 1,982,945 → 1,966,945 | 7,844 → 7,820 | 171 → 169 |
+| `bench-clbg-bintree` | 363,065 → 359,318 | 66,025 → 64,776 | 944,376 → 934,384 | 67,572 → 66,204 | 1,001 → 944 |
+| `bench-int64-mont` | 417,280 → 417,280 | 90,123 → 90,123 | 978,020 → 978,020 | 3,948 → 3,948 | 127 → 127 |
+| `bench-vm-dispatch` | 190,164 → 190,164 | 36,121 → 36,121 | 450,429 → 450,429 | 2,188 → 2,188 | 83 → 83 |
+| `bench-lz-codec` | 879,877 → 878,453 | 178,381 → 178,025 | 2,126,281 → 2,122,721 | 6,152 → 6,088 | 116 → 114 |
+| `bench-kmp-search` | 616,854 → 559,402 | 140,200 → 123,788 | 1,527,580 → 1,379,852 | 4,144 → 4,032 | 97 → 96 |
+
+The largest standard-kernel reduction came from KMP search. Its weighted
+cost fell from 1,527,580 to 1,379,852. The VM dispatch kernel retained the same
+instruction and EXTERN counts. The Rhai interpreter executes the full
+`_start` scenario, including initialization and script evaluation.
+
+## Post-lowering assembly optimization
+
+Across all 35 scenarios the assembly pass reduced executed instructions by a geometric mean factor of **1.0045×** and heap slots by **1.0340×**. All five metrics improved or held steady on every row. The unmodified UdonSharp assembly is included as a control.
+
+The parent comparison isolates this pass against `aa81320`. Both builds used Zig 0.16.0, Rust 1.94.0, the same node catalog and the portable Int64 contract. Four Zig guests contained different build paths in their DWARF sections. Their executable sections matched byte for byte. Ratios divide the earlier count by the optimized count, weighting each workload equally.
+
+| Comparison | Executed instructions | Executed EXTERNs | Weighted cost | Code bytes | Heap slots |
+|---|---:|---:|---:|---:|---:|
+| Parent, all 35 | 1.0045× | 1.0008× | 1.0030× | 1.0123× | 1.0340× |
+| Parent, default 27 | 1.0034× | 1.0006× | 1.0023× | 1.0101× | 1.0190× |
+| Original snapshot, default 27 | 1.0146× | 1.0158× | 1.0139× | 1.0169× | 1.0255× |
+| Parent, Rhai | 1.0118× | 1.0097× | 1.0096× | 1.0210× | 1.0930× |
+
+Rhai fell from 1,306,223 to 1,279,105 static instructions and from 230,144 to 225,987 static EXTERNs. End-to-end translation of its 1,162,355-byte guest took **0.348 s before and 0.445 s after**. These are medians from seven timed ReleaseFast CLI processes per build, after one warm-up per build. The measurements alternate builds and include loading the catalog, translating, and rendering assembly to `/dev/null`.
+
+The table gives parent and optimized counts for each scenario. These are emulator operation counts and assembled sizes. The 27 original snapshot rows include changes from earlier translator passes. Their starting counts appear in [Forward dataflow and address guards](#forward-dataflow-and-address-guards).
+
+| Workload | Executed instructions | Executed EXTERNs | Weighted cost | Code bytes | Heap slots |
+|---|---:|---:|---:|---:|---:|
+| `wasm-bench` | 41,029 → 40,384 | 7,402 → 7,358 | 96,565 → 95,500 | 92,760 → 86,924 | 997 → 912 |
+| `udon-orbit` | 8,123 → 8,122 | 1,926 → 1,926 | 22,536 → 22,535 | 1,484 → 1,484 | 68 → 66 |
+| `pi` | 316,043 → 316,040 | 65,317 → 65,317 | 807,724 → 807,720 | 4,908 → 4,872 | 106 → 105 |
+| `mandelbrot` | 4,173,716 → 4,173,705 | 866,655 → 866,653 | 9,712,342 → 9,712,319 | 7,680 → 7,632 | 208 → 205 |
+| `image-codec` | 1,762,652 → 1,762,648 | 377,654 → 377,654 | 4,351,890 → 4,351,886 | 24,352 → 24,328 | 292 → 290 |
+| `ragdoll` | 10,277,167 → 10,276,752 | 2,367,142 → 2,367,142 | 28,704,160 → 28,703,676 | 21,484 → 21,432 | 304 → 301 |
+| `blockfall` | 583,715 → 583,106 | 119,697 → 119,557 | 1,485,856 → 1,484,439 | 24,460 → 24,292 | 375 → 362 |
+| `sort-bench-zig` | 3,473 → 3,472 | 652 → 652 | 8,268 → 8,267 | 16,124 → 16,124 | 127 → 127 |
+| `grid-bench` | 543,844 → 543,829 | 125,555 → 125,555 | 1,326,081 → 1,326,062 | 36,988 → 36,872 | 260 → 260 |
+| `julia-reference` | 2,517,399 → 2,517,385 | 584,464 → 584,463 | 6,169,217 → 6,169,191 | 9,992 → 9,884 | 175 → 169 |
+| `wasi-hello` | 50,142 → 49,978 | 9,580 → 9,561 | 113,707 → 113,398 | 285,008 → 277,904 | 2,321 → 2,049 |
+| `bench-usharp` | 3,656,398 → 3,656,398 | 686,199 → 686,199 | 8,863,942 → 8,863,942 | 8,396 → 8,396 | 171 → 171 |
+| `bench-zig` | 1,204,697 → 1,165,714 | 153,673 → 153,673 | 2,341,962 → 2,289,985 | 90,216 → 86,876 | 1,297 → 1,122 |
+| `wasm-bench-rs` | 39,576 → 39,421 | 7,777 → 7,775 | 99,716 → 99,502 | 36,980 → 36,388 | 659 → 576 |
+| `wasm-bench-alloc-rs` | 613,192 → 606,104 | 117,689 → 117,662 | 1,533,164 → 1,523,651 | 74,620 → 73,088 | 713 → 663 |
+| `udon-orbit-rs` | 6,928 → 6,927 | 1,628 → 1,628 | 18,661 → 18,660 | 1,320 → 1,320 | 66 → 65 |
+| `bench-rs` | 1,125,963 → 1,086,980 | 149,492 → 149,492 | 2,219,903 → 2,167,926 | 93,028 → 89,608 | 1,357 → 1,174 |
+| `sort-bench-rs` | 3,504 → 3,503 | 665 → 665 | 8,377 → 8,376 | 16,180 → 16,180 | 130 → 130 |
+| `grid-bench-rs` | 545,067 → 545,041 | 122,265 → 122,265 | 1,314,234 → 1,314,202 | 44,800 → 42,832 | 293 → 256 |
+| `bench-wasi-rs` | 560,986 → 560,757 | 94,273 → 94,246 | 1,196,379 → 1,195,925 | 538,036 → 530,012 | 3,295 → 3,072 |
+| `rhai-bench-rs` | 637,466,335 → 630,040,682 | 114,202,618 → 113,100,627 | 1,573,235,628 → 1,558,225,799 | 10,096,180 → 9,888,504 | 67,867 → 62,095 |
+| `bench-poly-matmul` | 276,031 → 276,031 | 64,609 → 64,609 | 724,937 → 724,937 | 2,844 → 2,844 | 90 → 90 |
+| `bench-poly-stencil` | 365,340 → 365,340 | 86,098 → 86,098 | 994,816 → 994,816 | 2,284 → 2,252 | 82 → 82 |
+| `bench-embench-crc32` | 710,703 → 710,703 | 161,799 → 161,799 | 1,714,296 → 1,714,296 | 1,808 → 1,808 | 68 → 68 |
+| `bench-embench-sha256` | 189,258 → 189,258 | 46,374 → 46,374 | 485,940 → 485,940 | 97,620 → 97,620 | 371 → 370 |
+| `bench-embench-fsm` | 596,162 → 595,397 | 116,167 → 116,167 | 1,403,197 → 1,402,432 | 4,924 → 4,876 | 121 → 121 |
+| `bench-coremark-list` | 125,927 → 125,918 | 24,076 → 24,076 | 306,410 → 306,398 | 3,888 → 3,828 | 77 → 77 |
+| `bench-algo-sort` | 767,446 → 765,145 | 152,389 → 152,389 | 1,951,134 → 1,948,066 | 30,440 → 30,340 | 386 → 384 |
+| `bench-algo-dijkstra` | 472,805 → 470,751 | 105,326 → 104,502 | 1,219,943 → 1,212,129 | 6,964 → 6,908 | 130 → 130 |
+| `bench-clbg-nbody` | 700,753 → 700,750 | 159,911 → 159,911 | 1,966,945 → 1,966,941 | 7,820 → 7,780 | 169 → 169 |
+| `bench-clbg-bintree` | 359,318 → 355,478 | 64,776 → 64,776 | 934,384 → 929,264 | 66,204 → 64,964 | 944 → 944 |
+| `bench-int64-mont` | 417,280 → 414,208 | 90,123 → 90,123 | 978,020 → 973,924 | 3,948 → 3,928 | 127 → 127 |
+| `bench-vm-dispatch` | 190,164 → 190,020 | 36,121 → 36,121 | 450,429 → 450,237 | 2,188 → 2,168 | 83 → 83 |
+| `bench-lz-codec` | 878,453 → 878,447 | 178,025 → 178,025 | 2,122,721 → 2,122,713 | 6,088 → 6,048 | 114 → 114 |
+| `bench-kmp-search` | 559,402 → 553,264 | 123,788 → 123,788 | 1,379,852 → 1,371,668 | 4,032 → 3,992 | 96 → 96 |
+
+## Wasm inlining, tail calls and counted loops
+
+The four Wasm passes reduced weighted emulator cost by **1.0357×** across
+35 workloads between `aa81320` and `5d336b4`. The same guest
+builds, catalog, portable Int64 contract and fixture scenarios were used on
+both sides. The standard kernels measure the `Run` event. Rhai and the
+other examples measure their fixture scenarios. The ratios below divide
+the earlier measurement by the current measurement and give each workload
+equal weight. Unity wall-clock timings require a separate measurement.
+
+| Comparison | Instructions | EXTERNs | Weighted cost | Code bytes | Heap slots |
+|---|---:|---:|---:|---:|---:|
+| Immediate parent, standard kernels (14) | 1.0811× | 1.0816× | 1.0759× | 0.7845× | 1.0605× |
+| Immediate parent, standard kernels and Rhai (15) | 1.0756× | 1.0760× | 1.0708× | 0.7966× | 1.0558× |
+| Immediate parent, Rust and Rhai enabled (35) | 1.0393× | 1.0371× | 1.0357× | 0.8732× | 1.0171× |
+| Immediate parent, Rhai alone | 1.0020× | 1.0004× | 1.0013× | 0.9869× | 0.9926× |
+| Initial standard-suite snapshot, default workloads (27) | 1.0607× | 1.0631× | 1.0570× | 0.8502× | 1.0333× |
+
+The initial snapshot predates forward dataflow. Four default Zig guests
+differ in DWARF debug sections between checkout paths. Their executable
+Wasm sections match. The following table isolates the change since
+`aa81320` and includes the full Rust and Rhai configuration.
+
+| Workload | Executed instructions | Executed EXTERNs | Weighted cost | Code bytes | Heap slots |
+|---|---:|---:|---:|---:|---:|
+| `wasm-bench` | 41,029 → 40,647 | 7,402 → 7,404 | 96,565 → 96,040 | 92,760 → 102,852 | 997 → 1,053 |
+| `udon-orbit` | 8,123 → 8,123 | 1,926 → 1,926 | 22,536 → 22,536 | 1,484 → 1,484 | 68 → 68 |
+| `pi` | 316,043 → 316,043 | 65,317 → 65,317 | 807,724 → 807,724 | 4,908 → 4,908 | 106 → 106 |
+| `mandelbrot` | 4,173,716 → 4,173,716 | 866,655 → 866,655 | 9,712,342 → 9,712,342 | 7,680 → 7,680 | 208 → 208 |
+| `image-codec` | 1,762,652 → 1,686,334 | 377,654 → 368,758 | 4,351,890 → 4,210,158 | 24,352 → 25,196 | 292 → 285 |
+| `ragdoll` | 10,277,167 → 10,094,118 | 2,367,142 → 2,331,715 | 28,704,160 → 28,293,209 | 21,484 → 30,160 | 304 → 311 |
+| `blockfall` | 583,715 → 513,729 | 119,697 → 107,669 | 1,485,856 → 1,335,784 | 24,460 → 37,604 | 375 → 387 |
+| `sort-bench-zig` | 3,473 → 3,473 | 652 → 652 | 8,268 → 8,268 | 16,124 → 16,124 | 127 → 127 |
+| `grid-bench` | 543,844 → 543,844 | 125,555 → 125,555 | 1,326,081 → 1,326,081 | 36,988 → 42,768 | 260 → 269 |
+| `julia-reference` | 2,517,399 → 2,517,399 | 584,464 → 584,464 | 6,169,217 → 6,169,217 | 9,992 → 10,880 | 175 → 175 |
+| `wasi-hello` | 50,142 → 50,039 | 9,580 → 9,562 | 113,707 → 113,415 | 285,008 → 292,632 | 2,321 → 2,290 |
+| `bench-usharp` | 3,656,398 → 3,656,398 | 686,199 → 686,199 | 8,863,942 → 8,863,942 | 8,396 → 8,396 | 171 → 171 |
+| `bench-zig` | 1,204,697 → 1,204,606 | 153,673 → 153,561 | 2,341,962 → 2,341,318 | 90,216 → 90,272 | 1,297 → 1,304 |
+| `wasm-bench-rs` | 39,576 → 39,293 | 7,777 → 7,736 | 99,716 → 99,133 | 36,960 → 37,900 | 655 → 653 |
+| `wasm-bench-alloc-rs` | 612,173 → 583,833 | 117,391 → 114,838 | 1,530,306 → 1,480,685 | 74,080 → 83,732 | 702 → 722 |
+| `udon-orbit-rs` | 6,928 → 6,928 | 1,628 → 1,628 | 18,661 → 18,661 | 1,320 → 1,320 | 64 → 64 |
+| `bench-rs` | 1,097,602 → 1,097,511 | 153,673 → 153,561 | 2,202,993 → 2,202,349 | 91,752 → 91,808 | 1,356 → 1,363 |
+| `sort-bench-rs` | 3,504 → 3,504 | 665 → 665 | 8,377 → 8,377 | 16,180 → 16,180 | 128 → 128 |
+| `grid-bench-rs` | 545,103 → 545,103 | 122,273 → 122,273 | 1,314,318 → 1,314,318 | 44,956 → 45,476 | 295 → 329 |
+| `bench-wasi-rs` | 561,163 → 561,016 | 98,543 → 98,529 | 1,217,883 → 1,217,639 | 529,644 → 534,920 | 3,257 → 3,167 |
+| `rhai-bench-rs` | 637,119,338 → 635,857,813 | 114,020,007 → 113,971,835 | 1,571,839,285 → 1,569,756,583 | 10,086,004 → 10,219,744 | 66,824 → 67,321 |
+| `bench-poly-matmul` | 276,031 → 237,423 | 64,609 → 53,601 | 724,937 → 622,089 | 2,844 → 6,976 | 90 → 96 |
+| `bench-poly-stencil` | 365,340 → 325,388 | 86,098 → 74,834 | 994,816 → 889,040 | 2,284 → 6,268 | 82 → 89 |
+| `bench-embench-crc32` | 710,703 → 524,335 | 161,799 → 126,983 | 1,714,296 → 1,302,648 | 1,808 → 3,832 | 68 → 70 |
+| `bench-embench-sha256` | 189,258 → 185,600 | 46,374 → 45,362 | 485,940 → 476,337 | 97,620 → 106,964 | 371 → 384 |
+| `bench-embench-fsm` | 596,162 → 577,060 | 116,167 → 111,682 | 1,403,197 → 1,358,140 | 4,924 → 5,612 | 121 → 118 |
+| `bench-coremark-list` | 125,927 → 124,752 | 24,076 → 23,852 | 306,410 → 303,798 | 3,888 → 5,288 | 77 → 82 |
+| `bench-algo-sort` | 767,446 → 596,309 | 152,389 → 116,254 | 1,951,134 → 1,555,284 | 30,440 → 8,016 | 386 → 133 |
+| `bench-algo-dijkstra` | 472,805 → 461,220 | 105,326 → 102,429 | 1,219,943 → 1,191,391 | 6,964 → 10,892 | 130 → 138 |
+| `bench-clbg-nbody` | 700,753 → 701,542 | 159,911 → 158,906 | 1,966,945 → 1,963,307 | 7,820 → 9,008 | 169 → 163 |
+| `bench-clbg-bintree` | 359,318 → 359,318 | 64,776 → 64,776 | 934,384 → 934,384 | 66,204 → 66,204 | 944 → 944 |
+| `bench-int64-mont` | 417,280 → 347,648 | 90,123 → 77,323 | 978,020 → 824,932 | 3,948 → 6,528 | 127 → 125 |
+| `bench-vm-dispatch` | 190,164 → 189,927 | 36,121 → 36,121 | 450,429 → 450,145 | 2,188 → 2,728 | 83 → 82 |
+| `bench-lz-codec` | 878,453 → 878,453 | 178,025 → 178,025 | 2,122,721 → 2,122,721 | 6,088 → 6,088 | 114 → 114 |
+| `bench-kmp-search` | 559,402 → 559,402 | 123,788 → 123,788 | 1,379,852 → 1,379,852 | 4,032 → 5,088 | 96 → 96 |
+
+
+At the `Run` boundary, CRC-32 executed 34,816 fewer EXTERNs.
+Matrix multiplication saved 11,008 and the stencil saved 11,264. With
+the other passes enabled, turning off strength reduction added 7,936
+EXTERNs in matrix multiplication and 10,912 in the stencil. Turning
+off unrolling restored the remaining 3,072 and 352 respectively.
+In N-body the five-body loops exceeded the applicable copying budgets.
+The 1,005-EXTERN reduction there came from strength reduction.
+
+Code size is the main tradeoff. Across the extended suite the geometric
+mean code size grew by 14.5%. The stencil grew from 2,284 to 6,268 bytes,
+while sorting fell from 30,440 to 8,016 bytes. Rhai used 497 additional
+heap slots and executed 48,172 fewer EXTERNs. The geometric means for
+other workload mixes can be reproduced using the benchmark methodology.
+
+## Unsigned representations, bounded dispatch and shared temporaries
+
+Across 35 workloads, the geometric mean speedup in weighted Udon instruction
+cost was **1.0168×** against `aa81320`. Each workload contributes one
+baseline-to-current ratio. These are deterministic emulator counts. The
+comparison uses the same compiled Wasm files, catalog and event scenarios
+on both revisions, with Zig 0.16.0 and Rust 1.94.0. Standard kernels measure
+`Run`. The Rhai scenario includes initialization and script evaluation.
+
+| Comparison | Instructions | EXTERNs | Weighted cost | Code bytes | Heap slots |
+|---|---:|---:|---:|---:|---:|
+| All workloads, including Rust and Rhai (35) | 1.0179× | 1.0198× | 1.0168× | 1.0196× | 1.0932× |
+| Standard kernels (14) | 1.0405× | 1.0465× | 1.0400× | 1.0191× | 1.0474× |
+| Default suite (27) | 1.0224× | 1.0245× | 1.0213× | 1.0180× | 1.0661× |
+| Rhai interpreter (1) | 1.0167× | 1.0131× | 1.0128× | 1.0135× | 1.3288× |
+| Original snapshot to this revision (27) | 1.0337× | 1.0400× | 1.0331× | 1.0249× | 1.0730× |
+
+VM dispatch executed 4,560 fewer EXTERNs.
+CRC32 eliminated 16,384 and KMP search eliminated 16,432.
+Rhai executed 1,474,700 fewer EXTERNs and used
+16,795 fewer heap slots. The Montgomery workload kept the same
+EXTERN count. The largest relative increase in weighted cost was 0.25% for
+`wasm-bench-rs`, from 99,716 to 99,967.
+
+| Workload | Executed instructions | Executed EXTERNs | Weighted cost | Code bytes | Heap slots |
+|---|---:|---:|---:|---:|---:|
+| `wasm-bench` | 41,029 → 39,960 | 7,402 → 7,348 | 96,565 → 95,421 | 92,760 → 88,492 | 997 → 798 |
+| `udon-orbit` | 8,123 → 8,123 | 1,926 → 1,926 | 22,536 → 22,536 | 1,484 → 1,484 | 68 → 71 |
+| `pi` | 316,043 → 315,803 | 65,317 → 65,257 | 807,724 → 807,124 | 4,908 → 4,832 | 106 → 107 |
+| `mandelbrot` | 4,173,716 → 4,173,460 | 866,655 → 866,591 | 9,712,342 → 9,711,702 | 7,680 → 7,636 | 208 → 202 |
+| `image-codec` | 1,762,652 → 1,738,762 | 377,654 → 374,407 | 4,351,890 → 4,313,535 | 24,352 → 24,248 | 292 → 275 |
+| `ragdoll` | 10,277,167 → 10,274,565 | 2,367,142 → 2,366,816 | 28,704,160 → 28,700,303 | 21,484 → 21,200 | 304 → 280 |
+| `blockfall` | 583,715 → 583,009 | 119,697 → 119,553 | 1,485,856 → 1,484,343 | 24,460 → 24,168 | 375 → 355 |
+| `sort-bench-zig` | 3,473 → 3,473 | 652 → 652 | 8,268 → 8,268 | 16,124 → 16,124 | 127 → 119 |
+| `grid-bench` | 543,844 → 543,852 | 125,555 → 125,560 | 1,326,081 → 1,326,184 | 36,988 → 36,304 | 260 → 272 |
+| `julia-reference` | 2,517,399 → 2,517,361 | 584,464 → 584,464 | 6,169,217 → 6,169,166 | 9,992 → 9,208 | 175 → 167 |
+| `wasi-hello` | 50,142 → 50,181 | 9,580 → 9,591 | 113,707 → 113,926 | 285,008 → 283,376 | 2,321 → 1,809 |
+| `bench-usharp` | 3,656,398 → 3,656,398 | 686,199 → 686,199 | 8,863,942 → 8,863,942 | 8,396 → 8,396 | 171 → 171 |
+| `bench-zig` | 1,204,697 → 1,204,697 | 153,673 → 153,673 | 2,341,962 → 2,341,962 | 90,216 → 89,016 | 1,297 → 898 |
+| `wasm-bench-rs` | 39,576 → 39,369 | 7,777 → 7,663 | 99,716 → 99,967 | 36,980 → 36,132 | 659 → 500 |
+| `wasm-bench-alloc-rs` | 613,192 → 612,448 | 117,689 → 117,445 | 1,533,164 → 1,531,804 | 74,620 → 73,400 | 713 → 599 |
+| `udon-orbit-rs` | 6,928 → 6,917 | 1,628 → 1,626 | 18,661 → 18,627 | 1,320 → 1,232 | 66 → 67 |
+| `bench-rs` | 1,125,963 → 1,125,963 | 149,492 → 149,492 | 2,219,903 → 2,219,903 | 93,028 → 92,404 | 1,357 → 940 |
+| `sort-bench-rs` | 3,504 → 3,504 | 665 → 665 | 8,377 → 8,377 | 16,180 → 16,180 | 130 → 122 |
+| `grid-bench-rs` | 545,067 → 545,069 | 122,265 → 122,265 | 1,314,234 → 1,314,260 | 44,800 → 42,980 | 293 → 297 |
+| `bench-wasi-rs` | 560,986 → 561,012 | 94,273 → 94,291 | 1,196,379 → 1,196,655 | 538,036 → 524,340 | 3,295 → 2,555 |
+| `rhai-bench-rs` | 636,999,583 → 626,558,604 | 114,107,853 → 112,633,153 | 1,571,968,748 → 1,552,037,528 | 10,096,180 → 9,961,924 | 67,867 → 51,072 |
+| `bench-poly-matmul` | 276,031 → 276,031 | 64,609 → 64,609 | 724,937 → 724,937 | 2,844 → 2,844 | 90 → 86 |
+| `bench-poly-stencil` | 365,340 → 365,340 | 86,098 → 86,098 | 994,816 → 994,816 | 2,284 → 2,284 | 82 → 78 |
+| `bench-embench-crc32` | 710,703 → 643,119 | 161,799 → 145,415 | 1,714,296 → 1,546,360 | 1,808 → 1,792 | 68 → 77 |
+| `bench-embench-sha256` | 189,258 → 189,268 | 46,374 → 46,376 | 485,940 → 485,978 | 97,620 → 97,668 | 371 → 365 |
+| `bench-embench-fsm` | 596,162 → 561,077 | 116,167 → 107,544 | 1,403,197 → 1,318,853 | 4,924 → 4,700 | 121 → 112 |
+| `bench-coremark-list` | 125,927 → 120,143 | 24,076 → 22,630 | 306,410 → 291,950 | 3,888 → 3,856 | 77 → 78 |
+| `bench-algo-sort` | 767,446 → 726,030 | 152,389 → 142,035 | 1,951,134 → 1,847,594 | 30,440 → 27,888 | 386 → 333 |
+| `bench-algo-dijkstra` | 472,805 → 455,801 | 105,326 → 101,075 | 1,219,943 → 1,177,433 | 6,964 → 6,824 | 130 → 127 |
+| `bench-clbg-nbody` | 700,753 → 700,753 | 159,911 → 159,911 | 1,966,945 → 1,966,945 | 7,820 → 7,820 | 169 → 165 |
+| `bench-clbg-bintree` | 359,318 → 359,194 | 64,776 → 64,730 | 934,384 → 934,464 | 66,204 → 65,720 | 944 → 711 |
+| `bench-int64-mont` | 417,280 → 417,280 | 90,123 → 90,123 | 978,020 → 978,020 | 3,948 → 3,924 | 127 → 117 |
+| `bench-vm-dispatch` | 190,164 → 162,804 | 36,121 → 31,561 | 450,429 → 391,149 | 2,188 → 2,140 | 83 → 78 |
+| `bench-lz-codec` | 878,453 → 871,701 | 178,025 → 177,765 | 2,122,721 → 2,112,273 | 6,088 → 5,888 | 114 → 117 |
+| `bench-kmp-search` | 559,402 → 510,118 | 123,788 → 107,356 | 1,379,852 → 1,248,412 | 4,032 → 3,932 | 96 → 96 |
+
+<details>
+<summary>Original 27-workload snapshot compared with this revision</summary>
+
+The supplied snapshot predates the forward-dataflow changes. The following
+counts include their effect. Four guests also differ in Wasm byte length from
+the snapshot. `sort-bench-zig`, `grid-bench` and `bench-zig` each grew by
+12 bytes, and `julia-reference` grew by 6 bytes. The 35-workload comparison
+above controls for input differences.
+
+| Workload | Executed instructions | Executed EXTERNs | Weighted cost | Code bytes | Heap slots |
+|---|---:|---:|---:|---:|---:|
+| `wasm-bench` | 41,949 → 39,960 | 7,669 → 7,348 | 98,939 → 95,421 | 94,280 → 88,492 | 998 → 798 |
+| `udon-orbit` | 8,123 → 8,123 | 1,926 → 1,926 | 22,536 → 22,536 | 1,484 → 1,484 | 68 → 71 |
+| `pi` | 316,043 → 315,803 | 65,317 → 65,257 | 807,724 → 807,124 | 4,908 → 4,832 | 106 → 107 |
+| `mandelbrot` | 4,173,722 → 4,173,460 | 866,657 → 866,591 | 9,712,358 → 9,711,702 | 7,704 → 7,636 | 208 → 202 |
+| `image-codec` | 1,776,984 → 1,738,762 | 381,514 → 374,407 | 4,388,274 → 4,313,535 | 24,504 → 24,248 | 295 → 275 |
+| `ragdoll` | 10,590,085 → 10,274,565 | 2,471,337 → 2,366,816 | 29,538,386 → 28,700,303 | 21,660 → 21,200 | 306 → 280 |
+| `blockfall` | 592,125 → 583,009 | 122,347 → 119,553 | 1,507,976 → 1,484,343 | 24,724 → 24,168 | 376 → 355 |
+| `sort-bench-zig` | 3,473 → 3,473 | 652 → 652 | 8,268 → 8,268 | 16,124 → 16,124 | 127 → 119 |
+| `grid-bench` | 543,844 → 543,852 | 125,555 → 125,560 | 1,326,081 → 1,326,184 | 36,988 → 36,304 | 260 → 272 |
+| `julia-reference` | 2,662,611 → 2,517,361 | 620,767 → 584,464 | 6,532,247 → 6,169,166 | 10,056 → 9,208 | 175 → 167 |
+| `wasi-hello` | 50,257 → 50,181 | 9,618 → 9,591 | 114,021 → 113,926 | 291,340 → 283,376 | 2,331 → 1,809 |
+| `bench-usharp` | 3,656,398 → 3,656,398 | 686,199 → 686,199 | 8,863,942 → 8,863,942 | 8,396 → 8,396 | 171 → 171 |
+| `bench-zig` | 1,204,697 → 1,204,697 | 153,673 → 153,673 | 2,341,962 → 2,341,962 | 90,216 → 89,016 | 1,297 → 898 |
+| `bench-poly-matmul` | 276,031 → 276,031 | 64,609 → 64,609 | 724,937 → 724,937 | 2,844 → 2,844 | 90 → 86 |
+| `bench-poly-stencil` | 365,340 → 365,340 | 86,098 → 86,098 | 994,816 → 994,816 | 2,284 → 2,284 | 82 → 78 |
+| `bench-embench-crc32` | 722,991 → 643,119 | 165,895 → 145,415 | 1,747,064 → 1,546,360 | 1,856 → 1,792 | 70 → 77 |
+| `bench-embench-sha256` | 189,324 → 189,268 | 46,391 → 46,376 | 486,106 → 485,978 | 97,764 → 97,668 | 373 → 365 |
+| `bench-embench-fsm` | 605,378 → 561,077 | 119,239 → 107,544 | 1,427,773 → 1,318,853 | 4,948 → 4,700 | 123 → 112 |
+| `bench-coremark-list` | 125,959 → 120,143 | 24,084 → 22,630 | 306,490 → 291,950 | 3,920 → 3,856 | 77 → 78 |
+| `bench-algo-sort` | 767,452 → 726,030 | 152,390 → 142,035 | 1,951,147 → 1,847,594 | 30,488 → 27,888 | 386 → 333 |
+| `bench-algo-dijkstra` | 479,708 → 455,801 | 107,627 → 101,075 | 1,238,351 → 1,177,433 | 6,988 → 6,824 | 130 → 127 |
+| `bench-clbg-nbody` | 706,753 → 700,753 | 161,911 → 159,911 | 1,982,945 → 1,966,945 | 7,844 → 7,820 | 171 → 165 |
+| `bench-clbg-bintree` | 363,065 → 359,194 | 66,025 → 64,730 | 944,376 → 934,464 | 67,572 → 65,720 | 1,001 → 711 |
+| `bench-int64-mont` | 417,280 → 417,280 | 90,123 → 90,123 | 978,020 → 978,020 | 3,948 → 3,924 | 127 → 117 |
+| `bench-vm-dispatch` | 190,164 → 162,804 | 36,121 → 31,561 | 450,429 → 391,149 | 2,188 → 2,140 | 83 → 78 |
+| `bench-lz-codec` | 879,877 → 871,701 | 178,381 → 177,765 | 2,126,281 → 2,112,273 | 6,152 → 5,888 | 116 → 117 |
+| `bench-kmp-search` | 616,854 → 510,118 | 140,200 → 107,356 | 1,527,580 → 1,248,412 | 4,144 → 3,932 | 97 → 96 |
+
+</details>
+
+## Integer domain selection, relational dataflow and recursive frame coalescing
+
+Across 35 workloads, the geometric mean reduction factor for executed EXTERNs
+is 1.0227× from the earlier combined passes at `f83f850` and 1.1025× from v0.3.2. For weighted emulator cost
+the factors are 1.0206× and 1.0960×, respectively. Each workload has equal
+weight. Both metrics held steady or fell on every workload in both comparisons.
+
+SHA-256 executes all 6,352 of its 32-bit right shifts on `UInt32`. Montgomery multiplication
+executes 14,848 native `UInt64` right shifts. LZ encoding and decoding eliminated
+all 13,094 `Int32` XOR calls used for unsigned comparisons. Dijkstra reduced
+these calls from 10,438 to 8,435. Its 6,258 `Convert.ToUInt32(Int32)` calls
+fell to zero, with 414 `Convert.ToUInt32(Int64)` calls in the new lowering.
+The heap length and comparison keys in the sift loop come from linear memory.
+
+On Rhai, disabling frame coalescing increased executed EXTERNs from
+109,034,563 to 109,133,805 and weighted cost from 1,515,834,948 to
+1,517,303,846. The other 34 fixtures had the same counts with the flag on
+and off, including the binary-tree and Fibonacci, Takeuchi and Ackermann
+workloads. The latter also use recursion unrolling and tail-call conversion.
+
+The previous signed/unsigned boundary choice contributed to both regressions.
+On `f83f850`, disabling unsigned locals reduced grid's weighted cost from
+1,326,166 to 1,326,051 and WASI hello's from 114,257 to 113,510. Disabling
+loop-invariant hoisting alone gave 1,326,086 and 114,207. The current
+translator prices conversions across private calls and tracks their shared
+argument bounds. Loaded values with independent lifetimes can use different
+representations even when a compiler reused the same Wasm local.
+
+Counts below use the same Zig 0.16.0 and Rust 1.94.0 guests and event sequences
+as the [earlier combined benchmark](#combined-wasm-lowering-and-assembly-optimizations). The two original snapshots cover the 27 default
+workloads. Their matched extended snapshots supply the eight Rust and Rhai
+workloads. Standard kernels count `Run`. The examples include their full
+fixture scenarios.
+
+| Workload | v0.3.2 EXTERNs | `f83f850` EXTERNs | Optimized EXTERNs | v0.3.2 cost | `f83f850` cost | Optimized cost |
+|---|---:|---:|---:|---:|---:|---:|
+| `wasm-bench` | 7,669 | 7,305 | 7,078 | 98,939 | 93,234 | 89,949 |
+| `udon-orbit` | 1,926 | 1,926 | 1,926 | 22,536 | 22,535 | 22,535 |
+| `pi` | 65,317 | 65,257 | 64,551 | 807,724 | 807,120 | 800,041 |
+| `mandelbrot` | 866,657 | 866,589 | 866,585 | 9,712,358 | 9,711,680 | 9,711,620 |
+| `image-codec` | 381,514 | 365,511 | 360,731 | 4,388,274 | 4,167,068 | 4,103,444 |
+| `ragdoll` | 2,471,337 | 2,331,359 | 2,322,812 | 29,538,386 | 28,229,880 | 28,161,371 |
+| `blockfall` | 122,347 | 107,385 | 105,516 | 1,507,976 | 1,331,546 | 1,310,189 |
+| `sort-bench-zig` | 652 | 652 | 652 | 8,268 | 8,267 | 8,238 |
+| `grid-bench` | 125,555 | 125,560 | 125,549 | 1,326,081 | 1,326,166 | 1,326,006 |
+| `julia-reference` | 620,767 | 584,463 | 584,463 | 6,532,247 | 6,169,132 | 6,169,091 |
+| `wasi-hello` | 9,618 | 9,618 | 7,547 | 114,021 | 114,257 | 93,274 |
+| `bench-usharp` | 686,199 | 686,199 | 686,199 | 8,863,942 | 8,863,942 | 8,863,942 |
+| `bench-zig` | 153,673 | 153,561 | 153,561 | 2,341,962 | 2,289,341 | 2,289,341 |
+| `wasm-bench-rs` | 7,826 | 7,623 | 7,427 | 100,108 | 99,329 | 95,556 |
+| `wasm-bench-alloc-rs` | 121,996 | 114,840 | 114,349 | 1,568,046 | 1,462,086 | 1,456,565 |
+| `udon-orbit-rs` | 1,628 | 1,626 | 1,626 | 18,661 | 18,626 | 18,626 |
+| `bench-rs` | 149,492 | 149,380 | 149,380 | 2,219,903 | 2,167,282 | 2,167,282 |
+| `sort-bench-rs` | 665 | 665 | 665 | 8,377 | 8,376 | 8,347 |
+| `grid-bench-rs` | 122,265 | 122,267 | 122,263 | 1,314,234 | 1,314,245 | 1,314,190 |
+| `bench-wasi-rs` | 94,575 | 94,273 | 94,214 | 1,198,871 | 1,196,175 | 1,194,716 |
+| `rhai-bench-rs` | 118,927,412 | 112,612,797 | 109,034,563 | 1,611,670,382 | 1,543,408,358 | 1,515,834,948 |
+| `bench-poly-matmul` | 64,609 | 53,601 | 53,601 | 724,937 | 618,953 | 618,953 |
+| `bench-poly-stencil` | 86,098 | 70,962 | 70,962 | 994,816 | 848,912 | 848,912 |
+| `bench-embench-crc32` | 165,895 | 112,647 | 112,647 | 1,747,064 | 1,138,808 | 1,138,808 |
+| `bench-embench-sha256` | 46,391 | 45,364 | 41,586 | 486,106 | 474,239 | 432,403 |
+| `bench-embench-fsm` | 119,239 | 101,410 | 101,410 | 1,427,773 | 1,256,541 | 1,256,541 |
+| `bench-coremark-list` | 24,084 | 22,406 | 21,696 | 306,490 | 289,318 | 282,218 |
+| `bench-algo-sort` | 152,390 | 107,602 | 107,602 | 1,951,147 | 1,411,664 | 1,411,664 |
+| `bench-algo-dijkstra` | 107,627 | 97,768 | 90,749 | 1,238,351 | 1,143,551 | 1,084,221 |
+| `bench-clbg-nbody` | 161,911 | 158,906 | 158,906 | 1,982,945 | 1,956,895 | 1,956,895 |
+| `bench-clbg-bintree` | 66,025 | 64,730 | 64,674 | 944,376 | 929,344 | 928,244 |
+| `bench-int64-mont` | 90,123 | 77,323 | 67,594 | 978,020 | 816,740 | 719,450 |
+| `bench-vm-dispatch` | 36,121 | 29,233 | 29,233 | 450,429 | 364,609 | 364,609 |
+| `bench-lz-codec` | 178,381 | 177,765 | 164,930 | 2,126,281 | 2,112,265 | 1,981,212 |
+| `bench-kmp-search` | 140,200 | 107,356 | 107,356 | 1,527,580 | 1,248,412 | 1,248,412 |
+
+## Combined Wasm, lowering and assembly optimizations
+
+Across all 35 workloads, the geometric mean reduction factor for weighted
+emulator cost was 1.0739×. CRC32 had the largest reduction
+(1.5341×). Weighted cost increased for
+WASI hello and both grid benchmarks. The largest increase was
+0.21% for WASI hello. Across the suite, bytecode grew
+by 9.1% and heap slots fell by 12.3% on a geometric-mean basis.
+
+The comparison runs from `c3d5aa0` to `e172f8d` and includes the
+intervening translator fixes. Both translators used the same compiled guests,
+catalog, portable Int64 contract and event sequences, with Zig 0.16.0 and
+Rust 1.94.0. The original snapshot contains the 27 default workloads.
+Running the baseline translator on the extended inputs reproduced every
+field of those 27 rows and supplied the other eight. The UdonSharp assembly
+is the control. Standard kernels measure `Run`. Examples measure their
+fixture scenarios, including `_start` for Rhai.
+
+Each ratio divides the baseline by the integrated result. Geometric means
+give each workload equal weight. Instruction and EXTERN counts represent
+executed operations. Weighted cost uses the emulator opcode cost model.
+
+| Workload group | Count | Instructions | EXTERNs | Weighted cost | Code bytes | Heap slots |
+|---|---:|---:|---:|---:|---:|---:|
+| All workloads | 35 | 1.0831× | 1.0780× | 1.0739× | 0.9170× | 1.1405× |
+| Default suite | 27 | 1.1007× | 1.0964× | 1.0908× | 0.8833× | 1.1120× |
+| Standard kernels | 14 | 1.1656× | 1.1653× | 1.1525× | 0.8249× | 1.1215× |
+| Examples, including Rust and Rhai | 21 | 1.0313× | 1.0235× | 1.0245× | 0.9840× | 1.1532× |
+| Default examples | 13 | 1.0348× | 1.0267× | 1.0280× | 0.9509× | 1.1019× |
+| Additional Rust examples | 7 | 1.0220× | 1.0132× | 1.0153× | 1.0413× | 1.2169× |
+| Rhai interpreter | 1 | 1.0514× | 1.0561× | 1.0442× | 1.0330× | 1.4320× |
+| `dense_numeric` | 3 | 1.1211× | 1.1422× | 1.1162× | 0.5247× | 1.0397× |
+| `bit_manipulation` | 3 | 1.2616× | 1.2063× | 1.2349× | 0.6649× | 0.9779× |
+| `control_flow` | 2 | 1.1941× | 1.2053× | 1.1848× | 0.9032× | 1.0672× |
+| `data_structures` | 4 | 1.1476× | 1.1434× | 1.1267× | 1.2220× | 1.4276× |
+| `bytes` | 2 | 1.1048× | 1.1448× | 1.1098× | 0.9349× | 1.0009× |
+
+Each cell below gives the baseline and integrated counts.
+
+| Workload | Instructions | EXTERNs | Weighted cost | Code bytes | Heap slots |
+|---|---:|---:|---:|---:|---:|
+| `wasm-bench` | 41,949 → 38,491 | 7,669 → 7,305 | 98,939 → 93,234 | 94,280 → 87,716 | 998 → 770 |
+| `udon-orbit` | 8,123 → 8,122 | 1,926 → 1,926 | 22,536 → 22,535 | 1,484 → 1,484 | 68 → 65 |
+| `pi` | 316,043 → 315,800 | 65,317 → 65,257 | 807,724 → 807,120 | 4,908 → 4,804 | 106 → 106 |
+| `mandelbrot` | 4,173,722 → 4,173,450 | 866,657 → 866,589 | 9,712,358 → 9,711,680 | 7,704 → 7,596 | 208 → 201 |
+| `image-codec` | 1,776,984 → 1,658,892 | 381,514 → 365,511 | 4,388,274 → 4,167,068 | 24,504 → 25,072 | 295 → 272 |
+| `ragdoll` | 10,590,085 → 10,047,080 | 2,471,337 → 2,331,359 | 29,538,386 → 28,229,880 | 21,660 → 29,432 | 306 → 294 |
+| `blockfall` | 592,125 → 511,454 | 122,347 → 107,385 | 1,507,976 → 1,331,546 | 24,724 → 36,832 | 376 → 360 |
+| `sort-bench-zig` | 3,473 → 3,472 | 652 → 652 | 8,268 → 8,267 | 16,124 → 16,124 | 127 → 119 |
+| `grid-bench` | 543,844 → 543,838 | 125,555 → 125,560 | 1,326,081 → 1,326,166 | 36,988 → 41,896 | 260 → 280 |
+| `julia-reference` | 2,662,611 → 2,517,341 | 620,767 → 584,463 | 6,532,247 → 6,169,132 | 10,056 → 9,888 | 175 → 162 |
+| `wasi-hello` | 50,257 → 50,207 | 9,618 → 9,618 | 114,021 → 114,257 | 291,340 → 284,672 | 2,331 → 1,682 |
+| `bench-usharp` | 3,656,398 → 3,656,398 | 686,199 → 686,199 | 8,863,942 → 8,863,942 | 8,396 → 8,396 | 171 → 171 |
+| `bench-zig` | 1,204,697 → 1,165,623 | 153,673 → 153,561 | 2,341,962 → 2,289,341 | 90,216 → 85,732 | 1,297 → 902 |
+| `wasm-bench-rs` | 39,723 → 39,049 | 7,826 → 7,623 | 100,108 → 99,329 | 37,148 → 35,888 | 660 → 487 |
+| `wasm-bench-alloc-rs` | 626,326 → 569,192 | 121,996 → 114,840 | 1,568,046 → 1,462,086 | 76,340 → 81,080 | 713 → 607 |
+| `udon-orbit-rs` | 6,928 → 6,916 | 1,628 → 1,626 | 18,661 → 18,626 | 1,320 → 1,232 | 66 → 64 |
+| `bench-rs` | 1,125,963 → 1,086,889 | 149,492 → 149,380 | 2,219,903 → 2,167,282 | 93,028 → 89,040 | 1,357 → 944 |
+| `sort-bench-rs` | 3,504 → 3,503 | 665 → 665 | 8,377 → 8,376 | 16,180 → 16,180 | 130 → 122 |
+| `grid-bench-rs` | 545,067 → 545,050 | 122,265 → 122,267 | 1,314,234 → 1,314,245 | 45,072 → 41,948 | 294 → 268 |
+| `bench-wasi-rs` | 561,915 → 560,702 | 94,575 → 94,273 | 1,198,871 → 1,196,175 | 553,648 → 488,908 | 3,306 → 2,308 |
+| `rhai-bench-rs` | 651,958,367 → 620,074,722 | 118,927,412 → 112,612,797 | 1,611,670,382 → 1,543,408,358 | 10,319,992 → 9,990,448 | 68,128 → 47,577 |
+| `bench-poly-matmul` | 276,031 → 235,071 | 64,609 → 53,601 | 724,937 → 618,953 | 2,844 → 6,856 | 90 → 89 |
+| `bench-poly-stencil` | 365,340 → 308,844 | 86,098 → 70,962 | 994,816 → 848,912 | 2,284 → 5,880 | 82 → 83 |
+| `bench-embench-crc32` | 722,991 → 452,655 | 165,895 → 112,647 | 1,747,064 → 1,138,808 | 1,856 → 3,572 | 70 → 78 |
+| `bench-embench-sha256` | 189,324 → 184,008 | 46,391 → 45,364 | 486,106 → 474,239 | 97,764 → 106,592 | 373 → 382 |
+| `bench-embench-fsm` | 605,378 → 534,614 | 119,239 → 101,410 | 1,427,773 → 1,256,541 | 4,948 → 5,120 | 123 → 108 |
+| `bench-coremark-list` | 125,959 → 118,953 | 24,084 → 22,406 | 306,490 → 289,318 | 3,920 → 5,096 | 77 → 79 |
+| `bench-algo-sort` | 767,452 → 518,876 | 152,390 → 107,602 | 1,951,147 → 1,411,664 | 30,488 → 7,220 | 386 → 121 |
+| `bench-algo-dijkstra` | 479,708 → 442,576 | 107,627 → 97,768 | 1,238,351 → 1,143,551 | 6,988 → 10,668 | 130 → 137 |
+| `bench-clbg-nbody` | 706,753 → 696,733 | 161,911 → 158,906 | 1,982,945 → 1,956,895 | 7,844 → 8,748 | 171 → 152 |
+| `bench-clbg-bintree` | 363,065 → 355,354 | 66,025 → 64,730 | 944,376 → 929,344 | 67,572 → 64,480 | 1,001 → 711 |
+| `bench-int64-mont` | 417,280 → 341,504 | 90,123 → 77,323 | 978,020 → 816,740 | 3,948 → 6,400 | 127 → 119 |
+| `bench-vm-dispatch` | 190,164 → 151,023 | 36,121 → 29,233 | 450,429 → 364,609 | 2,188 → 2,592 | 83 → 83 |
+| `bench-lz-codec` | 879,877 → 871,695 | 178,381 → 177,765 | 2,126,281 → 2,112,265 | 6,152 → 5,848 | 116 → 117 |
+| `bench-kmp-search` | 616,854 → 510,118 | 140,200 → 107,356 | 1,527,580 → 1,248,412 | 4,144 → 4,988 | 97 → 96 |
+
+## Assembly constants, memory ranges and dominator value numbering
+
+The two stored snapshots cover 27 workloads. Counts are summed across those workloads. Each ratio is the geometric mean of the per-workload earlier count divided by the new count. A ratio above one means the metric decreased.
+
+| Metric | v0.3.2 | Earlier combined passes | Value and range passes | v0.3.2 / value and range passes | Earlier combined / value and range passes |
+|---|---:|---:|---:|---:|---:|
+| Executed instructions | 32,326,487 | 30,412,192 | 30,286,711 | 1.1063× | 1.0051× |
+| Executed EXTERNs | 6,952,325 | 6,532,458 | 6,498,135 | 1.0988× | 1.0022× |
+| Weighted cost | 82,149,029 | 77,744,419 | 77,416,723 | 1.0946× | 1.0035× |
+| Code bytes | 875,324 | 883,704 | 876,072 | 0.8895× | 1.0070× |
+| Heap slots | 9,644 | 7,739 | 7,686 | 1.1131× | 1.0010× |
+
+The extended comparison uses the same 35 guest inputs as the earlier combined benchmark, including the original 1,162,332-byte Rhai binary. With seven alternating ReleaseFast CLI measurements per revision after a warm-up, median Rhai translation and rendering to `/dev/null` took **0.569 s at `f83f850` and 0.679 s with value numbering and memory range analysis**. Both processes loaded the same node catalog and ran on the same performance core.
+
+| Rhai, identical guest | v0.3.2 | Earlier combined passes | Value and range passes |
+|---|---:|---:|---:|
+| Executed instructions | 651,958,367 | 620,074,722 | 613,315,828 |
+| Executed EXTERNs | 118,927,412 | 112,612,797 | 111,629,771 |
+| Weighted cost | 1,611,670,382 | 1,543,408,358 | 1,529,900,699 |
+| Code bytes | 10,319,992 | 9,990,448 | 9,890,324 |
+| Heap slots | 68,128 | 47,577 | 47,246 |
+| Static instructions | 1,334,129 | 1,288,071 | 1,274,222 |
+| Static EXTERNs | 239,205 | 231,714 | 230,264 |
+
+The clean Zig 0.16.0 and Rust 1.94.0 build produced a 1,162,357-byte Rhai guest with different Wasm code bytes. Its scenario executed 612,854,348 instructions and 111,534,017 EXTERNs at a weighted cost of 1,528,605,009. Its assembled size and heap requirement matched the pinned guest.
+
+Ragdoll saves 32,720 executed EXTERNs and stencil saves 1,232. N-body has the same dynamic counts and uses three additional heap slots. Weighted cost falls or holds steady on all 35 matched workloads.
+
+Each change below subtracts the count at `f83f850` from the count after value numbering and memory range analysis on the same input. Negative values indicate reductions. Standard kernels count the `Run` event.
+
+| Workload | Executed instructions Δ | Executed EXTERNs Δ | Weighted cost Δ | Code bytes Δ | Heap slots Δ |
+|---|---:|---:|---:|---:|---:|
+| `wasm-bench` | -428 | -106 | -1,069 | -572 | -2 |
+| `udon-orbit` | -1 | 0 | -2 | -8 | 0 |
+| `pi` | -8 | 0 | -11 | -56 | +2 |
+| `mandelbrot` | -1 | 0 | -2 | -8 | 0 |
+| `image-codec` | -25,758 | 0 | -34,314 | -340 | -4 |
+| `ragdoll` | -59,367 | -32,720 | -231,862 | -232 | -2 |
+| `blockfall` | -5,849 | -189 | -8,898 | -604 | -7 |
+| `sort-bench-zig` | -51 | -6 | -94 | -120 | 0 |
+| `grid-bench` | -1 | 0 | -2 | -208 | 0 |
+| `julia-reference` | -4 | 0 | -6 | -28 | +2 |
+| `wasi-hello` | -115 | -5 | -181 | -4,544 | -38 |
+| `bench-usharp` | 0 | 0 | 0 | 0 | 0 |
+| `bench-zig` | -1 | 0 | -2 | -8 | +1 |
+| `wasm-bench-rs` | -271 | -39 | -544 | -144 | -4 |
+| `wasm-bench-alloc-rs` | -10,652 | -986 | -19,894 | -1,356 | -22 |
+| `udon-orbit-rs` | -1 | 0 | -2 | -8 | 0 |
+| `bench-rs` | -1 | 0 | -2 | -8 | +1 |
+| `sort-bench-rs` | -55 | -7 | -107 | -152 | 0 |
+| `grid-bench-rs` | -1 | 0 | -2 | -592 | +1 |
+| `bench-wasi-rs` | -270 | -4 | -381 | -3,476 | -17 |
+| `rhai-bench-rs` | -6,758,894 | -983,026 | -13,507,659 | -100,124 | -331 |
+| `bench-poly-matmul` | -768 | 0 | -1,024 | -48 | 0 |
+| `bench-poly-stencil` | -4,928 | -1,232 | -12,320 | -104 | +4 |
+| `bench-embench-crc32` | 0 | 0 | 0 | -8 | 0 |
+| `bench-embench-sha256` | -283 | -64 | -676 | -284 | -7 |
+| `bench-embench-fsm` | -12,081 | 0 | -16,108 | -48 | 0 |
+| `bench-coremark-list` | 0 | 0 | 0 | -8 | +1 |
+| `bench-algo-sort` | -13,326 | -1 | -17,773 | -156 | -4 |
+| `bench-algo-dijkstra` | -2,496 | 0 | -3,332 | -160 | -4 |
+| `bench-clbg-nbody` | 0 | 0 | 0 | -8 | +3 |
+| `bench-clbg-bintree` | 0 | 0 | 0 | -8 | +1 |
+| `bench-int64-mont` | 0 | 0 | 0 | -8 | 0 |
+| `bench-vm-dispatch` | 0 | 0 | 0 | -8 | 0 |
+| `bench-lz-codec` | 0 | 0 | 0 | -8 | +1 |
+| `bench-kmp-search` | -15 | 0 | -20 | -48 | 0 |
+
+## Typed store coalescing and conversion simplification
+
+The comparison runs the same 35 guest fixtures through the optimizer before
+(`a3b8308`) and after (`41ef1ff`) typed store coalescing and conversion simplification. The 14 standard kernels count the `Run` event.
+The remaining workloads count their fixture's full event scenario.
+
+| Metric | 14 kernels, base | 14 kernels, store and conversion passes | All 35, base | All 35, store and conversion passes |
+|---|---:|---:|---:|---:|
+| Executed instructions | 5,688,127 | 5,663,173 | 646,423,261 | 646,253,192 |
+| Executed EXTERNs | 1,225,776 | 1,222,016 | 118,622,364 | 118,607,804 |
+| Weighted cost | 14,558,998 | 14,506,066 | 1,613,613,714 | 1,613,216,338 |
+| Code bytes | 243,156 | 242,308 | 11,514,936 | 11,509,356 |
+| Heap slots | 2,350 | 2,348 | 59,691 | 59,647 |
+
+Selected changes below subtract the base measurement from the result with both passes. Weighted cost fell or held
+steady on all 35 workloads. The historical standard-suite baseline gives a
+geometric mean weighted-cost ratio of 1.1612× across 14 kernels. The historical
+all-suite baseline gives 1.0974× across the 27 workloads it contains.
+
+| Workload | Executed instructions Δ | Executed EXTERNs Δ | Weighted cost Δ | Code bytes Δ | Heap slots Δ |
+|---|---:|---:|---:|---:|---:|
+| `ragdoll` | −64,626 | −10,771 | −236,962 | −192 | 0 |
+| `rhai-bench-rs` | −80,434 | −22 | −107,348 | −3,224 | −44 |
+| `bench-embench-fsm` | −9,894 | −3,298 | −26,384 | −240 | −1 |
+| `bench-poly-matmul` | −12,288 | 0 | −16,384 | −80 | −1 |
+| `bench-algo-dijkstra` | −2,484 | −414 | −9,108 | −48 | 0 |
+| `bench-embench-sha256` | −270 | −45 | −990 | −240 | 0 |
+| `bench-clbg-nbody` | 0 | 0 | 0 | −96 | +2 |
+| `wasm-bench-alloc-rs` | 0 | 0 | 0 | 0 | +6 |
+| `bench-algo-sort` | 0 | 0 | 0 | 0 | 0 |
+| `bench-clbg-bintree` | 0 | 0 | 0 | 0 | 0 |
+
+The descending tree stores illustrate the need for a lower-bound proof.
+Their address expression includes `12 * i + 33160`, followed by offsets
+four and eight bytes lower. For `i = −2763` those addresses are 4, 0, and
+−4. The last store would fault after two writes. Seeing the highest offset
+first is insufficient until the compiler can exclude that index.
+
+The all-suite table uses a 1,162,341-byte Rhai guest. For comparison with the
+pinned 1,162,332-byte guest in the value numbering and memory range analysis table, the checker reported zero
+findings and the VM executed 613,235,466 instructions and 111,629,749 EXTERNs.
+ReleaseFast translation and rendering of that pinned guest to `/dev/null`
+took a median **0.629 s** across seven runs after one warm-up on CPU 0 of an
+Intel Core i7-1270P (range 0.624–0.665 s). A separate seven-run sample on
+CPU 2 during concurrent builds had a median of 1.540 s.
+
+## Shadow-stack slots, loop expansion and recursive call sites
+
+Revision `cb45426` adds scalar replacement for fixed shadow-stack slots, derived pointers for
+ordered and multi-exit loops, counter substitution across unrolled copies, and
+one level of self-recursion inlining. The reference builds use Zig 0.16.0,
+Rust 1.94.0 and the portable Int64 contract. The table divides the reference
+count by the count at `cb45426` and weights each workload equally.
+
+| Reference | Workloads | Instructions | EXTERNs | Weighted cost | Code bytes | Heap slots |
+|---|---:|---:|---:|---:|---:|---:|
+| v0.3.2 | 27 | 1.1222× | 1.1194× | 1.1115× | 0.8414× | 1.0749× |
+| `f83f850` | 27 | 1.0196× | 1.0211× | 1.0189× | 0.9526× | 0.9666× |
+| v0.3.2 extended | 35 | 1.1019× | 1.0971× | 1.0917× | 0.8711× | 1.1036× |
+| `f83f850` extended | 35 | 1.0174× | 1.0177× | 1.0166× | 0.9500× | 0.9677× |
+
+The 35 rows use the archived Wasm guests and the UdonSharp assembly control.
+Running the translator at `f83f850` reproduced all 35 snapshot rows exactly.
+Against `f83f850`, the geometric mean code size grew 5.3% and heap slots grew 3.3%.
+Instructions and EXTERNs below count the same events as [Combined Wasm, lowering and assembly optimizations](#combined-wasm-lowering-and-assembly-optimizations).
+
+| Workload | v0.3.2 EXTERNs | `f83f850` EXTERNs | `cb45426` EXTERNs | `f83f850` → `cb45426` instructions | `f83f850` → `cb45426` weighted cost |
+|---|---:|---:|---:|---:|---:|
+| `wasm-bench` | 7,669 | 7,305 | 7,307 | 38,491 → 38,442 | 93,234 → 93,201 |
+| `udon-orbit` | 1,926 | 1,926 | 1,926 | 8,122 → 8,122 | 22,535 → 22,535 |
+| `pi` | 65,317 | 65,257 | 65,257 | 315,800 → 315,800 | 807,120 → 807,120 |
+| `mandelbrot` | 866,657 | 866,589 | 776,624 | 4,173,450 → 3,620,207 | 9,711,680 → 8,554,186 |
+| `image-codec` | 381,514 | 365,511 | 365,511 | 1,658,892 → 1,658,892 | 4,167,068 → 4,167,068 |
+| `ragdoll` | 2,471,337 | 2,331,359 | 2,319,371 | 10,047,080 → 9,999,128 | 28,229,880 → 28,110,000 |
+| `blockfall` | 122,347 | 107,385 | 98,783 | 511,454 → 475,686 | 1,331,546 → 1,243,210 |
+| `sort-bench-zig` | 652 | 652 | 652 | 3,472 → 3,472 | 8,267 → 8,267 |
+| `grid-bench` | 125,555 | 125,560 | 125,560 | 543,838 → 543,838 | 1,326,166 → 1,326,166 |
+| `julia-reference` | 620,767 | 584,463 | 550,167 | 2,517,341 → 2,372,873 | 6,169,132 → 5,806,179 |
+| `wasi-hello` | 9,618 | 9,618 | 9,618 | 50,207 → 49,830 | 114,257 → 113,880 |
+| `bench-usharp` | 686,199 | 686,199 | 686,199 | 3,656,398 → 3,656,398 | 8,863,942 → 8,863,942 |
+| `bench-zig` | 153,673 | 153,561 | 148,749 | 1,165,623 → 1,109,312 | 2,289,341 → 2,193,146 |
+| `wasm-bench-rs` | 7,826 | 7,623 | 7,587 | 39,049 → 39,423 | 99,329 → 99,701 |
+| `wasm-bench-alloc-rs` | 121,996 | 114,840 | 114,868 | 569,192 → 569,844 | 1,462,086 → 1,463,094 |
+| `udon-orbit-rs` | 1,628 | 1,626 | 1,626 | 6,916 → 6,916 | 18,626 → 18,626 |
+| `bench-rs` | 149,492 | 149,380 | 144,568 | 1,086,889 → 1,034,759 | 2,167,282 → 2,075,268 |
+| `sort-bench-rs` | 665 | 665 | 665 | 3,503 → 3,503 | 8,376 → 8,376 |
+| `grid-bench-rs` | 122,265 | 122,267 | 122,267 | 545,050 → 545,050 | 1,314,245 → 1,314,245 |
+| `bench-wasi-rs` | 94,575 | 94,273 | 92,941 | 560,702 → 537,198 | 1,196,175 → 1,161,471 |
+| `rhai-bench-rs` | 118,927,412 | 112,612,797 | 112,612,797 | 620,074,722 → 620,074,718 | 1,543,408,358 → 1,543,408,354 |
+| `bench-poly-matmul` | 64,609 | 53,601 | 53,585 | 235,071 → 222,770 | 618,953 → 602,477 |
+| `bench-poly-stencil` | 86,098 | 70,962 | 70,962 | 308,844 → 308,844 | 848,912 → 848,912 |
+| `bench-embench-crc32` | 165,895 | 112,647 | 112,647 | 452,655 → 452,655 | 1,138,808 → 1,138,808 |
+| `bench-embench-sha256` | 46,391 | 45,364 | 45,364 | 184,008 → 184,008 | 474,239 → 474,239 |
+| `bench-embench-fsm` | 119,239 | 101,410 | 101,410 | 534,614 → 534,614 | 1,256,541 → 1,256,541 |
+| `bench-coremark-list` | 24,084 | 22,406 | 22,595 | 118,953 → 119,595 | 289,318 → 291,157 |
+| `bench-algo-sort` | 152,390 | 107,602 | 106,717 | 518,876 → 518,489 | 1,411,664 → 1,407,018 |
+| `bench-algo-dijkstra` | 107,627 | 97,768 | 97,764 | 442,576 → 442,575 | 1,143,551 → 1,143,531 |
+| `bench-clbg-nbody` | 161,911 | 158,906 | 151,664 | 696,733 → 663,949 | 1,956,895 → 1,879,253 |
+| `bench-clbg-bintree` | 66,025 | 64,730 | 64,730 | 355,354 → 356,634 | 929,344 → 931,264 |
+| `bench-int64-mont` | 90,123 | 77,323 | 77,323 | 341,504 → 341,504 | 816,740 → 816,740 |
+| `bench-vm-dispatch` | 36,121 | 29,233 | 29,233 | 151,023 → 151,023 | 364,609 → 364,609 |
+| `bench-lz-codec` | 178,381 | 177,765 | 141,934 | 871,695 → 794,509 | 2,112,265 → 1,842,139 |
+| `bench-kmp-search` | 140,200 | 107,356 | 107,332 | 510,118 → 510,034 | 1,248,412 → 1,248,188 |
+
+The freshly compiled Rhai guest ran 620,078,416 instructions and 112,613,887 EXTERNs
+for a weighted cost of 1,543,417,194. Its Wasm code contains different hash constants.
+The archived Rhai guest used 10,034,588 code bytes and 47,677 heap slots
+after translation, up from 9,990,448 bytes and 47,577 slots at `f83f850`.
+
+The SROA toggle gave identical executed counts on all 35 freshly built
+workloads. A 16-iteration read/increment/write loop over one i32 frame
+slot used 570 instructions and 128 EXTERNs with SROA disabled. Enabling
+SROA reduced those counts to 302 and 63, respectively, with loop unrolling
+disabled in both runs. In the benchmark guests, escapes, indexed accesses
+and possible alias writes restrict those savings.
+
+With the other passes enabled, recursion peeling alone changed the
+Zig `Fib` event from 507,715 to 486,433 instructions. For `Ack`,
+EXTERNs fell from 38,000 to 34,520 and indirect jumps from
+1,830 to 650. The `Tak` event kept the same executed counts.
+
+## Four-copy loop endpoints and disjoint memory windows
+
+The comparison adds loop endpoint and memory window optimizations (`e74709c`)
+to the shadow-stack and loop expansion passes (`cb45426`). Both revisions use
+the same archived Wasm guests and UdonSharp control. Across all 35 workloads, the geometric mean
+speedups were 1.0070× for executed instructions, 1.0038× for EXTERNs and
+1.0056× for weighted cost. Geometric mean code size and heap use increased
+by 1.2% and 1.3%, respectively. Counts below use the same events as the
+shadow-stack and loop expansion table.
+
+| Workload | `f83f850` instructions | `cb45426` instructions | `e74709c` instructions | `cb45426` EXTERNs | `e74709c` EXTERNs |
+|---|---:|---:|---:|---:|---:|
+| `bench-poly-stencil` | 308,844 | 308,844 | 275,404 | 70,962 | 65,154 |
+| `bench-poly-matmul` | 235,071 | 222,770 | 220,210 | 53,585 | 53,329 |
+| `mandelbrot` | 4,173,450 | 3,620,207 | 3,516,117 | 776,624 | 770,842 |
+| `julia-reference` | 2,517,341 | 2,372,873 | 2,322,116 | 550,167 | 539,587 |
+| `bench-lz-codec` | 871,695 | 794,509 | 794,509 | 141,934 | 141,934 |
+| `bench-coremark-list` | 118,953 | 119,595 | 118,316 | 22,595 | 22,336 |
+| `bench-clbg-bintree` | 355,354 | 356,634 | 355,354 | 64,730 | 64,730 |
+| `wasm-bench-rs` | 39,049 | 39,423 | 38,936 | 7,587 | 7,624 |
+| `wasm-bench-alloc-rs` | 569,192 | 569,844 | 569,030 | 114,868 | 114,828 |
+
+The stencil's four adjacent cells request 20 double loads in scalar order.
+Their disjoint version reads 14 distinct doubles. The second loop body and
+its range checks increase Udon code size from 5,880 to 8,812 bytes and
+heap use from 89 to 132 slots. In the three-load sliding-window test,
+eight iterations read 12 words with disjoint spans and 24 with overlap.
+Both out-of-bounds reads and writes preserve the scalar prefix in memory.
+
+The CoreMark list regression came from grouping a loop with an outward
+exit and repeatedly testing its remaining distance. The new group backedge
+uses one integer comparison. The binary-tree regression came from peeling
+a recursive body that reads several node fields. Charging for those loads
+restores the instruction and EXTERN counts at `f83f850`. In both Rust benchmarks,
+two derived pointers each saved one addition and introduced one update.
+The allocator also traverses unknown-length chains in which each load
+supplies the next address. Keeping these traversals scalar brings its
+instruction and EXTERN counts below those at `f83f850`. The Rust `wasm-bench-rs`
+scenario saves 487 instructions relative to `cb45426` and uses 37 more
+EXTERNs. The only matched workload with a higher instruction count is
+the Zig `wasm-bench` scenario, up eight instructions and two EXTERNs.
+
+Dijkstra's 3,104-byte shadow-stack frame has six fixed access shapes and
+ten other frame references, including a call that receives the frame
+address. The analysis at `cb45426` left at least one frame reference unclassified in all
+nine recognized Rust allocator frames, 46 of 47 WASI frames, and 2,174 of
+2,178 Rhai frames. Bounded subscript analysis lets a scalar slot survive a
+disjoint indexed store. The SROA toggle gave the same executed counts on
+Dijkstra, `wasm-bench-alloc-rs`, `bench-wasi-rs` and the archived Rhai
+guest. On Rhai, enabling SROA added 356 code bytes and seven heap slots.
+
+## Combined optimization suite
+
+Weighted Udon VM cost fell on all 34 translated workloads. The UdonSharp control
+gave identical counts. Relative to the v0.3.2 translator, weighted cost fell
+11.2% on a geometric-mean basis across all 35 workloads and 17.8% across the
+14 standard kernels. Across all 35, generated code grew 10.3% and heap use
+fell 8.2% on the same per-workload basis.
+
+The baseline is `c3d5aa0`, which added the benchmark harness to v0.3.2.
+The combined translator is `6e52736`. The guests use Zig 0.16.0 and
+Rust 1.94.0 with the portable Int64 target contract. The original baseline
+covers 27 workloads. Its extended snapshot reproduces those rows and adds
+the seven Rust examples and Rhai. The kernels measure the `Run` event.
+The examples measure their full fixture scenarios, including `_start` for Rhai.
+
+Each ratio divides the baseline measurement by the combined measurement.
+The geometric means give every workload in a group equal weight. Weighted
+cost is the emulator opcode score. Code bytes and heap slots measure static size.
+
+| Workload group | Count | Instructions | EXTERNs | Weighted cost | Code bytes | Heap slots |
+|---|---:|---:|---:|---:|---:|---:|
+| All workloads | 35 | 1.1378× | 1.1303× | 1.1259× | 0.9069× | 1.0897× |
+| Original default suite | 27 | 1.1648× | 1.1599× | 1.1520× | 0.8584× | 1.0452× |
+| Standard kernels | 14 | 1.2321× | 1.2369× | 1.2170× | 0.8013× | 1.0154× |
+| Examples including Rust and Rhai | 21 | 1.0790× | 1.0644× | 1.0689× | 0.9849× | 1.1423× |
+| Additional Rust examples | 7 | 1.0475× | 1.0276× | 1.0376× | 1.0927× | 1.2204× |
+| Rhai interpreter | 1 | 1.0778× | 1.0962× | 1.0717× | 1.0862× | 1.5196× |
+
+CRC32 had the largest relative weighted-cost reduction (1.5341×), followed
+by sort (1.4081×) and Montgomery multiplication (1.3691×). The stencil
+kernel reduced its weighted cost from 994,816 to 757,392 while its code grew
+from 2,284 to 8,576 bytes. Rhai saved 47,056,169 instructions and 10,431,862
+EXTERN calls over its startup scenario.
+
+The tables give baseline → combined counts for each workload.
+
+### Standard kernels
+
+| Workload | Executed instructions | Executed EXTERNs | Weighted cost | Code bytes | Heap slots |
+|---|---:|---:|---:|---:|---:|
+| `bench-poly-matmul` | 276,031 → 219,442 | 64,609 → 53,329 | 724,937 → 597,101 | 2,844 → 6,660 | 90 → 103 |
+| `bench-poly-stencil` | 365,340 → 273,996 | 86,098 → 64,802 | 994,816 → 757,392 | 2,284 → 8,576 | 82 → 130 |
+| `bench-embench-crc32` | 722,991 → 452,655 | 165,895 → 112,647 | 1,747,064 → 1,138,808 | 1,856 → 3,456 | 70 → 92 |
+| `bench-embench-sha256` | 189,324 → 166,740 | 46,391 → 41,507 | 486,106 → 431,722 | 97,764 → 93,472 | 373 → 402 |
+| `bench-embench-fsm` | 605,378 → 512,639 | 119,239 → 98,112 | 1,427,773 → 1,214,049 | 4,948 → 4,832 | 123 → 107 |
+| `bench-coremark-list` | 125,959 → 116,118 | 24,084 → 21,850 | 306,490 → 283,033 | 3,920 → 5,980 | 77 → 96 |
+| `bench-algo-sort` | 767,452 → 502,508 | 152,390 → 106,716 | 1,951,147 → 1,385,705 | 30,488 → 7,052 | 386 → 120 |
+| `bench-algo-dijkstra` | 479,708 → 417,433 | 107,627 → 90,745 | 1,238,351 → 1,080,869 | 6,988 → 9,784 | 130 → 153 |
+| `bench-clbg-nbody` | 706,753 → 663,949 | 161,911 → 151,664 | 1,982,945 → 1,879,253 | 7,844 → 12,472 | 171 → 185 |
+| `bench-clbg-bintree` | 363,065 → 355,070 | 66,025 → 64,674 | 944,376 → 928,244 | 67,572 → 64,240 | 1,001 → 704 |
+| `bench-int64-mont` | 417,280 → 301,564 | 90,123 → 67,082 | 978,020 → 714,330 | 3,948 → 6,252 | 127 → 138 |
+| `bench-vm-dispatch` | 190,164 → 151,023 | 36,121 → 29,233 | 450,429 → 364,609 | 2,188 → 2,584 | 83 → 87 |
+| `bench-lz-codec` | 879,877 → 742,589 | 178,381 → 129,099 | 2,126,281 → 1,711,086 | 6,152 → 5,468 | 116 → 106 |
+| `bench-kmp-search` | 616,854 → 510,019 | 140,200 → 107,332 | 1,527,580 → 1,248,168 | 4,144 → 4,852 | 97 → 97 |
+
+### Application examples and interpreters
+
+| Workload | Executed instructions | Executed EXTERNs | Weighted cost | Code bytes | Heap slots |
+|---|---:|---:|---:|---:|---:|
+| `wasm-bench` | 41,949 → 36,870 | 7,669 → 6,952 | 98,939 → 88,623 | 94,280 → 77,252 | 998 → 694 |
+| `udon-orbit` | 8,123 → 8,121 | 1,926 → 1,926 | 22,536 → 22,533 | 1,484 → 1,476 | 68 → 65 |
+| `pi` | 316,043 → 312,959 | 65,317 → 64,551 | 807,724 → 800,039 | 4,908 → 4,512 | 106 → 110 |
+| `mandelbrot` | 4,173,722 → 3,424,011 | 866,657 → 770,838 | 9,712,358 → 8,268,001 | 7,704 → 8,460 | 208 → 204 |
+| `image-codec` | 1,776,984 → 1,605,780 | 381,514 → 359,163 | 4,388,274 → 4,055,518 | 24,504 → 23,840 | 295 → 289 |
+| `ragdoll` | 10,590,085 → 9,839,738 | 2,471,337 → 2,266,264 | 29,538,386 → 27,555,497 | 21,660 → 28,812 | 306 → 321 |
+| `blockfall` | 592,125 → 461,618 | 122,347 → 97,449 | 1,507,976 → 1,217,253 | 24,724 → 35,452 | 376 → 365 |
+| `sort-bench-zig` | 3,473 → 3,414 | 652 → 646 | 8,268 → 8,144 | 16,124 → 15,928 | 127 → 118 |
+| `grid-bench` | 543,844 → 543,788 | 125,555 → 125,548 | 1,326,081 → 1,325,966 | 36,988 → 45,500 | 260 → 309 |
+| `julia-reference` | 2,662,611 → 2,309,878 | 620,767 → 539,585 | 6,532,247 → 5,675,471 | 10,056 → 15,496 | 175 → 183 |
+| `wasi-hello` | 50,257 → 41,403 | 9,618 → 7,537 | 114,021 → 92,662 | 291,340 → 260,872 | 2,331 → 1,548 |
+| `bench-usharp` | 3,656,398 → 3,656,398 | 686,199 → 686,199 | 8,863,942 → 8,863,942 | 8,396 → 8,396 | 171 → 171 |
+| `bench-zig` | 1,204,697 → 1,109,311 | 153,673 → 148,749 | 2,341,962 → 2,193,144 | 90,216 → 98,008 | 1,297 → 940 |
+| `wasm-bench-rs` | 39,723 → 37,572 | 7,826 → 7,425 | 100,108 → 95,106 | 37,148 → 21,060 | 660 → 390 |
+| `wasm-bench-alloc-rs` | 626,326 → 556,565 | 121,996 → 113,255 | 1,568,046 → 1,436,121 | 76,340 → 78,736 | 713 → 607 |
+| `udon-orbit-rs` | 6,928 → 6,915 | 1,628 → 1,626 | 18,661 → 18,624 | 1,320 → 1,224 | 66 → 64 |
+| `bench-rs` | 1,125,963 → 1,034,758 | 149,492 → 144,568 | 2,219,903 → 2,075,266 | 93,028 → 100,536 | 1,357 → 974 |
+| `sort-bench-rs` | 3,504 → 3,441 | 665 → 658 | 8,377 → 8,240 | 16,180 → 15,952 | 130 → 121 |
+| `grid-bench-rs` | 545,067 → 545,041 | 122,265 → 122,262 | 1,314,234 → 1,314,166 | 45,072 → 46,720 | 294 → 316 |
+| `bench-wasi-rs` | 561,915 → 536,294 | 94,575 → 92,874 | 1,198,871 → 1,159,284 | 553,648 → 497,124 | 3,306 → 2,341 |
+| `rhai-bench-rs` | 651,958,367 → 604,902,198 | 118,927,412 → 108,495,550 | 1,611,670,382 → 1,503,785,105 | 10,319,992 → 9,500,648 | 68,128 → 44,834 |
+
 ## How the numbers are produced
 
 ```sh
-zig build stats -Drust                       # the tables above (Markdown)
+zig build stats -- --suite std-bench         # standard-suite baseline (Markdown)
+zig build stats -Drust -- --suite examples   # existing examples
 zig build stats -Drust -Drhai -Dmruby        # … with the Rhai and mruby interpreters
 zig build stats -Dlinux=vmlinux.wasm         # … with a Linux kernel (examples/linux)
 zig build stats -Drust -- --profile wasm-bench   # plus an extern profile
@@ -885,10 +1720,11 @@ zig build stats -- --emit zig-out            # also write each .uasm
 ```
 
 `test/fixtures.zig` defines each example's scenario; `test/stats.zig` runs
-exactly what `test/examples_test.zig` verifies. Static columns come from the
-translator (`Asm.Stats`) and are cross-checked against an independent parse
-of the output; dynamic columns are `Vm.stats` from the emulator
-(`docs/udon_vm.md` §5).
+the same scenarios that `test/examples_test.zig` verifies. Static columns
+come from the checker's independent count of the output. Integration tests
+cross-check heap slots, instruction count, and code bytes with the
+translator's `Asm.Stats`. Dynamic columns come from the emulator's
+`Vm.stats`.
 
 Baseline rows were measured by running the output of the translator at
 commit `7d44799` through the same emulator.

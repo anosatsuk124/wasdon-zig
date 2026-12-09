@@ -14,11 +14,40 @@ last written with (`docs/udon_vm.md` §3).
 | `f32` | `SystemSingle` |
 | `f64` | `SystemDouble` |
 
-There are no unsigned slots. WASM integers are sign-agnostic bit patterns;
-keeping them all in the signed .NET types means no value ever has to be
-moved between `Int32` and `UInt32` (which would need `BitConverter.GetBytes`
-plus `BitConverter.ToUInt32` — two externs and an allocation — per
-operand). Unsigned operations are computed in the signed domain (§3).
+The table gives the default representations. Locals, stack expressions, and
+private direct-call parameters and single results can use `SystemUInt32` or
+`SystemUInt64`. The translator models assignments, operands and call sites
+as edges in a graph. A minimum cut selects where to pay for a conversion,
+using loop and call weights to estimate how often an edge executes.
+Constants and typed memory reads can supply either domain directly.
+A local reused for loaded words and pointer arithmetic can have disjoint
+live ranges. When a loaded range feeds unsigned operations, it can use
+its own slot. Uses reached by both kinds of definition share a slot.
+
+Opaque host references travel through the guest's `i32` ABI. The translator
+traces host results and fields through copies, selects, structured branches
+and direct or indirect calls to a fixed point. A numeric instruction starts
+a fresh scalar value. Locals that can receive opaque references retain their host representation.
+Independent numeric expressions can use native unsigned shifts, rotations
+and comparisons.
+`--without unsigned_locals` selects the signed lowering.
+
+Unsigned constants and full-width loads can enter this representation
+directly. A load followed by modular arithmetic can stay unsigned through
+constant operands to a logical shift, ordering comparison or unsigned assignment.
+An unsigned byte or halfword can widen directly to either unsigned word type.
+Wrapping to `UInt32` masks the low word before the checked conversion. A
+proof that the high half is zero removes the mask.
+A known nonnegative value crosses the signed boundary with one checked
+conversion. An arbitrary signed `i32` widens to `Int64`, masks to 32 bits
+and converts to `UInt32`. For the reverse conversion and the 64-bit pair,
+the low half of the range converts directly. In the high half, the lowerer
+clears the sign bit, converts and restores that bit in the destination type.
+Wrapping an arbitrary `UInt64` to signed `Int32` can copy the low four bytes
+through the typed staging arrays. Integer division by zero traps in either
+representation. The catalog supplies native
+unsigned division at both widths. A remainder can use
+`a - (a / b) * b` in the unsigned representation.
 
 Comparison results are `SystemBoolean` and stay that way until used as a
 number (`docs/spec_call_return_conversion.md` §5).
@@ -50,6 +79,22 @@ operand width — both as WASM requires. `Math.Round` rounds half to even, as
 Integer operations on two constants are folded, and operations with an
 identity operand (`x + 0`, `x * 1`, `x & -1`, shifts by 0) emit nothing.
 
+With `extern_fusions` enabled, a widened signed 32-bit product uses
+`Math.BigMul`. A signed quotient and remainder on the same stable inputs
+can share a `Math.DivRem` in straight-line code. If the remainder comes
+first, the lowering requires proof that computing the quotient cannot
+introduce a signed overflow trap. An integer comparison selecting its two
+operands can use `Math.Min` or `Math.Max` in the matching representation.
+For unsigned ordering in signed slots, a nonnegative operand permits a
+sign test on the other operand. If its sign bit is set, that operand is
+the unsigned maximum. Otherwise signed min and max give the same result.
+A zero test of `x >>> n` can test `x & (-1 << n)` directly.
+Power-of-two unsigned divisors use a shift or mask. Integer absorbing
+identities evaluate outstanding loads before dropping their values.
+Float constant arithmetic preserves signed zero and leaves arithmetic
+with a NaN result to the runtime. A signed-fit proof lets a 64-bit shift
+count convert to `Int32` directly because the shift masks its own count.
+
 ## 3. Unsigned operations in the signed domain
 
 Each stack entry carries a *non-negative* flag: set for non-negative
@@ -58,15 +103,54 @@ constants, results of `load8_u` / `load16_u`, logical shifts by a constant
 When both operands are known non-negative the signed operation is used
 unchanged.
 
-A local remembers the flag of the value last assigned to it, so the
-knowledge survives `local.set` / `local.get` — but only along straight-line
-code: every label clears it for all locals, since other paths reach the
-label with other values. Declared locals start non-negative (they start at
-zero); parameters do not.
+The forward analysis in `src/translator/dataflow.zig` starts declared
+locals at zero. Parameters of private direct callees inherit intervals and
+known bits shared by all incoming arguments. Indirect entry points and
+recursive call-graph components start with unknown parameters. The analysis
+tracks exact integer bits, known-zero bits, signed non-negativity, unsigned intervals
+for `i32`, and whether an `i64` fits in a signed `i32`. A literal initializer
+of a private immutable global supplies an exact value. Imported and exported
+globals and globals aliased by host fields retain their runtime reads.
+For a private mutable global, the initializer and every reachable write
+must preserve its inferred alignment. A successful memory access bounds
+the base by the backing array's maximum length minus the offset and access
+width. This bound can carry into later address arithmetic.
+
+Each reachable branch contributes its locals and carried values to its
+target. A join keeps constants that agree, intersects known-zero bits and
+takes the smaller lower bound and larger upper bound. For example, the true edge of
+`x <u 16` bounds the same local by 15. The fall-through edge of
+`br_if (x <s 0)` establishes that `x` is non-negative. Assigning to
+`x` invalidates comparisons still on the stack that refer to its old value.
+Comparisons between two locals also refine both incoming intervals. For
+example, on the true edge of `x <u y`, the maximum of `x` is at most
+the maximum of `y` minus one. A write to either local invalidates the
+relationship. On `x != 0`, the lower bound becomes at least one. If
+`x >=u y` follows from the intervals, `x != y` makes the inequality strict.
+A unit increment of a value strictly below a stable local remains at most
+that local. A `select` uses the bounds of each arm on its selecting edge,
+including the smaller upper bound of an unsigned minimum. For intervals
+`[a,b]` and `[c,d]` with `a >= d`, subtraction yields `[a-d,b-c]`.
+Modular addition retains a bound when both endpoints wrap equally often,
+which also covers `x + (-1)` after a nonzero test.
+Loop headers meet the initial entry with all backedges until stable.
+From the third iteration, an increasing upper bound widens through the
+unsigned byte, unsigned halfword, signed word and unsigned word maxima. Lowering uses the resulting facts at
+reads and joins. `--without dataflow` disables this pass.
+
+An `and` whose mask clears only known-zero bits uses the original operand.
+A logical right shift of a non-negative operand uses an arithmetic shift.
+Two non-negative `i32` operands use signed division or remainder directly.
+A zero divisor raises the same exception. An indexed `br_table` dispatch
+can omit its default-edge check when the upper bound is below the table
+length. Integer addition and multiplication retain a non-negative bound
+when the maximum result fits in signed `i32`.
 
 The sign-flipped form of a local is kept in the derived-value cache
 (`docs/spec_linear_memory.md` §5), so comparing the same local unsigned
-several times flips it once.
+several times flips it once. A comparison can also reuse a loop-invariant
+unsigned view of a signed word. Widening and masking the word makes this
+conversion valid even on an iteration that skips the comparison.
 
 **Masks merge.** `(x & m) & c` with constant `m` and `c` is emitted as one
 `&` with `m & c`: when the second `&` arrives and the first is still the
@@ -78,10 +162,10 @@ operand is moved to the right first, so `c & x` is recognized too.
 | WASM | Lowering | Externs |
 |---|---|---:|
 | `lt_u le_u gt_u ge_u` | flip the sign bit of both operands (`xor MIN`), then the signed comparison; a constant operand is flipped at translation time | 1–3 |
-| `shr_u` by constant *c* | `(a >> c) & (ALL >>> c)` | 2 |
+| `shr_u` by nonzero constant *c* | arithmetic shift, followed by a mask if the sign bit can be set | 1–2 |
 | `shr_u` by variable *n* | `(a >> n) & ~((MIN >> n) << 1)` | 5 |
 | `rotl`, `rotr` | two shifts and an `or` | 4–9 |
-| `i32.div_u`, `i32.rem_u` | zero-extend both to `Int64`, signed 64-bit divide / `Math.DivRem`, truncate | 5–8 |
+| `i32.div_u`, `i32.rem_u` | signed `Int32` operation for two non-negative operands, otherwise zero-extend both to `Int64`, divide or use `Math.DivRem` and truncate | 1 or 5–8 |
 | `i64.div_u`, `i64.rem_u` | signed division with fix-ups for operands ≥ 2⁶³ | branches |
 | `i64.extend_i32_u` | `Convert.ToInt64(Int32)` then `& 0xFFFFFFFF` | 2 |
 | `f32/f64.convert_i32_u` | zero-extend to `Int64`, signed convert | 3 |
@@ -104,7 +188,7 @@ behaviour, matching the WASM trap. The saturating forms
 **Signed remainder.** `SystemInt32.op_Remainder` exists; `Int64` has none
 and uses `Math.DivRem`. .NET throws on `MIN % -1` where WASM yields 0, so a
 divisor that is not a constant is compared with −1 first. A constant divisor
-needs no test.
+needs no test. A pending dividend load executes before either path can return zero.
 
 **`i64` shift counts.** WASM passes an `i64` count; .NET takes `Int32`. A
 constant count is converted at translation time; a variable one is masked to
@@ -170,6 +254,107 @@ any correctly or incorrectly rounding parser reads the same value.
 
 ## 6. Counted loops
 
+For each reachable function, the translator simplifies induction variables
+and loop offsets after inlining and recursive function cloning. Affine
+strength reduction and counted-loop unrolling follow. The first narrowing
+pass can introduce address temporaries at this point. The lowering tracks
+their local indices separately from locals introduced by inlining or
+unrolling. Local projection runs next, followed by narrowing of any new
+wraps. Boolean, byte and unsigned local selection and forward dataflow
+therefore see the final Wasm body.
+
+### Affine induction variables
+
+The Wasm pass controlled by `--without iv_strength_reduction` recognizes a
+local updated by a single constant nonzero i32 stride. For an affine use
+`base + i * scale + displacement`, a running pointer starts at that value
+and advances by `stride * scale` alongside the original update. The base can
+be an unwritten local or immutable global. A constant left shift supplies
+a power-of-two scale with the Wasm shift count masked to five bits. Uses
+with the same base and scale share a pointer. Choosing their most frequent
+displacement minimizes residual additions. A saved intermediate address can
+share the bias when its definition dominates every read.
+
+An equality-controlled loop can use one pointer as its primary counter.
+The pass biases the invariant comparison bounds in the preheader. At a
+normal exit the original counter equals its bound, so the pass can assign
+that value to the original local before the loop once it has accounted for
+every in-loop use. Each additional pointer costs one update at the IV assignment.
+
+Derived pointers retain the original IV and comparison. Signed and
+unsigned inequalities, multiple exits and nested blocks can all use this
+form. For example, `(a + b) + i * 4` and `c + i` can use two pointers
+when the bases are invariant throughout the loop. Both updates occur at
+the IV write, including when a branch skips it. A second IV assignment
+immediately followed by an exit can still supply the observable exit value.
+The pass also runs after loop unrolling, when a group advances by four
+strides and its copies use different displacements. A derived cursor costs
+one addition on every backedge. The pass requires at least one family of
+related addresses to save two operations per iteration before introducing
+additional cursors that save only one.
+
+Addition is modular, and multiplication by an odd number permutes i32
+residues. An even scale needs a separate proof for a primary equality test.
+With scaled stride `s`, the sequence repeats after
+`2^32 / gcd(s, 2^32)` iterations. The first original exit must precede
+that repetition. A bottom test can also exit exactly at the repetition
+when the initial equality is never tested. Memory instructions keep their
+original unsigned offsets. Their effective-address addition can overflow
+32 bits and trap even when an explicit `i32.add` would wrap.
+
+### Unrolling a counted loop
+
+`--without loop_unroll` controls a separate pass over call-free innermost
+loops with one unconditional counter update and a single backedge. For
+equality bounds it solves `n * stride = limit - initial` modulo 2^32.
+An unreachable residue has no finite trip count. When the initial value
+equals the limit, a top test executes zero iterations and a bottom test
+executes a full period. Ordered constant bounds require a positive stride
+and an endpoint that fits in the signed or unsigned domain being compared.
+
+Full unrolling allows up to 384 copied work instructions for one to six
+iterations and up to 160 for seven or eight. With a constant initial counter, each copy uses literals for
+the counter before and after its update. This takes precedence over creating
+a running address that would still need an update per copy. Larger known
+trip counts divisible by four can use groups of four
+with up to 240 copied work instructions. Small dynamic loops (up to 45 work
+instructions) can use a four-copy main loop followed by scalar code.
+
+With IV strength reduction enabled, a positive power-of-two stride `s`
+allows the translator to compute a group endpoint in the preheader:
+
+```text
+end4 = limit - ((limit - initial) & (4*s - 1))
+```
+
+Both subtractions use i32 modular arithmetic. A known trip count gives
+`end4 = initial + (trips & ~3) * s`, including when the cursor and limit
+share a runtime base. The group backedge compares the new cursor with
+`end4` using one equality comparison. If fewer than four iterations fit,
+execution goes directly to the scalar test. When the limit is unreachable
+by the stride, the scalar loop retains the original comparison and
+continues until an observable exit or trap.
+
+A signed or unsigned ordered loop checks its original ordering before
+using the modular distance. Its scalar tail retains that ordering even
+when an update wraps. If the bound lies between two cursor values, the
+ordered tail can take four steps. An unknown-count bottom-tested loop peels its first
+iteration before computing the endpoint. Without IV strength reduction,
+the local-free unroller can test the distance in the group header.
+
+A four-copy group normally advances its counter once. It can also advance
+other constant-stride cursors once when every copy reaches its end
+unconditionally. Within copy `k`, uses include the appropriate multiple
+of each cursor's stride as an explicit, wrapping i32 displacement.
+An outward branch targets the original enclosing label and materializes
+the current counter on the taken path. Conditional exits to value-carrying
+labels retain individual counter updates so branch arguments stay
+available. Each expansion pass has a growth budget of 4,096 Wasm
+instructions per function. Unknown-length serial pointer chases keep
+their scalar traversal when every load produces the next address.
+
+### Countdown elimination and loop specialization
+
 For an innermost i32 countdown with a second cursor advancing by one
 on every iteration, the translator computes the final cursor before
 the loop. Comparing against that value replaces the count update and
@@ -187,7 +372,8 @@ cursor's original representation when it is live after the loop.
 
 For a unit-stride cursor, the translator also follows control flow with
 the condition `i < limit` assumed false. If no increment is reachable
-on that path, an unsigned less-than test is equivalent to inequality
+on that path and every iteration can advance the cursor at most once,
+an unsigned less-than test is equivalent to inequality
 against a fixed sentinel. The sentinel is initially `max_u(i, limit)`,
 so a cursor that starts past the limit stays put. Both cursor and
 sentinel can then use absolute addresses.
@@ -197,14 +383,17 @@ of a basic block. Each entry records which numeric comparisons were
 true or false on the incoming edge. Writing either operand invalidates
 the fact. A repeated comparison can disappear only when its Boolean
 result is a dead scratch slot and the branch is its sole consumer.
-Only direct control flow and known numeric operators and array accessors
-are eligible. Array accesses retain their order. Unknown calls, escaping
-edges or exceeding the code-size budget leave the original loop intact.
+Eligible loops can also call scalar math and conversion methods, byte-array
+readers, and `Buffer.BlockCopy`. Array reads and writes retain their order.
+Unknown calls, escaping edges or exceeding the code-size budget leave the
+original loop intact.
 
-Nontrapping integer arithmetic on constants and unmodified locals can
-execute once in a loop preheader. This includes the sign-bit flip for
-unsigned order and constant address offsets. The outermost call-free
-loop in which both operands are invariant owns the result. Divisions,
+Nontrapping integer and floating-point operations on constants, unmodified
+locals, and earlier hoisted values can execute once in a loop preheader.
+These include float arithmetic, negation, absolute value, square root,
+comparisons, selected numeric conversions, the sign-bit flip for unsigned
+order, and constant address offsets. The outermost call-free
+loop in which both operands are invariant owns the result. Integer divisions,
 remainders and loads retain their execution order. A backedge skips the
 preheader, while entry from an enclosing block executes it. Sibling
 loops may share result slots, and nested loops use distinct slots.

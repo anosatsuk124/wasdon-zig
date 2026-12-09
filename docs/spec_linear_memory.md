@@ -43,7 +43,7 @@ is `<name>_size_pages`.
 | `f32.load` | `BitConverter.ToSingle(mem, a)` |
 | `f64.load` | `BitConverter.ToDouble(mem, a)` |
 | `i32.load8_u` | `SystemByteArray.Get(mem, a)` → `Convert.ToInt32(Byte)` |
-| `i32.load8_s` | as `load8_u`, then `<< 24`, `>> 24` |
+| `i32.load8_s` | `ByteArray.Get` → `Byte.op_LeftShift(b, 24)` → arithmetic `Int32 >> 24` |
 | `i32.load16_u` | `BitConverter.ToUInt16` → `Convert.ToInt32(UInt16)` |
 | `i32.load16_s` | `BitConverter.ToInt16` → `Convert.ToInt32(Int16)` |
 | `i64.load8_u` | `SystemByteArray.Get` → `Convert.ToInt64(Byte)` |
@@ -55,6 +55,11 @@ is `<name>_size_pages`.
 The intermediate value of a two-step load lives in a temporary of its own
 .NET type (`SystemByte`, `SystemUInt16`, …): slots are never read as a type
 other than the one last written (`docs/udon_vm.md` §3).
+
+Full-width integer loads feeding unsigned operations can read with
+`BitConverter.ToUInt32` or `ToUInt64`. An unsigned byte can widen
+directly to the requested unsigned type. The signed byte shift returns
+`Int32`, including when the original byte has its high bit set.
 
 ### Pending loads
 
@@ -76,8 +81,9 @@ C# computes them on `int`s; they are the i32 results, and they absorb the
 be literals, so each one used is converted from an `Int32` constant during
 initialization (`__c_u8_{value}`).
 
-An i32 local whose assignments all consume an `i32.load8_u` keeps its
-value in a `SystemByte` slot. Byte comparisons and `i32.store8` use that
+An i32 local can use a `SystemByte` slot if all assignments fit in a byte
+and its uses justify the conversion cost. Sources include unsigned byte
+loads, byte constants, copies from byte-valued locals and byte masks. Byte comparisons and `i32.store8` use that
 slot directly, including across basic blocks. An i32 consumer widens the
 byte on demand. Parameters and locals with mixed-width assignments retain
 their WASM representation.
@@ -100,6 +106,10 @@ Pending loads whose values are discarded (`drop`, constant-condition
 feeding a narrower truncating store are materialized first so out-of-bounds
 reads still trap as WebAssembly requires.
 
+An address computed in a loop preheader stays immutable for the lifetime
+of that loop. It can support the same pending Boolean reads, byte
+operators and memory copies as a stable local address.
+
 ## 4. Stores
 
 .NET has no "write these four bytes" call that takes an `int`. The
@@ -118,8 +128,8 @@ Buffer.BlockCopy(__st_i32, 0, mem, a, n)        # n = 1, 2, 4 or 8
 ```
 
 Because the element is little-endian in memory, copying its first `n` bytes
-is exactly `store8` / `store16` / `store32`. Every store is two externs and
-allocates nothing.
+is exactly `store8` / `store16` / `store32`. The staging sequence takes two
+externs and allocates nothing.
 
 **Constant stores are one extern.** Single-byte constant stores use
 `SystemByteArray.Set(mem, a, __c_u8_v)` directly (`--without
@@ -133,7 +143,76 @@ Buffer.BlockCopy(__kpool, <offset>, mem, a, n)
 Adjacent modular `i32`/`i64` constant additions `(x + c1) + c2` are
 reassociated (`--without scalar_addressing`, kept strictly separate from
 33-bit memory immediates), and repeated `local + constant` expressions in a
-basic block share a synthetic local (`--without address_cse`).
+basic block share a synthetic local (`--without address_cse`). When a
+loop preheader computes that address, its consumers can read the hoisted
+slot directly.
+
+Unsigned stores use a one-element `UInt32[]` or `UInt64[]` and copy the
+requested low bytes. Consecutive constant stores to adjacent addresses
+can share a single `Array.Clear` for zeros or a single copy from the
+packed constant pool. Adjacent load/store pairs with constant addresses
+can share a copy when their complete ranges are disjoint and in bounds.
+A fused operation must preserve earlier writes if a later store would
+trap. A proven bound permits the bulk operation directly. Longer runs
+with a dynamic base can guard the bulk operation and execute the original
+stores outside the proven range. Use `--without store_coalescing` to
+measure the individual stores.
+
+### Fixed shadow-stack slots
+
+The Wasm pass controlled by `--without sroa` recognizes a frame of 1 to
+65,536 bytes subtracted from a stack-pointer global and saved in a local.
+The local must keep that address through the function, and restoration must
+add the frame size back. The pass checks every use of the frame address.
+A full-width i32, i64, f32 or f64 slot qualifies when all accesses to its
+bytes agree on the address calculation, width and type. Overlapping slots
+and fixed ranges passed to `memory.fill` stay in memory. If the frame
+address escapes or participates in unclassified arithmetic, stores write
+through to memory. A matching read can still use a known local value until
+a possible alias writes to memory.
+
+A masked index or an unsigned 8- or 16-bit load can bound an array
+subscript. Constant additions and shifts can extend that bound when the
+index arithmetic fits in 32 bits. The pass includes the memory immediate
+and access width in the resulting byte range. For example, a byte store
+at `frame + (i & 7)` can touch offsets 0 through 7, so a four-byte slot at
+offset 12 can retain its cached value across the store. A mask of 15 makes
+that slot overlap and keeps it in memory.
+
+A successful access establishes the bounds of exactly that slot and
+initializes its Wasm local. The first read therefore sees bytes left by
+earlier calls. An unavoidable first access in a loop can establish the slot
+at loop entry. Conditional accesses keep their original execution path.
+Explicit address additions wrap at 32 bits, while the memory immediate
+retains its unsigned, nonwrapping addition.
+
+Subsequent reads use the local. Stores can update it through internal
+branches and backedges. Before a possible trap, an access through an
+unknown address, a call, or a return can observe those bytes, pending
+writes reach linear memory. An unknown write invalidates cached values.
+This also preserves accesses by callees that obtain the frame address from
+the stack-pointer global. A trap exposes the stack-pointer value at the
+faulting instruction.
+
+### Repeated loads in a four-copy loop
+
+A straight-line loop over private linear memory can read overlapping
+windows through one advancing pointer and store through another.
+The translator traces explicit i32 displacements, local assignments,
+memory immediates and access widths. It emits two loop bodies when the
+four copies have at least two redundant loads and at most 32 distinct
+typed loads. Different load types and signed extensions retain separate
+values.
+
+The preheader computes half-open byte intervals for the entire grouped
+run, including all four copies of its last group. It checks the lower
+bound of the explicit i32 address before the memory immediate is added.
+Both high endpoints must fit within `memory.size * 65536`, and one
+interval must end at or before the other begins. Widened arithmetic represents a 4 GiB exclusive endpoint
+exactly. In the disjoint version, each unique load runs once per group
+before its stores. Overlapping or out-of-bounds spans execute the copies
+in scalar memory order. A trap therefore exposes the stores completed
+before the faulting access. Shared memories keep the original loads.
 
 ## 5. Effective address
 
@@ -148,10 +227,22 @@ non-negative `Int32`:
 - When `0 < offset <= Int32.MaxValue` and `base` is dynamic and not already
   known to be non-negative, the translator emits a checked
   `SystemConvert.ToUInt32(Int32)` before the addition so a negative CLR base
-  cannot wrap back into a valid index; once checked, a local base is marked
-  non-negative for the remainder of the straight-line block. With a
+  cannot wrap back into a valid index. With a
   non-negative base and positive `Int32` offset, any 32-bit signed overflow
   produces a negative `Int32`, which always traps.
+
+After a load or store through a local, normal execution proves that its
+unsigned base lies in `[0, Int32.MaxValue - offset]`. This also applies to
+offset zero. A later access can reuse this proof across branches when it
+holds on every incoming path. Assigning a new base replaces the proof.
+
+A call-free loop may check an invariant base once before its header.
+The eligible access must be unavoidable on entry. Pure integer operations
+may precede it. A conditional branch, earlier memory access, possible trap
+or observable write ends the eligible prefix. An access inside a conditional
+arm keeps its check on that arm. The array operation still checks the
+effective index on every access. Both `dataflow` and `loop_invariants`
+must be enabled for guard hoisting.
 
 **Derived values are remembered.** When the base is a local, the sum goes
 to one of eight shared slots (`__derived0` … `__derived7`) together with a
@@ -174,6 +265,12 @@ may run another event of the behaviour).
 | `memory.fill` otherwise | runtime routine: write one byte, then double the filled prefix with `BlockCopy` (⌈log₂ n⌉ + 2 externs) |
 | `memory.init s` | `Buffer.BlockCopy(__seg_{s}, src, mem, dst, n)` — one extern |
 | `data.drop s` | `COPY` of an empty `byte[]` into `__seg_{s}` |
+
+For a nonzero fill value and a nonpositive signed count, the routine calls
+`Buffer.BlockCopy(mem, dst, mem, dst, count)`. With zero bytes this accepts
+positions through the end of memory, inclusive. A negative count represents
+an unsigned length of at least 2³¹ and faults. A `data.drop` segment index
+must exist even when the module declares no segments.
 
 **Passive data segments** are not copied into memory at startup. Each one
 that some `memory.init` names becomes a `byte[]` variable `__seg_{s}`,
