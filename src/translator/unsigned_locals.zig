@@ -630,7 +630,12 @@ const Model = struct {
             },
             .i32_load, .i64_load, .i32_load8_u, .i64_load8_u, .i32_load16_u, .i64_load16_u, .i64_load32_u => {
                 m.address(rhs, w);
-                return .{ .cheap = true };
+                if (m.t.options.disable.unsigned_memory) return .{ .cheap = true };
+                const n = m.nodes.items.len;
+                // The load can enter either representation at the same
+                // cost, even when its address forces eager materialization.
+                try m.nodes.append(m.a, .{ .site = m.site });
+                return .{ .node = n };
             },
             .i32_wrap_i64, .i64_extend_i32_u => {
                 const n = m.nodes.items.len;

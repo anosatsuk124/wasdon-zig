@@ -1867,6 +1867,100 @@ order. Positive deltas show what enabling the pass saved.
 | `merge_wrap_masks` / `bench-embench-fsm` | +5,281 | +1,320 | +13,202 | +56 | -3 |
 | `masked_negation` / `bench-embench-crc32` | +65,536 | +16,384 | +163,840 | +256 | +2 |
 
+## Scalable liveness and typed memory lowering
+
+The baseline is `c7cb4eb`. Both revisions used Zig 0.16.0,
+`-Doptimize=ReleaseFast`, the same node catalog, and the stock fixture
+scenarios. The second run enabled `-Drust -Drhai -Dmruby` and selected
+`--suite examples --filter bench`. Counters use the usual measurement
+boundaries. A paired cell gives baseline → current. A single number gives
+the value shared by both revisions.
+
+### Suite totals
+
+| Suite | Heap slots | Static instructions | Code bytes | Executed instructions | Executed externs | Weighted cost |
+|---|---:|---:|---:|---:|---:|---:|
+| `std-bench` (14 workloads) | 2,589 | 29,895 | 235,884 | 5,276,969 | 1,112,900 | 13,468,603 |
+| `all` (27 workloads) | 7,967 → 7,968 | 110,071 → 109,957 | 861,324 → 860,444 | 28,629,100 → 28,627,608 | 6,188,331 → 6,188,022 | 73,634,045 → 73,630,751 |
+| `examples --filter bench` with Rust, Rhai and mruby (13 workloads) | 66,387 → 66,315 | 1,825,898 → 1,819,185 | 14,218,056 → 14,167,856 | 722,014,848 → 719,250,063 | 134,766,813 → 134,733,276 | 1,819,879,554 → 1,816,054,189 |
+
+### All workloads
+
+| Workload | Heap slots | Static instructions | Code bytes | Executed instructions | Executed externs | Weighted cost |
+|---|---:|---:|---:|---:|---:|---:|
+| `wasm-bench` | 700 | 9,953 | 77,504 | 36,888 | 6,956 | 88,682 |
+| `udon-orbit` | 70 | 193 | 1,524 | 8,124 | 1,927 | 22,544 |
+| `pi` | 114 | 577 | 4,560 | 312,962 | 64,552 | 800,050 |
+| `mandelbrot` | 209 | 1,082 | 8,508 | 3,424,014 | 770,839 | 8,268,012 |
+| `image-codec` | 299 | 3,054 → 3,038 | 24,124 → 24,004 | 1,605,810 → 1,605,778 | 359,170 → 359,164 | 4,055,618 → 4,055,550 |
+| `ragdoll` | 325 | 3,644 | 28,840 | 9,838,742 | 2,266,265 | 27,554,176 |
+| `blockfall` | 369 → 370 | 4,499 → 4,401 | 35,480 → 34,720 | 461,432 → 459,972 | 97,450 → 97,147 | 1,217,012 → 1,213,786 |
+| `sort-bench-zig` | 122 | 2,009 | 15,896 | 3,393 | 647 | 8,123 |
+| `grid-bench` | 314 | 5,757 | 45,548 | 543,791 | 125,549 | 1,325,977 |
+| `julia-reference` | 188 | 1,954 | 15,544 | 2,309,881 | 539,586 | 5,675,482 |
+| `wasi-hello` | 1,552 | 33,406 | 261,480 | 41,421 | 7,541 | 92,721 |
+| `bench-usharp` | 171 | 1,091 | 8,396 | 3,656,398 | 686,199 | 8,863,942 |
+| `bench-zig` | 945 | 12,957 | 98,036 | 1,109,275 | 148,750 | 2,193,103 |
+| `bench-poly-matmul` | 108 | 849 | 6,708 | 219,442 | 53,329 | 597,101 |
+| `bench-poly-stencil` | 135 | 1,088 | 8,624 | 273,996 | 64,802 | 757,392 |
+| `bench-embench-crc32` | 94 | 410 | 3,248 | 387,119 | 96,263 | 974,968 |
+| `bench-embench-sha256` | 406 | 11,703 | 93,520 | 166,740 | 41,507 | 431,722 |
+| `bench-embench-fsm` | 118 | 600 | 4,688 | 471,631 | 88,604 | 1,115,099 |
+| `bench-coremark-list` | 100 | 770 | 6,028 | 116,118 | 21,850 | 283,033 |
+| `bench-algo-sort` | 125 | 902 | 7,100 | 502,508 | 106,716 | 1,385,705 |
+| `bench-algo-dijkstra` | 157 | 1,241 | 9,832 | 417,433 | 90,745 | 1,080,869 |
+| `bench-clbg-nbody` | 190 | 1,576 | 12,520 | 663,949 | 151,664 | 1,879,253 |
+| `bench-clbg-bintree` | 709 | 8,283 | 64,288 | 355,070 | 64,674 | 928,244 |
+| `bench-int64-mont` | 143 | 800 | 6,300 | 301,564 | 67,082 | 714,330 |
+| `bench-vm-dispatch` | 91 | 338 | 2,612 | 148,791 | 29,233 | 361,633 |
+| `bench-lz-codec` | 111 | 708 | 5,516 | 742,589 | 129,099 | 1,711,086 |
+| `bench-kmp-search` | 102 | 627 | 4,900 | 510,019 | 107,332 | 1,248,168 |
+
+### Examples with Rust, Rhai and mruby enabled
+
+| Workload | Heap slots | Static instructions | Code bytes | Executed instructions | Executed externs | Weighted cost |
+|---|---:|---:|---:|---:|---:|---:|
+| `wasm-bench` | 700 | 9,953 | 77,504 | 36,888 | 6,956 | 88,682 |
+| `sort-bench-zig` | 122 | 2,009 | 15,896 | 3,393 | 647 | 8,123 |
+| `grid-bench` | 314 | 5,757 | 45,548 | 543,791 | 125,549 | 1,325,977 |
+| `bench-usharp` | 171 | 1,091 | 8,396 | 3,656,398 | 686,199 | 8,863,942 |
+| `bench-zig` | 945 | 12,957 | 98,036 | 1,109,275 | 148,750 | 2,193,103 |
+| `wasm-bench-rs` | 390 | 2,735 → 2,722 | 21,060 → 20,960 | 37,572 → 37,559 | 7,425 → 7,422 | 95,106 → 95,076 |
+| `wasm-bench-alloc-rs` | 606 → 611 | 10,043 → 10,039 | 78,612 → 78,580 | 555,440 → 554,818 | 113,255 → 113,047 | 1,434,621 → 1,432,967 |
+| `bench-rs` | 974 | 13,289 | 100,516 | 1,034,719 | 144,568 | 2,075,214 |
+| `sort-bench-rs` | 121 | 2,005 | 15,872 | 3,417 | 658 | 8,208 |
+| `grid-bench-rs` | 316 | 5,923 | 46,700 | 545,029 | 122,262 | 1,314,150 |
+| `bench-wasi-rs` | 2,347 → 2,345 | 63,648 → 63,594 | 497,244 → 496,824 | 536,306 → 536,276 | 92,878 → 92,872 | 1,159,335 → 1,159,266 |
+| `rhai-bench-rs` | 44,841 → 44,918 | 1,222,004 → 1,216,785 | 9,500,788 → 9,461,500 | 604,932,094 → 602,566,184 | 108,503,374 → 108,492,581 | 1,503,863,055 → 1,500,659,668 |
+| `mruby-bench` | 14,540 → 14,388 | 474,484 → 473,061 | 3,711,884 → 3,701,524 | 109,020,526 → 108,622,316 | 24,814,292 → 24,791,765 | 297,450,038 → 296,829,813 |
+
+### Per-pass ablations
+
+A positive count means enabling the pass saved
+that many instructions, calls, or bytes. Heap deltas use the same
+convention.
+
+| Disabled pass | Workload | Heap slots | Code bytes | Executed instructions | Executed externs | Weighted cost |
+|---|---|---:|---:|---:|---:|---:|
+| `unsigned_memory` | `image-codec` | 0 | +120 | +32 | +6 | +68 |
+| `unsigned_memory` | `blockfall` | -1 | +760 | +1,460 | +303 | +3,226 |
+| `scalable_liveness` | `rhai-bench-rs` | -10 | +12,860 | +2,313,782 | +37 | +3,085,184 |
+| `scalable_liveness` | `mruby-bench` | -1 | +5,048 | +330,604 | 0 | +439,982 |
+| `unsigned_memory` | `wasm-bench-rs` | 0 | +100 | +13 | +3 | +30 |
+| `unsigned_memory` | `bench-wasi-rs` | +2 | +420 | +30 | +6 | +69 |
+| `unsigned_memory` | `rhai-bench-rs` | 0 | +25,820 | +52,055 | +10,729 | +118,027 |
+| `unsigned_memory` | `mruby-bench` | 0 | +5,192 | +1,279 | +417 | +3,378 |
+| `short_operators` | `wasm-bench-alloc-rs` | -5 | +32 | +622 | +208 | +1,654 |
+| `short_operators` | `rhai-bench-rs` | -67 | +608 | +73 | +27 | +176 |
+| `short_operators` | `mruby-bench` | +153 | +120 | +66,327 | +22,110 | +176,865 |
+
+The standard suite produced the same counts for every ablation.
+
+The 100,000-block regression test caps the liveness analysis allocator
+at 32 MiB and checks that dead-write elimination and merge-copy
+retargeting still run. The workload tables measure generated Udon code
+and VM counters.
+
 ## How the numbers are produced
 
 ```sh

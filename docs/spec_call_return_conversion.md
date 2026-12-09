@@ -544,3 +544,26 @@ must not reach a function that is active in the outer one.
 
 - `br_table` with fewer than five non-default cases is a linear chain of
   comparisons.
+
+
+### Udon slot liveness
+
+The Udon assembly optimizer computes live-out values for dead-write
+elimination and for retargeting the producers of a control-flow merge.
+Its graph includes direct transfers, shared nodes for indirect targets
+and event entries, and edges for fallthrough.
+
+Small programs use dense bitsets. For larger programs, the optimizer
+indexes upward-exposed reads and definitions by block. To answer a
+live-out query, it searches forward from the block's successors for a
+read and stops following a path at a definition. An unknown-effect
+extern may re-enter an event and observe any globally exposed private
+slot, so the search also succeeds at the first such extern when the
+slot has no earlier definition in that block. Call-scratch slots
+cannot be observed this way, and a transfer that clobbers the scratch
+pool ends their lifetime.
+
+The search shares one queue and visited array across all slot queries.
+A bounded cache records successful paths and exhausted searches.
+`--without scalable_liveness` restores the conservative exposed-slot
+fallback above the dense allocation limit.

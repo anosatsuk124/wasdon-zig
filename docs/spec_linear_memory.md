@@ -57,9 +57,14 @@ The intermediate value of a two-step load lives in a temporary of its own
 other than the one last written (`docs/udon_vm.md` §3).
 
 Full-width integer loads feeding unsigned operations can read with
-`BitConverter.ToUInt32` or `ToUInt64`. An unsigned byte can widen
-directly to the requested unsigned type. The signed byte shift returns
-`Int32`, including when the original byte has its high bit set.
+`BitConverter.ToUInt32` or `ToUInt64`. An unsigned byte or halfword can
+widen directly to the requested unsigned word type. When a load must be
+materialized early, it uses the representation selected for its result
+by the integer domain analysis. An unsigned store writes the same bytes
+through a one-element `UInt32[]` or `UInt64[]` and `Buffer.BlockCopy`.
+Both representations use the same address and access width, so their
+bounds checks are identical. The signed byte shift returns `Int32`,
+including when the original byte has its high bit set.
 
 ### Pending loads
 
@@ -73,6 +78,7 @@ the consumer do better than "read, then use":
 | stored straight back (`load` then `store` of the same width) | `Buffer.BlockCopy(mem, src, mem, dst, n)` | 1, not 3–4 |
 | a byte tested for zero (`if`, `br_if`, `select`, `eqz`, `== 0`, `!= 0`) | `BitConverter.ToBoolean(mem, a)` | 1, not 3 |
 | a byte combined with another byte or a constant 0–255 by `+ - * & \| ^ << >>` or a comparison | `SystemByteArray.Get` then the `SystemByte` operator | 2, not 3 |
+| a signed or unsigned halfword combined with a halfword of the same type or a constant in its range | `BitConverter.ToInt16` or `ToUInt16` then the halfword operator | one fewer widening call per load |
 | anything else | the load from the table above | |
 
 `SystemByte` operators take two bytes and return `Int32` (or `Boolean`), as
@@ -80,6 +86,16 @@ C# computes them on `int`s; they are the i32 results, and they absorb the
 `Convert.ToInt32` each operand would otherwise need. Byte constants cannot
 be literals, so each one used is converted from an `Int32` constant during
 initialization (`__c_u8_{value}`).
+
+Halfword comparisons return `Boolean`, while addition, subtraction,
+multiplication and bitwise operations return the widened `Int32`. A
+signed halfword comparison can implement signed order or equality.
+Unsigned halfwords can implement either ordering because they are
+nonnegative as `i32` values. Unsigned halfword multiplication uses the
+native operator when its operands guarantee the product fits in
+`Int32`. Other products use the ordinary wrapping `i32.mul` lowering.
+Halfword constants are read from the packed constant pool during
+initialization. `--without short_operators` disables this specialization.
 
 An i32 local can use a `SystemByte` slot if all assignments fit in a byte
 and its uses justify the conversion cost. Sources include unsigned byte

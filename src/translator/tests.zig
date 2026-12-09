@@ -6294,3 +6294,103 @@ test "SIMD memory checks the whole access before writing and before 32-bit narro
         }
     }
 }
+
+test "eager integer loads and stores share an unsigned web" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const m = wasm.instruction.MemArg{ .@"align" = 0, .offset = 0 };
+    inline for (.{ ValType.i32, ValType.i64 }) |ty| {
+        const read: I = if (ty == .i32) .{ .i32_load = m } else .{ .i64_load = m };
+        const write: I = if (ty == .i32) .{ .i32_store = m } else .{ .i64_store = m };
+        const shift: I = if (ty == .i32) .i32_shr_u else .i64_shr_u;
+        const high: Value = if (ty == .i32) .{ .int32 = -123456789 } else .{ .int64 = -123456789012345 };
+        const count: Value = if (ty == .i32) .{ .int32 = 0 } else .{ .int64 = 0 };
+        const mod = try simpleModule(arena.allocator(), &.{ .i32, .i32, ty, ty }, &.{}, &.{
+            .{ .global_get = 1 }, .{ .global_get = 0 }, read,
+            .{ .global_get = 2 }, shift,                write,
+            .{ .i32_const = 16 }, read,                 .{ .global_set = 3 },
+        });
+        for ([_]bool{ false, true }) |off| {
+            var p = try loadWith(mod, null, .{ .unsigned_memory = off });
+            defer p.deinit();
+            _ = p.vm.setVar("__G__g1", .{ .int32 = 16 });
+            _ = p.vm.setVar("__G__g2", count);
+            try testing.expect(try p.vm.runEvent("run"));
+            const reader = if (ty == .i32) "SystemBitConverter.__ToUInt32__SystemByteArray_SystemInt32__SystemUInt32" else "SystemBitConverter.__ToUInt64__SystemByteArray_SystemInt32__SystemUInt64";
+            const writer = if (ty == .i32) "SystemUInt32Array.__Set__SystemInt32_SystemUInt32__SystemVoid" else "SystemUInt64Array.__Set__SystemInt32_SystemUInt64__SystemVoid";
+            const reader_before = externCount(&p, reader);
+            const T = if (ty == .i32) i32 else i64;
+            std.mem.writeInt(T, p.global("__G__memory").array.bytes[0..@sizeOf(T)], if (ty == .i32) high.int32 else high.int64, .little);
+            try testing.expect(try p.vm.runEvent("run"));
+            try testing.expectEqual(high, p.global("__G__g3"));
+            try testing.expectEqual(!off, externCount(&p, reader) != reader_before);
+            if (!off) try testing.expect(externCount(&p, writer) != 0);
+            _ = p.vm.setVar("__G__g0", .{ .int32 = 65534 });
+            try testing.expectError(error.UdonFault, p.vm.runEvent("run"));
+            _ = p.vm.setVar("__G__g0", .{ .int32 = 0 });
+            _ = p.vm.setVar("__G__g1", .{ .int32 = 65534 });
+            try testing.expectError(error.UdonFault, p.vm.runEvent("run"));
+        }
+    }
+}
+
+test "native halfword operators preserve exact i32 arithmetic and order" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const m = wasm.instruction.MemArg{ .@"align" = 0, .offset = 0 };
+    const cases = [_]struct { unsigned: bool, lhs: i32, rhs: i32, op: I, want: i32, method: ?[]const u8 }{
+        .{ .unsigned = false, .lhs = -32768, .rhs = -1, .op = .i32_add, .want = -32769, .method = "Addition" },
+        .{ .unsigned = false, .lhs = -32768, .rhs = -1, .op = .i32_mul, .want = 32768, .method = "Multiplication" },
+        .{ .unsigned = false, .lhs = -1, .rhs = 32767, .op = .i32_and, .want = 32767, .method = "LogicalAnd" },
+        .{ .unsigned = false, .lhs = -32768, .rhs = 32767, .op = .i32_or, .want = -1, .method = "LogicalOr" },
+        .{ .unsigned = false, .lhs = -32768, .rhs = -1, .op = .i32_xor, .want = 32767, .method = "LogicalXor" },
+        .{ .unsigned = false, .lhs = -32768, .rhs = 0, .op = .i32_lt_s, .want = 1, .method = "LessThan" },
+        .{ .unsigned = false, .lhs = -32768, .rhs = 0, .op = .i32_lt_u, .want = 0, .method = null },
+        .{ .unsigned = false, .lhs = 32767, .rhs = 32768, .op = .i32_lt_s, .want = 1, .method = null },
+        .{ .unsigned = true, .lhs = 32768, .rhs = 65535, .op = .i32_lt_s, .want = 1, .method = "LessThan" },
+        .{ .unsigned = true, .lhs = 65535, .rhs = 32768, .op = .i32_ge_u, .want = 1, .method = "GreaterThanOrEqual" },
+        .{ .unsigned = true, .lhs = 32768, .rhs = 65535, .op = .i32_sub, .want = -32767, .method = "Subtraction" },
+        .{ .unsigned = true, .lhs = 65535, .rhs = 65535, .op = .i32_mul, .want = -131071, .method = null },
+        .{ .unsigned = true, .lhs = 65535, .rhs = 65536, .op = .i32_ne, .want = 1, .method = null },
+    };
+    for (cases) |case| {
+        const read: I = if (case.unsigned) .{ .i32_load16_u = m } else .{ .i32_load16_s = m };
+        const mod = try simpleModule(arena.allocator(), &.{ .i32, .i32 }, &.{}, &.{
+            .{ .i32_const = 0 }, .{ .global_get = 0 }, .{ .i32_store16 = m },
+            .{ .i32_const = 0 }, read,                 .{ .i32_const = case.rhs },
+            case.op,             .{ .global_set = 1 },
+        });
+        for ([_]bool{ false, true }) |off| {
+            var p = try loadWith(mod, null, .{ .short_operators = off });
+            defer p.deinit();
+            _ = p.vm.setVar("__G__g0", .{ .int32 = case.lhs });
+            try testing.expect(try p.vm.runEvent("run"));
+            try testing.expectEqual(Value{ .int32 = case.want }, p.global("__G__g1"));
+            if (case.method) |method| {
+                const ty = if (case.unsigned) "SystemUInt16" else "SystemInt16";
+                const ret = if (case.op == .i32_lt_s or case.op == .i32_ge_u) "SystemBoolean" else "SystemInt32";
+                const sig = try std.fmt.allocPrint(arena.allocator(), "{s}.__op_{s}__{s}_{s}__{s}", .{ ty, method, ty, ty, ret });
+                try testing.expectEqual(@as(u64, @intFromBool(!off)), externCount(&p, sig));
+            }
+        }
+    }
+}
+
+test "two pending halfword loads feed one operator in operand order" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const m = wasm.instruction.MemArg{ .@"align" = 0, .offset = 0 };
+    const mod = try simpleModule(arena.allocator(), &.{ .i32, .i32, .i32 }, &.{}, &.{
+        .{ .i32_const = 0 },    .{ .global_get = 0 },   .{ .i32_store16 = m },
+        .{ .i32_const = 2 },    .{ .global_get = 1 },   .{ .i32_store16 = m },
+        .{ .i32_const = 0 },    .{ .i32_load16_u = m }, .{ .i32_const = 2 },
+        .{ .i32_load16_u = m }, .i32_sub,               .{ .global_set = 2 },
+    });
+    var p = try load(mod, null);
+    defer p.deinit();
+    _ = p.vm.setVar("__G__g0", .{ .int32 = 32768 });
+    _ = p.vm.setVar("__G__g1", .{ .int32 = 65535 });
+    try testing.expect(try p.vm.runEvent("run"));
+    try testing.expectEqual(Value{ .int32 = -32767 }, p.global("__G__g2"));
+    try testing.expectEqual(1, externCount(&p, "SystemUInt16.__op_Subtraction__SystemUInt16_SystemUInt16__SystemInt32"));
+}

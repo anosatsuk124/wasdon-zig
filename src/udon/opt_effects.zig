@@ -8,7 +8,7 @@ fn one(name: []const u8, names: []const []const u8) bool {
     return false;
 }
 
-const numbers = &.{ "SystemInt32", "SystemUInt32", "SystemInt64", "SystemUInt64", "SystemSingle", "SystemDouble", "SystemBoolean", "SystemByte" };
+const numbers = &.{ "SystemInt32", "SystemUInt32", "SystemInt64", "SystemUInt64", "SystemSingle", "SystemDouble", "SystemBoolean", "SystemByte", "SystemInt16", "SystemUInt16" };
 const floats = &.{ "SystemSingle", "SystemDouble" };
 
 pub const Effect = enum { unknown, pure, checked, guard, div_rem, read, get, set, write_array, block_copy };

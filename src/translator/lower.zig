@@ -57,6 +57,7 @@ const Entry = struct {
     ty: ValType,
     kind: Kind,
     uint: bool = false,
+    unsigned_load: bool = false,
     /// `.konst`: the value's bit pattern.
     bits: u64 = 0,
     /// Every other kind: the slot the value is read from.
@@ -866,7 +867,7 @@ const Lowerer = struct {
         const slot = if (self.isBoolLocal(i)) try self.localSym(i) else null;
         for (self.stack.items) |*e| {
             if ((e.kind == .local or e.kind == .byte_local) and e.local == i) try self.materialize(e);
-            if (e.kind == .mem and e.base == .local and e.local == i) try self.loadNow(e);
+            if (e.kind == .mem and e.base == .local and e.local == i) try self.materializeLoad(e);
             if (e.kind == .cond and !e.owned and e.sym == slot) try self.materialize(e);
         }
         self.forgetDerivedFrom(i);
@@ -1412,7 +1413,21 @@ const Lowerer = struct {
             };
             const planned = self.f.unsigned_ops.get(ins);
             if (planned) |want| {
-                if (ins.* != .select and ins.* != .i32_wrap_i64 and ins.* != .i64_extend_i32_u and self.stack.items.len >= 2) {
+                const binary_site = switch (ins.*) {
+                    .select,
+                    .i32_wrap_i64,
+                    .i64_extend_i32_u,
+                    .i32_load,
+                    .i64_load,
+                    .i32_load8_u,
+                    .i64_load8_u,
+                    .i32_load16_u,
+                    .i64_load16_u,
+                    .i64_load32_u,
+                    => false,
+                    else => true,
+                };
+                if (binary_site and self.stack.items.len >= 2) {
                     const pair = self.stack.items[self.stack.items.len - 2 ..][0..2];
                     const shift = switch (ins.*) {
                         .i32_shl, .i64_shl, .i32_shr_u, .i64_shr_u, .i32_rotl, .i64_rotl, .i32_rotr, .i64_rotr => true,
@@ -2306,7 +2321,7 @@ const Lowerer = struct {
                     var base = try self.pop();
                     const raw = try self.readRaw(&loads.i32_load8_u, (try self.memory()).sym, try self.effectiveAddress(&base, try self.prepareAddress(&base, m, 1)));
                     try self.release(base);
-                    try self.result(.i32, byteSig("LeftShift", "SystemInt32"), &.{ raw, try self.t.constByte(24) });
+                    try self.result(.i32, narrowSig("SystemByte", "LeftShift", "SystemInt32"), &.{ raw, try self.t.constByte(24) });
                     try self.pushI32(24);
                     try self.binary(.i32, .shr_s);
                 }
@@ -2735,8 +2750,15 @@ const Lowerer = struct {
             if (native) |o| return self.unsignedBinary(ty, o, &a, &b);
         }
         if (ty == .i32 and self.bothBytes(a, b)) {
-            if (byteBinSig(op)) |sig| return self.result(.i32, sig, &try self.byteOperands(&a, &b));
+            if (narrowBinSig("SystemByte", op)) |sig| return self.result(.i32, sig, &try self.byteOperands(&a, &b));
         }
+        if (ty == .i32) if (self.shortPair(a, b)) |short| {
+            const sig = if (short == .signed) narrowBinSig("SystemInt16", op) else narrowBinSig("SystemUInt16", op);
+            // Use UInt16 multiplication only when the Int32 product fits.
+            if (sig != null and (short == .signed or op != .mul or
+                (if (a.kind == .konst) a.bits else 65535) * (if (b.kind == .konst) b.bits else 65535) <= std.math.maxInt(i32)))
+                return self.result(.i32, sig.?, &try self.shortOperands(short, &a, &b));
+        };
         // 64-bit shifts take an Int32 count.
         if (shift and ty == .i64) try self.shiftCount(&b);
         const nonneg = isInt(ty) and switch (op) {
@@ -2778,33 +2800,69 @@ const Lowerer = struct {
     /// `SystemByte` operator for an i32 operation on two unsigned bytes.
     /// C# computes these on `int`s, so the result is the i32 result; a shift
     /// count is masked to five bits as in WASM.
-    fn byteBinSig(op: Bin) ?[]const u8 {
+    fn narrowBinSig(comptime ty: []const u8, op: Bin) ?[]const u8 {
         return switch (op) {
-            .add => byteSig("Addition", "SystemInt32"),
-            .sub => byteSig("Subtraction", "SystemInt32"),
-            .mul => byteSig("Multiplication", "SystemInt32"),
-            .and_ => byteSig("LogicalAnd", "SystemInt32"),
-            .or_ => byteSig("LogicalOr", "SystemInt32"),
-            .xor => byteSig("LogicalXor", "SystemInt32"),
-            .shl => byteSig("LeftShift", "SystemInt32"),
-            .shr_s => byteSig("RightShift", "SystemInt32"),
+            .add => narrowSig(ty, "Addition", "SystemInt32"),
+            .sub => narrowSig(ty, "Subtraction", "SystemInt32"),
+            .mul => narrowSig(ty, "Multiplication", "SystemInt32"),
+            .and_ => narrowSig(ty, "LogicalAnd", "SystemInt32"),
+            .or_ => narrowSig(ty, "LogicalOr", "SystemInt32"),
+            .xor => narrowSig(ty, "LogicalXor", "SystemInt32"),
+            .shl => if (comptime std.mem.eql(u8, ty, "SystemByte")) narrowSig(ty, "LeftShift", "SystemInt32") else null,
+            .shr_s => if (comptime std.mem.eql(u8, ty, "SystemByte")) narrowSig(ty, "RightShift", "SystemInt32") else null,
             .div_s, .rem_s => null,
         };
     }
 
-    fn byteCmpSig(op: Cmp) []const u8 {
+    fn narrowCmpSig(comptime ty: []const u8, op: Cmp) []const u8 {
         return switch (op) {
-            .eq => byteSig("Equality", "SystemBoolean"),
-            .ne => byteSig("Inequality", "SystemBoolean"),
-            .lt => byteSig("LessThan", "SystemBoolean"),
-            .le => byteSig("LessThanOrEqual", "SystemBoolean"),
-            .gt => byteSig("GreaterThan", "SystemBoolean"),
-            .ge => byteSig("GreaterThanOrEqual", "SystemBoolean"),
+            .eq => narrowSig(ty, "Equality", "SystemBoolean"),
+            .ne => narrowSig(ty, "Inequality", "SystemBoolean"),
+            .lt => narrowSig(ty, "LessThan", "SystemBoolean"),
+            .le => narrowSig(ty, "LessThanOrEqual", "SystemBoolean"),
+            .gt => narrowSig(ty, "GreaterThan", "SystemBoolean"),
+            .ge => narrowSig(ty, "GreaterThanOrEqual", "SystemBoolean"),
         };
     }
 
-    fn byteSig(comptime name: []const u8, comptime ret: []const u8) []const u8 {
-        return "SystemByte.__op_" ++ name ++ "__SystemByte_SystemByte__" ++ ret;
+    fn narrowSig(comptime ty: []const u8, comptime name: []const u8, comptime ret: []const u8) []const u8 {
+        return ty ++ ".__op_" ++ name ++ "__" ++ ty ++ "_" ++ ty ++ "__" ++ ret;
+    }
+
+    const Short = enum {
+        signed,
+        unsigned,
+
+        fn matches(short: Short, e: Entry) bool {
+            return e.kind == .mem and e.load.? == if (short == .signed) &loads.i32_load16_s else &loads.i32_load16_u;
+        }
+
+        fn accepts(short: Short, e: Entry) bool {
+            if (short.matches(e)) return true;
+            if (e.kind != .konst) return false;
+            return if (short == .signed) std.math.cast(i16, Lowerer.signed(.i32, e.bits)) != null else e.bits <= std.math.maxInt(u16);
+        }
+    };
+
+    fn shortPair(self: *Lowerer, a: Entry, b: Entry) ?Short {
+        if (self.t.options.disable.short_operators) return null;
+        for ([_]Short{ .signed, .unsigned }) |short| {
+            if ((short.matches(a) or short.matches(b)) and short.accepts(a) and short.accepts(b)) return short;
+        }
+        return null;
+    }
+
+    fn shortOperand(self: *Lowerer, short: Short, e: *Entry) Error!Sym {
+        if (e.kind == .konst) return self.t.constShort(@truncate(e.bits), short == .unsigned);
+        return self.rawOperand(e);
+    }
+
+    fn shortOperands(self: *Lowerer, short: Short, a: *Entry, b: *Entry) Error![2]Sym {
+        const lhs = try self.shortOperand(short, a);
+        const rhs = try self.shortOperand(short, b);
+        try self.release(a.*);
+        try self.release(b.*);
+        return .{ lhs, rhs };
     }
 
     /// Both operands are unsigned bytes still in memory, or constants a
@@ -2937,8 +2995,15 @@ const Lowerer = struct {
                 return self.push(byte);
             }
             // Bytes are 0..255: signed and unsigned order agree.
-            return self.resultCond(byteCmpSig(op), byteCmpSig(inverse(op)), &try self.byteOperands(&a, &b));
+            return self.resultCond(narrowCmpSig("SystemByte", op), narrowCmpSig("SystemByte", inverse(op)), &try self.byteOperands(&a, &b));
         }
+        if (ty == .i32) if (self.shortPair(a, b)) |short| {
+            if (!unsigned or short == .unsigned or op == .eq or op == .ne) {
+                const sig = if (short == .signed) narrowCmpSig("SystemInt16", op) else narrowCmpSig("SystemUInt16", op);
+                const inv = if (short == .signed) narrowCmpSig("SystemInt16", inverse(op)) else narrowCmpSig("SystemUInt16", inverse(op));
+                return self.resultCond(sig, inv, &try self.shortOperands(short, &a, &b));
+            }
+        };
         const native_signed_order = (a.uint or b.uint) and (a.uint or a.kind == .konst or uintLoad(a)) and (b.uint or b.kind == .konst or uintLoad(b));
         if (self.unsignedSite() and (unsigned or op == .eq or op == .ne or native_signed_order) and
             (a.uint or b.uint or ((uintLoad(a) or uintLoad(b)) and (uintLoad(a) or a.kind == .konst) and (uintLoad(b) or b.kind == .konst))))
@@ -3438,6 +3503,7 @@ const Lowerer = struct {
         if (addr.kind == .mem) try self.loadNow(&addr);
         const offset = try self.prepareAddress(&addr, m, op.size);
         var e: Entry = .{ .ty = op.ty, .kind = .mem, .load = op, .offset = offset, .nonneg = op.nonneg, .fits_i32 = op.ty == .i64 and (op.size < 4 or op == &loads.i64_load32_s), .base = addr.kind, .base_nonneg = addr.nonneg, .base_max = addr.u32_max };
+        e.unsigned_load = uintLoad(e) and if (self.current) |site| self.f.unsigned_ops.get(site) orelse false else false;
         switch (addr.kind) {
             .konst => e.bits = addr.bits,
             .local => {
@@ -3452,17 +3518,17 @@ const Lowerer = struct {
             .alias => {
                 e.sym = addr.sym;
                 e.hoist_depth = addr.hoist_depth;
-                if (addr.hoist_depth == null) try self.loadNow(&e);
+                if (addr.hoist_depth == null) try self.materializeLoad(&e);
             },
             else => {
                 e.base = .alias;
                 e.sym = try self.operand(&addr);
                 e.owned = addr.owned;
                 e.pool = addr.pool;
-                try self.loadNow(&e);
+                try self.materializeLoad(&e);
             },
         }
-        if (self.t.options.disable.pending_loads and e.kind == .mem) try self.loadNow(&e);
+        if (self.t.options.disable.pending_loads and e.kind == .mem) try self.materializeLoad(&e);
         try self.push(e);
     }
 
@@ -3476,6 +3542,12 @@ const Lowerer = struct {
         try self.release(base);
         e.owned = false;
         return sa;
+    }
+
+    fn materializeLoad(self: *Lowerer, e: *Entry) Error!void {
+        if (e.unsigned_load) {
+            _ = try self.uintOperand(e);
+        } else try self.loadNow(e);
     }
 
     /// Emit a pending load; the entry becomes an ordinary temporary.
@@ -3503,7 +3575,7 @@ const Lowerer = struct {
 
     /// Emit every pending load: memory is about to change.
     fn flushLoads(self: *Lowerer) Error!void {
-        for (self.stack.items) |*e| if (e.kind == .mem) try self.loadNow(e);
+        for (self.stack.items) |*e| if (e.kind == .mem) try self.materializeLoad(e);
     }
 
     /// A pending unsigned-byte load as the `SystemByte` it reads, for a
@@ -3511,9 +3583,13 @@ const Lowerer = struct {
     fn byteOperand(self: *Lowerer, e: *Entry) Error!Sym {
         if (e.kind == .byte_local) return e.sym;
         if (e.kind == .konst) return self.t.constByte(@intCast(e.bits));
+        return self.rawOperand(e);
+    }
+
+    fn rawOperand(self: *Lowerer, e: *Entry) Error!Sym {
         const mem = try self.memory();
         const sa = try self.loadAddress(e);
-        const pool = try self.poolFor("SystemByte");
+        const pool = try self.poolFor(e.load.?.raw.?);
         const raw = try self.newTemp(pool);
         try self.a.call(e.load.?.read, &.{ mem.sym, sa, raw });
         e.* = .{ .ty = .i32, .kind = .temp, .sym = raw, .owned = true, .pool = pool };
@@ -3548,6 +3624,7 @@ const Lowerer = struct {
             try self.release(base);
             return self.release(addr);
         }
+        if (v.kind == .mem and v.unsigned_load) try self.materializeLoad(&v);
         const sa = try self.effectiveAddress(&addr, offset);
         const c0 = try self.t.constI32(0);
         if (v.kind == .konst and size == 1 and !self.t.options.disable.scalar_addressing) {

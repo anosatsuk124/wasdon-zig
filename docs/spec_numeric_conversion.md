@@ -36,6 +36,11 @@ Unsigned constants and full-width loads can enter this representation
 directly. A load followed by modular arithmetic can stay unsigned through
 constant operands to a logical shift, ordering comparison or unsigned assignment.
 An unsigned byte or halfword can widen directly to either unsigned word type.
+The domain analysis gives eligible loads a result with no intrinsic preference
+for either representation. Stores accept either domain without conversion,
+so an unsigned value can stay unsigned through a memory write.
+`--without unsigned_memory` disables representation selection at the load
+site. Consumers can still request an unsigned pending load directly.
 Wrapping to `UInt32` masks the low word before the checked conversion. A
 proof that the high half is zero removes the mask.
 A known nonnegative value crosses the signed boundary with one checked
