@@ -95,6 +95,7 @@ const Entry = struct {
     /// `bits` / `sym` / `local` / `owned` / `pool` as for an entry of that
     /// kind) and the offset still to be added to it.
     load: ?*const Load = null,
+    short: ?tr.Short = null,
     base: Kind = .konst,
     base_nonneg: bool = false,
     base_max: u32 = std.math.maxInt(u32),
@@ -106,6 +107,7 @@ const Entry = struct {
         local,
         /// A local lowered to SystemByte. Widen only for i32 consumers.
         byte_local,
+        short_local,
         /// A slot other code may overwrite: globals, return registers,
         /// fields. Copied out before anything that can write it.
         shared,
@@ -274,6 +276,7 @@ const Lowerer = struct {
     loop_live: ?@import("liveness.zig").Liveness = null,
     /// The instruction being lowered.
     current: ?*const Instruction = null,
+    next_short_local: ?tr.Short = null,
     unwind: ?Label = null,
     /// Per local: its current value is known to be ≥ 0. Tracked along
     /// straight-line code and restored at analyzed control-flow joins.
@@ -314,7 +317,7 @@ const Lowerer = struct {
         scanInit(code.body, assigned, needs_init);
         for (needs_init, 0..) |need, i| {
             if (!need) continue;
-            const zero = if (self.f.bool_locals[i]) try self.t.constBool(false) else if (self.f.byte_locals[i]) try self.t.constByte(0) else if (self.f.unsigned[i]) try self.t.unsignedConst(self.f.local_types[i], 0) else try self.t.constSym(self.f.local_types[i], 0);
+            const zero = if (self.f.bool_locals[i]) try self.t.constBool(false) else if (self.f.byte_locals[i]) try self.t.constByte(0) else if (self.f.short_locals[i]) |short| try self.t.constShort(0, short == .unsigned) else if (self.f.unsigned[i]) try self.t.unsignedConst(self.f.local_types[i], 0) else try self.t.constSym(self.f.local_types[i], 0);
             try self.t.copyValue(self.f.local_types[i], zero, self.f.locals[i]);
         }
         // Suspension and recursive re-entry both require live caller slots.
@@ -328,7 +331,7 @@ const Lowerer = struct {
         for (self.local_nonneg, 0..) |*known, i| known.* = i >= n_params;
         self.local_fits_i32 = try self.t.arena().dupe(bool, self.local_nonneg);
         self.local_constants = try self.t.arena().alloc(?u64, self.f.locals.len);
-        for (self.local_constants, 0..) |*value, i| value.* = if (i >= n_params and !self.f.bool_locals[i] and !self.f.byte_locals[i]) 0 else null;
+        for (self.local_constants, 0..) |*value, i| value.* = if (i >= n_params and !self.f.bool_locals[i] and !self.f.byte_locals[i] and self.f.short_locals[i] == null) 0 else null;
 
         try self.ctrl.append(self.t.gpa, .{ .kind = .func, .label = 0, .types = self.f.ty.results, .height = 0 });
         if (try self.lowerBody(code.body)) try self.emitReturn();
@@ -555,6 +558,12 @@ const Lowerer = struct {
             e.* = try self.compute(.i32, try self.poolFor("SystemUInt32"), "SystemConvert.__ToUInt32__SystemByte__SystemUInt32", &.{e.sym});
             e.nonneg = true;
             e.uint = true;
+        } else if (e.kind == .short_local and e.short == .unsigned) {
+            const raw = e.*;
+            e.* = try self.compute(.i32, try self.poolFor("SystemUInt32"), "SystemConvert.__ToUInt32__SystemUInt16__SystemUInt32", &.{raw.sym});
+            try self.release(raw);
+            e.nonneg = true;
+            e.uint = true;
         } else if (uintLoad(e.*)) {
             const ty = e.ty;
             const op = e.load.?;
@@ -664,9 +673,12 @@ const Lowerer = struct {
         switch (e.kind) {
             .konst => return self.t.constSym(e.ty, e.bits),
             .local, .shared, .temp, .alias => return e.sym,
-            .byte_local => {
-                e.* = try self.compute(.i32, try self.valPool(.i32), loads.i32_load8_u.widen.?, &.{e.sym});
-                e.nonneg = true;
+            .byte_local, .short_local => {
+                const load_ = if (e.short) |short| shortLoad(short) else &loads.i32_load8_u;
+                const raw = e.*;
+                e.* = try self.compute(.i32, try self.valPool(.i32), load_.widen.?, &.{raw.sym});
+                try self.release(raw);
+                e.nonneg = load_.nonneg or raw.nonneg;
                 return e.sym;
             },
             .mem => {
@@ -736,6 +748,21 @@ const Lowerer = struct {
             try self.a.call("SystemBitConverter.__ToBoolean__SystemByteArray_SystemInt32__SystemBoolean", &.{ mem.sym, sa, d });
             e.* = .{ .ty = .i32, .kind = .cond, .sym = d, .owned = true, .pool = pool };
             return self.condBool(e, want);
+        }
+        if (!self.t.options.disable.boolean_ops and e.kind == .short_local) {
+            const raw = e.*;
+            const short = raw.short.?;
+            if (!want) {
+                const sig = if (short == .signed) narrowCmpSig("SystemInt16", .eq) else narrowCmpSig("SystemUInt16", .eq);
+                e.* = try self.compute(.i32, try self.poolFor("SystemBoolean"), sig, &.{ e.sym, try self.t.constShort(0, short == .unsigned) });
+            } else {
+                const sig = if (short == .signed) "SystemConvert.__ToBoolean__SystemInt16__SystemBoolean" else "SystemConvert.__ToBoolean__SystemUInt16__SystemBoolean";
+                e.* = try self.compute(.i32, try self.poolFor("SystemBoolean"), sig, &.{e.sym});
+            }
+            try self.release(raw);
+            e.kind = .cond;
+            e.negated = !want;
+            return e.sym;
         }
         if (!self.t.options.disable.boolean_ops and (e.kind == .byte_local or (e.kind == .mem and e.load.? == &loads.i32_load16_u))) {
             const raw = if (e.kind == .byte_local) e.sym else try self.readRaw(e.load.?, (try self.memory()).sym, try self.loadAddress(e));
@@ -840,7 +867,7 @@ const Lowerer = struct {
             e.hoist_depth = null;
             return;
         }
-        if (e.kind == .byte_local) {
+        if (e.kind == .byte_local or e.kind == .short_local) {
             _ = try self.operand(e);
             return;
         }
@@ -866,7 +893,7 @@ const Lowerer = struct {
     fn flushLocal(self: *Lowerer, i: u32) Error!void {
         const slot = if (self.isBoolLocal(i)) try self.localSym(i) else null;
         for (self.stack.items) |*e| {
-            if ((e.kind == .local or e.kind == .byte_local) and e.local == i) try self.materialize(e);
+            if ((e.kind == .local or e.kind == .byte_local or e.kind == .short_local) and e.local == i) try self.materialize(e);
             if (e.kind == .mem and e.base == .local and e.local == i) try self.materializeLoad(e);
             if (e.kind == .cond and !e.owned and e.sym == slot) try self.materialize(e);
         }
@@ -924,7 +951,7 @@ const Lowerer = struct {
         for (snapshot orelse return, 0..) |f, i| {
             self.local_nonneg[i] = f.nonneg;
             self.local_fits_i32[i] = f.fits_i32;
-            self.local_constants[i] = if (self.f.byte_locals[i] or self.f.bool_locals[i]) null else f.const_val;
+            self.local_constants[i] = if (self.f.byte_locals[i] or self.f.short_locals[i] != null or self.f.bool_locals[i]) null else f.const_val;
         }
     }
 
@@ -969,7 +996,7 @@ const Lowerer = struct {
     /// the other.
     fn flushForBlock(self: *Lowerer) Error!void {
         for (self.stack.items) |*e| switch (e.kind) {
-            .local, .byte_local, .shared => try self.materialize(e),
+            .local, .byte_local, .short_local, .shared => try self.materialize(e),
             .cond => if (!e.owned) try self.materialize(e),
             .mem => try self.loadNow(e),
             .konst, .temp, .alias => {},
@@ -1197,7 +1224,7 @@ const Lowerer = struct {
         if (a.kind != b.kind or a.ty != b.ty or a.uint != b.uint) return false;
         return switch (a.kind) {
             .konst => a.bits == b.bits,
-            .local, .byte_local, .shared, .alias => a.sym == b.sym,
+            .local, .byte_local, .short_local, .shared, .alias => a.sym == b.sym,
             else => false,
         };
     }
@@ -1335,6 +1362,10 @@ const Lowerer = struct {
         while (pc < body.len) : (pc += 1) {
             const ins = &body[pc];
             self.current = ins;
+            self.next_short_local = if (pc + 1 < body.len) switch (body[pc + 1]) {
+                .local_set, .local_tee => |i| if (i < self.f.short_locals.len) self.f.short_locals[i] else null,
+                else => null,
+            } else null;
             switch (ins.*) {
                 .try_, .try_table, .throw_, .throw_ref, .rethrow, .block, .loop, .if_, .br, .br_if, .br_table, .return_, .return_call, .return_call_indirect, .unreachable_, .memory_grow => previous_call = null,
                 else => {},
@@ -1802,7 +1833,7 @@ const Lowerer = struct {
             var region = LoopInvariants{ .writes = try std.DynamicBitSetUnmanaged.initEmpty(self.t.arena(), self.f.locals.len) };
             wasm.instruction.forEach(b.body, &region, LoopInvariants.inspect);
             if (loop_site) |site| if (self.flow.guards.get(site)) |base| {
-                if (!region.writes.isSet(base) and !self.f.byte_locals[base] and !self.f.bool_locals[base] and !self.f.unsigned[base]) {
+                if (!region.writes.isSet(base) and !self.f.byte_locals[base] and self.f.short_locals[base] == null and !self.f.bool_locals[base] and !self.f.unsigned[base]) {
                     guarded_base = base;
                     const header = self.flow.headers.get(site).?;
                     if (!self.localNonneg(base) and !header[base].nonneg) try self.checkBase(self.f.locals[base]);
@@ -2244,6 +2275,9 @@ const Lowerer = struct {
                 // The slot is the condition itself; like a global, it is
                 // copied out before anything overwrites it.
                 try self.push(.{ .ty = .i32, .kind = .cond, .sym = try self.localSym(i), .nonneg = true });
+            } else if (i < self.f.short_locals.len and self.f.short_locals[i] != null) {
+                const short = self.f.short_locals[i].?;
+                try self.push(.{ .ty = .i32, .kind = .short_local, .short = short, .sym = try self.localSym(i), .local = i, .nonneg = short == .unsigned });
             } else if (i < self.f.byte_locals.len and self.f.byte_locals[i]) {
                 try self.push(.{ .ty = .i32, .kind = .byte_local, .sym = try self.localSym(i), .local = i, .nonneg = true });
             } else try self.push(.{ .ty = try self.localType(i), .kind = .local, .sym = try self.localSym(i), .local = i, .uint = i < self.f.unsigned.len and self.f.unsigned[i], .nonneg = self.localNonneg(i), .fits_i32 = i < self.local_fits_i32.len and self.local_fits_i32[i] }),
@@ -2254,6 +2288,25 @@ const Lowerer = struct {
                     if (ins == .local_tee) try self.push(.{ .ty = .i32, .kind = .cond, .sym = try self.localSym(i), .nonneg = true });
                     return true;
                 }
+                if (i < self.f.short_locals.len) if (self.f.short_locals[i]) |short| {
+                    var v = try self.pop();
+                    try self.flushLocal(i);
+                    const dst = try self.localSym(i);
+                    if (v.kind == .mem and matchesShort(short, v)) {
+                        try self.a.call(shortLoad(short).read, &.{ (try self.memory()).sym, try self.loadAddress(&v), dst });
+                    } else if (acceptsShort(short, v)) {
+                        const src = try self.shortOperand(short, &v);
+                        if (src != dst) try self.a.copy(src, dst);
+                        try self.release(v);
+                    } else {
+                        const src = try self.operand(&v);
+                        const sig = if (short == .signed) "SystemConvert.__ToInt16__SystemInt32__SystemInt16" else "SystemConvert.__ToUInt16__SystemInt32__SystemUInt16";
+                        try self.a.call(sig, &.{ src, dst });
+                        try self.release(v);
+                    }
+                    if (ins == .local_tee) try self.push(.{ .ty = .i32, .kind = .short_local, .short = short, .sym = dst, .local = i, .nonneg = short == .unsigned });
+                    return true;
+                };
                 if (i < self.f.byte_locals.len and self.f.byte_locals[i]) {
                     var v = try self.pop();
                     try self.flushLocal(i);
@@ -2699,7 +2752,7 @@ const Lowerer = struct {
                     return self.push(b);
                 }
                 if ((op == .sub or op == .xor) and a.kind == b.kind and
-                    (a.kind == .local or a.kind == .byte_local or a.kind == .shared or a.kind == .alias) and a.sym == b.sym)
+                    (a.kind == .local or a.kind == .byte_local or a.kind == .short_local or a.kind == .shared or a.kind == .alias) and a.sym == b.sym)
                     return self.pushConst(ty, 0);
             }
             // Both additions are modular Wasm arithmetic. A memory immediate
@@ -2829,30 +2882,32 @@ const Lowerer = struct {
         return ty ++ ".__op_" ++ name ++ "__" ++ ty ++ "_" ++ ty ++ "__" ++ ret;
     }
 
-    const Short = enum {
-        signed,
-        unsigned,
+    const Short = tr.Short;
 
-        fn matches(short: Short, e: Entry) bool {
-            return e.kind == .mem and e.load.? == if (short == .signed) &loads.i32_load16_s else &loads.i32_load16_u;
-        }
+    fn shortLoad(short: Short) *const Load {
+        return if (short == .signed) &loads.i32_load16_s else &loads.i32_load16_u;
+    }
 
-        fn accepts(short: Short, e: Entry) bool {
-            if (short.matches(e)) return true;
-            if (e.kind != .konst) return false;
-            return if (short == .signed) std.math.cast(i16, Lowerer.signed(.i32, e.bits)) != null else e.bits <= std.math.maxInt(u16);
-        }
-    };
+    fn matchesShort(short: Short, e: Entry) bool {
+        return (e.kind == .short_local and e.short == short) or (e.kind == .mem and e.load.? == shortLoad(short));
+    }
+
+    fn acceptsShort(short: Short, e: Entry) bool {
+        if (matchesShort(short, e)) return true;
+        if (e.kind != .konst) return false;
+        return if (short == .signed) std.math.cast(i16, signed(.i32, e.bits)) != null else e.bits <= std.math.maxInt(u16);
+    }
 
     fn shortPair(self: *Lowerer, a: Entry, b: Entry) ?Short {
         if (self.t.options.disable.short_operators) return null;
         for ([_]Short{ .signed, .unsigned }) |short| {
-            if ((short.matches(a) or short.matches(b)) and short.accepts(a) and short.accepts(b)) return short;
+            if ((matchesShort(short, a) or matchesShort(short, b)) and acceptsShort(short, a) and acceptsShort(short, b)) return short;
         }
         return null;
     }
 
     fn shortOperand(self: *Lowerer, short: Short, e: *Entry) Error!Sym {
+        if (e.kind == .short_local) return e.sym;
         if (e.kind == .konst) return self.t.constShort(@truncate(e.bits), short == .unsigned);
         return self.rawOperand(e);
     }
@@ -2929,6 +2984,13 @@ const Lowerer = struct {
     fn eqz(self: *Lowerer, ty: ValType) Error!void {
         var a = try self.pop();
         if (a.kind == .konst) return self.pushI32(@intFromBool(a.bits == 0));
+        if (a.kind == .short_local and !self.t.options.disable.boolean_ops) {
+            const short = a.short.?;
+            const sig = if (short == .signed) narrowCmpSig("SystemInt16", .eq) else narrowCmpSig("SystemUInt16", .eq);
+            const inv = if (short == .signed) narrowCmpSig("SystemInt16", .ne) else narrowCmpSig("SystemUInt16", .ne);
+            try self.release(a);
+            return self.resultCond(sig, inv, &.{ a.sym, try self.t.constShort(0, short == .unsigned) });
+        }
         if (a.uint or a.isByte(self.t.options.disable) or (!self.t.options.disable.boolean_ops and a.kind == .mem and a.load.? == &loads.i32_load16_u)) _ = try self.condBool(&a, true);
         if (a.kind == .cond) {
             a.negated = !a.negated;
@@ -3518,14 +3580,14 @@ const Lowerer = struct {
             .alias => {
                 e.sym = addr.sym;
                 e.hoist_depth = addr.hoist_depth;
-                if (addr.hoist_depth == null) try self.materializeLoad(&e);
+                if (addr.hoist_depth == null) try self.eagerLoad(&e);
             },
             else => {
                 e.base = .alias;
                 e.sym = try self.operand(&addr);
                 e.owned = addr.owned;
                 e.pool = addr.pool;
-                try self.materializeLoad(&e);
+                try self.eagerLoad(&e);
             },
         }
         if (self.t.options.disable.pending_loads and e.kind == .mem) try self.materializeLoad(&e);
@@ -3548,6 +3610,19 @@ const Lowerer = struct {
         if (e.unsigned_load) {
             _ = try self.uintOperand(e);
         } else try self.loadNow(e);
+    }
+
+    /// An eager load feeding the very next local assignment can read
+    /// directly in that local's representation, at the original site.
+    fn eagerLoad(self: *Lowerer, e: *Entry) Error!void {
+        if (self.next_short_local) |short| if (matchesShort(short, e.*)) {
+            _ = try self.rawOperand(e);
+            e.kind = .short_local;
+            e.short = short;
+            e.nonneg = short == .unsigned;
+            return;
+        };
+        try self.materializeLoad(e);
     }
 
     /// Emit a pending load; the entry becomes an ordinary temporary.
@@ -3629,6 +3704,13 @@ const Lowerer = struct {
         const c0 = try self.t.constI32(0);
         if (v.kind == .konst and size == 1 and !self.t.options.disable.scalar_addressing) {
             try self.a.call("SystemByteArray.__Set__SystemInt32_SystemByte__SystemVoid", &.{ mem.sym, sa, try self.t.constByte(@truncate(v.bits)) });
+        } else if (v.kind == .short_local and size == 2 and
+            (self.t.short_store_sites[@intFromEnum(v.short.?)] >= 2 or self.loops.items.len != 0) and
+            udon.nodes.exists(tr.shortArrayCtor(v.short.?)) and udon.nodes.exists(tr.shortArraySet(v.short.?)))
+        {
+            const arr = try self.t.shortArray(v.short.?);
+            try self.a.call(tr.shortArraySet(v.short.?), &.{ arr, c0, v.sym });
+            try self.a.call(block_copy, &.{ arr, c0, mem.sym, sa, n });
         } else if (v.kind == .byte_local and size == 1) {
             try self.a.call("SystemByteArray.__Set__SystemInt32_SystemByte__SystemVoid", &.{ mem.sym, sa, v.sym });
         } else if (!self.t.options.disable.dataflow and size == 1 and v.kind != .konst and
@@ -3951,7 +4033,7 @@ const Lowerer = struct {
             // instruction stream read it before the call, the code will
             // read its slot after.
             const pending = for (self.stack.items[0..below]) |e| {
-                if ((e.kind == .local or e.kind == .byte_local) and e.local == i) break true;
+                if ((e.kind == .local or e.kind == .byte_local or e.kind == .short_local) and e.local == i) break true;
             } else false;
             if (!pending and !self.t.options.disable.liveness and !self.live.liveAfter(call, i)) continue;
             if (self.f.local_types[i] != .v128 and !self.t.options.disable.frame_constants) {

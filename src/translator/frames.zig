@@ -6,12 +6,12 @@ const std = @import("std");
 const udon = @import("udon");
 const tr = @import("translate.zig");
 const Sym = udon.asm_.Sym;
-const Kind = enum { object, int32, int64, single, double, uint32, uint64, boolean, byte };
+const Kind = enum { object, int32, int64, single, double, uint32, uint64, boolean, byte, int16, uint16 };
 const kinds = std.enums.values(Kind);
 const Signature = struct { scalar: []const u8, array: []const u8, get: []const u8, set: []const u8, ctor: []const u8 };
 const signatures = table: {
     var table: [kinds.len]Signature = undefined;
-    for ([_][]const u8{ "SystemObject", "SystemInt32", "SystemInt64", "SystemSingle", "SystemDouble", "SystemUInt32", "SystemUInt64", "SystemBoolean", "SystemByte" }, &table) |t, *sig| {
+    for ([_][]const u8{ "SystemObject", "SystemInt32", "SystemInt64", "SystemSingle", "SystemDouble", "SystemUInt32", "SystemUInt64", "SystemBoolean", "SystemByte", "SystemInt16", "SystemUInt16" }, &table) |t, *sig| {
         const a = t ++ "Array";
         sig.* = .{ .scalar = t, .array = a, .get = a ++ ".__Get__SystemInt32__" ++ t, .set = a ++ ".__Set__SystemInt32_" ++ t ++ "__SystemVoid", .ctor = a ++ ".__ctor__SystemInt32__" ++ a };
     }

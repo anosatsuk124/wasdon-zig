@@ -75,6 +75,8 @@ pub const IntOp = enum {
 pub const Family = enum {
     unknown,
     byte,
+    i16_,
+    u16_,
     i32_,
     u32_,
     i64_,
@@ -87,6 +89,7 @@ pub const Family = enum {
     pub fn of(t: []const u8) Family {
         const names = std.StaticStringMap(Family).initComptime(.{
             .{ "SystemByteArray", .byte },     .{ "SystemInt32Array", .i32_ },
+            .{ "SystemInt16Array", .i16_ },    .{ "SystemUInt16Array", .u16_ },
             .{ "SystemUInt32Array", .u32_ },   .{ "SystemInt64Array", .i64_ },
             .{ "SystemUInt64Array", .u64_ },   .{ "SystemSingleArray", .f32_ },
             .{ "SystemDoubleArray", .f64_ },   .{ "SystemBooleanArray", .boolean },
@@ -248,7 +251,7 @@ fn classify(s: *const nodes.Signature, info: *Info) Effect {
             (eq(u8, m, "ToInt64") and eq(u8, src, "SystemUInt64"))) return .guard;
         if ((eq(u8, m, "ToInt64") and one(src, &.{ "SystemInt32", "SystemByte", "SystemUInt16", "SystemInt16", "SystemUInt32" })) or
             (eq(u8, m, "ToInt32") and one(src, &.{ "SystemByte", "SystemUInt16", "SystemInt16", "SystemBoolean" })) or
-            (eq(u8, m, "ToBoolean") and one(src, &.{ "SystemInt32", "SystemByte", "SystemUInt16" })) or
+            (eq(u8, m, "ToBoolean") and one(src, &.{ "SystemInt32", "SystemByte", "SystemInt16", "SystemUInt16" })) or
             (eq(u8, m, "ToDouble") and one(src, &.{ "SystemSingle", "SystemInt32", "SystemInt64" })) or
             (eq(u8, m, "ToSingle") and one(src, &.{ "SystemDouble", "SystemInt32", "SystemInt64" })) or
             (eq(u8, m, "ToUInt64") and one(src, &.{ "SystemUInt32", "SystemUInt64", "SystemUInt16", "SystemByte" })) or

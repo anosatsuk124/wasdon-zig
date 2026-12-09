@@ -4430,7 +4430,7 @@ test "a prior access proves the local base and br_if preserves its pending trap"
         .{ .i32_load = four },                                                                                       .drop,
     });
     for ([_]bool{ false, true }) |off| {
-        var p = try loadWith(mod, null, .{ .dataflow = off });
+        var p = try loadWith(mod, null, .{ .dataflow = off, .guard_elimination = true });
         defer p.deinit();
         _ = p.vm.setVar("__G__g1", .{ .int32 = 1 });
         _ = try p.vm.runEvent("run");
@@ -6372,6 +6372,90 @@ test "native halfword operators preserve exact i32 arithmetic and order" {
                 const sig = try std.fmt.allocPrint(arena.allocator(), "{s}.__op_{s}__{s}_{s}__{s}", .{ ty, method, ty, ty, ret });
                 try testing.expectEqual(@as(u64, @intFromBool(!off)), externCount(&p, sig));
             }
+        }
+    }
+}
+
+test "halfword locals survive tee, native tests, conditional widening and truncated stores" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const m = wasm.instruction.MemArg{ .@"align" = 0, .offset = 0 };
+    for ([_]bool{ false, true }) |unsigned| {
+        const read: I = if (unsigned) .{ .i32_load16_u = m } else .{ .i32_load16_s = m };
+        const range_error: i32 = if (unsigned) 65536 else 32768;
+        for ([_]bool{ false, true }) |wide_assignment| {
+            const body = [_]I{
+                .{ .i32_const = 0 },                                                 .{ .global_get = 0 }, .{ .i32_store16 = m },
+                .{ .i32_const = 0 },                                                 read,                 .{ .local_tee = 0 },
+                .i32_eqz,                                                            .{ .global_set = 1 }, .{ .local_get = 0 },
+                ifElse(null, &.{ .{ .local_get = 0 }, .{ .global_set = 3 } }, null), .{ .local_get = 0 },  .{ .i32_const = 1 },
+                .i32_lt_s,                                                           .{ .global_set = 4 }, .{ .local_get = 0 },
+                .{ .i32_const = 1 },                                                 .i32_lt_u,            .{ .global_set = 5 },
+                .{ .i32_const = 2 },                                                 .{ .local_set = 1 },
+                loop(&.{
+                    .{ .i32_const = 8 },  .{ .local_get = 0 }, .{ .i32_store16 = m },
+                    .{ .i32_const = 10 }, .{ .local_get = 0 }, .{ .i32_store16 = m },
+                    .{ .local_get = 1 },  .{ .i32_const = 1 }, .i32_sub,
+                    .{ .local_tee = 1 },  .{ .br_if = 0 },
+                }),
+                .{ .i32_const = range_error },                                       .{ .local_set = 0 },  .{ .local_get = 0 },
+                .{ .global_set = 2 },
+            };
+            const end = body.len - @as(usize, if (wide_assignment) 0 else 4);
+            const mod = try simpleModule(arena.allocator(), &.{ .i32, .i32, .i32, .i32, .i32, .i32 }, &.{.{ .count = 2, .ty = .i32 }}, body[0..end]);
+            const ty = if (unsigned) "SystemUInt16" else "SystemInt16";
+            const widen = try std.fmt.allocPrint(arena.allocator(), "SystemConvert.__ToInt32__{s}__SystemInt32", .{ty});
+            const compare = try std.fmt.allocPrint(arena.allocator(), "{s}.__op_LessThan__{s}_{s}__SystemBoolean", .{ ty, ty, ty });
+            for ([_]bool{ false, true }) |off| {
+                var p = try loadWith(mod, null, .{ .short_locals = off, .dataflow = true, .unsigned_locals = true, .loop_unroll = true, .loop_paths = true });
+                defer p.deinit();
+                for ([_]i32{ -32768, -1, 0, 32767, 32768, 65535 }) |input| {
+                    const bits: u16 = @truncate(@as(u32, @bitCast(input)));
+                    const value: i32 = if (unsigned) bits else @as(i16, @bitCast(bits));
+                    _ = p.vm.setVar("__G__g0", .{ .int32 = input });
+                    const before = externCount(&p, widen);
+                    try testing.expect(try p.vm.runEvent("run"));
+                    try testing.expectEqual(Value{ .int32 = @intFromBool(value == 0) }, p.global("__G__g1"));
+                    if (input != 0) try testing.expectEqual(Value{ .int32 = value }, p.global("__G__g3"));
+                    if (wide_assignment) try testing.expectEqual(Value{ .int32 = range_error }, p.global("__G__g2"));
+                    try testing.expectEqual(Value{ .int32 = @intFromBool(value < 1) }, p.global("__G__g4"));
+                    try testing.expectEqual(Value{ .int32 = @intFromBool(@as(u32, @bitCast(value)) < 1) }, p.global("__G__g5"));
+                    try testing.expectEqual(bits, std.mem.readInt(u16, p.global("__G__memory").array.bytes[8..10], .little));
+                    if (input == 0 and unsigned and !wide_assignment)
+                        try testing.expectEqual(@as(u64, @intFromBool(off)), externCount(&p, widen) - before);
+                }
+                try testing.expectEqual(!off and !wide_assignment, externCount(&p, compare) != 0);
+            }
+        }
+    }
+}
+
+test "recursive frames restore signed and unsigned halfword locals" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const m = wasm.instruction.MemArg{ .@"align" = 0, .offset = 0 };
+    for ([_]bool{ false, true }) |unsigned| {
+        const read: I = if (unsigned) .{ .i32_load16_u = m } else .{ .i32_load16_s = m };
+        const mod = try callModule(arena.allocator(), &.{
+            .{ .ty = void_type, .body = &.{
+                .{ .i32_const = 0 }, .{ .i32_const = -32768 }, .{ .i32_store16 = m },
+                .{ .i32_const = 2 }, .{ .i32_const = -1 },     .{ .i32_store16 = m },
+                .{ .i32_const = 2 }, .{ .call = 1 },           .{ .global_set = 0 },
+            } },
+            .{ .ty = i_i, .locals = &.{.{ .count = 1, .ty = .i32 }}, .body = &.{
+                .{ .local_get = 0 }, read,           .{ .local_set = 1 },
+                .{ .local_get = 0 }, .i32_eqz,       ifElse(null, &.{ .{ .i32_const = 0 }, .return_ }, null),
+                .{ .i32_const = 0 }, .{ .call = 1 }, .{ .local_get = 1 },
+                .{ .i32_const = 1 }, .i32_add,       .i32_add,
+            } },
+        }, &.{}, null);
+        for ([_]bool{ false, true }) |off| {
+            var p = try loadWith(mod, unrolled(0), .{ .short_locals = off, .inlining = true, .recursion_peel = true });
+            defer p.deinit();
+            try testing.expect(try p.vm.runEvent("run"));
+            try testing.expectEqual(Value{ .int32 = if (unsigned) 65536 else 0 }, p.global("__G__g0"));
+            const get = if (unsigned) "SystemUInt16Array.__Get__SystemInt32__SystemUInt16" else "SystemInt16Array.__Get__SystemInt32__SystemInt16";
+            if (udon.nodes.exists(get)) try testing.expectEqual(!off, externCount(&p, get) != 0);
         }
     }
 }

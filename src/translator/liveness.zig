@@ -393,7 +393,7 @@ pub fn analyzeAt(arena: std.mem.Allocator, n_locals: usize, body: []const Instru
 /// Conditions, copies, bitwise combinations and selects of conditions may
 /// remain Boolean across stores and branches. Parameters have a fixed ABI.
 pub fn boolLocals(arena: std.mem.Allocator, n_params: usize, local_types: []const wasm.types.ValType, body: []const Instruction) ![]bool {
-    return narrowLocals(arena, n_params, local_types, body, true);
+    return narrowLocals(arena, n_params, local_types, body, .boolean, &.{}, null);
 }
 
 fn isCondition(ins: Instruction) bool {
@@ -411,28 +411,71 @@ fn isCondition(ins: Instruction) bool {
 /// A byte local needs a range proof on every assignment and a nonnegative
 /// loop-weighted saving across its loads, stores and widening uses.
 pub fn byteLocals(arena: std.mem.Allocator, n_params: usize, types: []const wasm.types.ValType, body: []const Instruction) ![]bool {
-    return narrowLocals(arena, n_params, types, body, false);
+    return narrowLocals(arena, n_params, types, body, .byte, &.{}, null);
+}
+
+pub const Short = enum {
+    signed,
+    unsigned,
+
+    pub fn repr(short: Short) []const u8 {
+        return if (short == .signed) "SystemInt16" else "SystemUInt16";
+    }
+};
+
+pub fn shortLocals(a: std.mem.Allocator, params: usize, types: []const wasm.types.ValType, body: []const Instruction, bools: []const bool, bytes: []const bool, enabled: bool, stores: *[2]usize) ![]?Short {
+    const result = try a.alloc(?Short, types.len);
+    @memset(result, null);
+    if (!enabled) return result;
+    const excluded = try a.alloc(bool, types.len);
+    for (excluded, bools, bytes) |*flag, b, byte| flag.* = b or byte;
+    for ([_]Short{ .signed, .unsigned }) |short| {
+        const selected = try narrowLocals(a, params, types, body, if (short == .signed) .int16 else .uint16, excluded, &stores[@intFromEnum(short)]);
+        for (selected, result, excluded) |flag, *dst, *skip| if (flag) {
+            dst.* = short;
+            skip.* = true;
+        };
+    }
+    return result;
 }
 
 // The candidates start at the widest fixed point. Every rejected store
 // invalidates dependent copies on the next scan, including cycles.
-fn narrowLocals(a: std.mem.Allocator, params: usize, types: []const wasm.types.ValType, body: []const Instruction, boolean: bool) ![]bool {
+const NarrowKind = enum { boolean, byte, int16, uint16 };
+
+fn narrowLocals(a: std.mem.Allocator, params: usize, types: []const wasm.types.ValType, body: []const Instruction, kind: NarrowKind, excluded: []const bool, stores: ?*usize) ![]bool {
     const ok = try a.alloc(bool, types.len);
     const written = try a.alloc(bool, types.len);
     @memset(written, false);
-    for (types, 0..) |ty, i| ok[i] = i >= params and ty == .i32;
-    var pass = Narrow{ .a = a, .ok = ok, .written = written, .boolean = boolean };
+    for (types, 0..) |ty, i| ok[i] = i >= params and ty == .i32 and (excluded.len == 0 or !excluded[i]);
+    const short = kind == .int16 or kind == .uint16;
+    var pass = Narrow{ .a = a, .ok = ok, .written = written, .kind = kind, .weight = if (short) 2 else 1 };
     while (pass.changed) {
         pass.changed = false;
         try pass.scan(body);
     }
     for (ok, written) |*o, w| o.* = o.* and w;
-    if (!boolean) {
+    if (kind != .boolean) {
         const scores = try a.alloc(i64, ok.len);
         @memset(scores, 0);
         pass.scores = scores;
+        if (short) {
+            pass.uses = try a.alloc(Narrow.Uses, ok.len);
+            @memset(pass.uses, .{});
+        }
         try pass.scan(body);
-        for (ok, scores) |*flag, score| flag.* = flag.* and score >= 0;
+        for (ok, scores, 0..) |*flag, score, i| {
+            if (!short) {
+                flag.* = flag.* and score >= 0;
+                continue;
+            }
+            const uses = pass.uses[i];
+            // If a local only feeds stores and wide consumers, the latter
+            // can already share their wide value with the stores.
+            const shares_widening = uses.stores != 0 and uses.wide and !uses.native;
+            flag.* = flag.* and score > 0 and !shares_widening;
+            if (flag.*) stores.?.* +|= uses.stores;
+        }
     }
     return ok;
 }
@@ -441,18 +484,43 @@ const Narrow = struct {
     a: std.mem.Allocator,
     ok: []bool,
     written: []bool,
-    boolean: bool,
+    kind: NarrowKind,
     changed: bool = true,
     scores: ?[]i64 = null,
     weight: i64 = 1,
+    uses: []Uses = &.{},
 
-    const Value = struct { fits: bool = false, local: ?u32 = null, raw: bool = false, literal: bool = false };
+    const Uses = struct { native: bool = false, wide: bool = false, stores: usize = 0 };
+    const Value = struct { fits: bool = false, local: ?u32 = null, raw: bool = false, literal: bool = false, u16_max: u16 = 65535 };
+
+    fn isShort(p: *const Narrow) bool {
+        return p.kind == .int16 or p.kind == .uint16;
+    }
+
+    fn fitsLiteral(p: *const Narrow, n: i32) bool {
+        return switch (p.kind) {
+            .boolean => n == 0 or n == 1,
+            .byte => std.math.cast(u8, n) != null,
+            .int16 => std.math.cast(i16, n) != null,
+            .uint16 => std.math.cast(u16, n) != null,
+        };
+    }
     fn cost(p: *Narrow, v: Value, n: i64) void {
         if (p.scores) |scores| if (v.local) |i| {
             if (i < scores.len) scores[i] += n * p.weight;
+            if (n < 0 and i < p.uses.len) p.uses[i].wide = true;
         };
     }
+    fn native(p: *Narrow, v: Value) void {
+        const i = v.local orelse return;
+        if (i < p.uses.len) p.uses[i].native = true;
+    }
+
     fn byteInputs(p: *Narrow, a: Value, b: Value) void {
+        if (a.fits and b.fits) {
+            p.native(a);
+            p.native(b);
+        }
         if (!b.fits) p.cost(a, -1);
         if (!a.fits) p.cost(b, -1);
     }
@@ -466,12 +534,21 @@ const Narrow = struct {
             p.changed = true;
         }
     }
+    fn forgetStack(p: *Narrow, s: *Stack) void {
+        for (s.items) |v| {
+            if (p.kind == .boolean) {
+                if (v.local) |i| p.reject(i);
+            } else p.cost(v, -1);
+        }
+        s.clearRetainingCapacity();
+    }
+
     fn scan(p: *Narrow, body: []const Instruction) std.mem.Allocator.Error!void {
         var s: Stack = .empty;
         defer s.deinit(p.a);
         for (body) |op| {
             const value: Value = switch (op) {
-                .i32_const => |n| .{ .literal = true, .fits = n >= 0 and n <= @as(i32, if (p.boolean) 1 else 255) },
+                .i32_const => |n| .{ .literal = true, .fits = p.fitsLiteral(n), .u16_max = std.math.cast(u16, n) orelse 65535 },
                 .local_get => |i| .{ .local = i, .fits = i < p.ok.len and p.ok[i] },
                 .local_set, .local_tee => |i| blk: {
                     const v = pop(&s);
@@ -482,6 +559,7 @@ const Narrow = struct {
                             if (v.raw) p.cost(.{ .local = i }, 1) else if (!v.literal and v.local == null) p.cost(.{ .local = i }, -1);
                         }
                     }
+                    if (p.isShort() and (i >= p.ok.len or !p.ok[i])) p.cost(v, -1);
                     if (op == .local_set) continue;
                     break :blk .{ .local = i, .fits = v.fits };
                 },
@@ -489,20 +567,41 @@ const Narrow = struct {
                     const b = pop(&s);
                     const a = pop(&s);
                     p.byteInputs(a, b);
-                    break :blk .{ .fits = if (op == .i32_and) a.fits or b.fits else a.fits and b.fits };
+                    break :blk .{ .fits = !p.isShort() and (if (op == .i32_and) a.fits or b.fits else a.fits and b.fits) };
                 },
                 .i32_add, .i32_sub, .i32_mul, .i32_shl, .i32_shr_s, .i32_shr_u => blk: {
                     const b = pop(&s);
                     const a = pop(&s);
-                    p.byteInputs(a, b);
-                    if (p.boolean) {
+                    const widens = p.isShort() and switch (op) {
+                        .i32_shl, .i32_shr_s, .i32_shr_u => true,
+                        .i32_mul => p.kind == .uint16 and @as(u32, a.u16_max) * b.u16_max > std.math.maxInt(i32),
+                        else => false,
+                    };
+                    if (widens) {
+                        p.cost(a, -1);
+                        p.cost(b, -1);
+                    } else p.byteInputs(a, b);
+                    if (p.kind == .boolean) {
                         if (a.local) |i| p.reject(i);
                         if (b.local) |i| p.reject(i);
                     }
                     break :blk .{};
                 },
                 .i32_store8 => {
-                    p.cost(pop(&s), 1);
+                    p.cost(pop(&s), if (p.isShort()) -1 else 1);
+                    p.cost(pop(&s), -1);
+                    continue;
+                },
+                .i32_store16 => {
+                    if (!p.isShort()) {
+                        p.forgetStack(&s);
+                        continue;
+                    }
+                    const value = pop(&s);
+                    p.cost(value, 1);
+                    if (value.local) |i| if (i < p.uses.len) {
+                        p.uses[i].stores += 1;
+                    };
                     p.cost(pop(&s), -1);
                     continue;
                 },
@@ -510,12 +609,19 @@ const Narrow = struct {
                     _ = pop(&s);
                     const b = pop(&s);
                     const a = pop(&s);
-                    break :blk .{ .fits = a.fits and b.fits };
+                    if (p.isShort()) {
+                        p.cost(a, -1);
+                        p.cost(b, -1);
+                    }
+                    break :blk .{ .fits = !p.isShort() and a.fits and b.fits };
                 },
                 .if_ => |b| blk: {
-                    _ = pop(&s);
+                    p.native(pop(&s));
+                    const weight = p.weight;
+                    if (p.isShort()) p.weight = @max(1, @divTrunc(weight, 2));
                     try p.scan(b.then_body);
                     if (b.else_body) |other| try p.scan(other);
+                    p.weight = weight;
                     // A type index can consume or produce an arbitrary tuple.
                     // Without its signature the enclosing stack is unknown.
                     if (b.bt == .type_index) s.clearRetainingCapacity();
@@ -539,16 +645,31 @@ const Narrow = struct {
                     if (b.bt != .value) continue;
                     break :blk .{};
                 },
-                .br_if, .drop => {
+                .br_if => {
+                    p.native(pop(&s));
+                    continue;
+                },
+                .drop => {
                     _ = pop(&s);
                     continue;
                 },
-                .i32_load8_u => blk: {
-                    _ = pop(&s);
-                    break :blk .{ .fits = !p.boolean, .raw = true };
+                .i32_load8_u, .i32_load16_s, .i32_load16_u => blk: {
+                    if (!p.isShort() and op != .i32_load8_u) {
+                        p.forgetStack(&s);
+                        continue;
+                    }
+                    const base = pop(&s);
+                    if (p.isShort()) p.cost(base, -1);
+                    const raw = switch (p.kind) {
+                        .boolean => false,
+                        .byte => op == .i32_load8_u,
+                        .int16 => op == .i32_load16_s,
+                        .uint16 => op == .i32_load16_u,
+                    };
+                    break :blk .{ .fits = raw, .raw = raw };
                 },
                 .i32_eqz, .i64_eqz, .ref_is_null => blk: {
-                    _ = pop(&s);
+                    p.native(pop(&s));
                     break :blk .{ .fits = true };
                 },
                 .i64_const, .f32_const, .f64_const, .global_get, .memory_size => .{},
@@ -556,17 +677,20 @@ const Narrow = struct {
                 else => blk: {
                     if (isCondition(op)) {
                         const b = pop(&s);
-                        p.byteInputs(pop(&s), b);
+                        const a = pop(&s);
+                        const signed_short_unsigned_order = p.kind == .int16 and switch (op) {
+                            .i32_lt_u, .i32_le_u, .i32_gt_u, .i32_ge_u => true,
+                            else => false,
+                        };
+                        if (signed_short_unsigned_order) {
+                            p.cost(a, -1);
+                            p.cost(b, -1);
+                        } else p.byteInputs(a, b);
                         break :blk .{ .fits = true };
                     }
                     // Unknown stack effects erase provenance. Numeric uses
                     // make a Boolean representation less attractive.
-                    for (s.items) |v| {
-                        if (p.boolean) {
-                            if (v.local) |i| p.reject(i);
-                        } else p.cost(v, -1);
-                    }
-                    s.clearRetainingCapacity();
+                    p.forgetStack(&s);
                     continue;
                 },
             };

@@ -57,6 +57,34 @@ unsigned division at both widths. A remainder can use
 Comparison results are `SystemBoolean` and stay that way until used as a
 number (`docs/spec_call_return_conversion.md` §5).
 
+An `i32` local may keep the `SystemInt16` or `SystemUInt16` representation
+of a matching halfword load. Every write must fit the chosen representation,
+including copies from other locals and constants. The selection pass weighs
+loads and stores against consumers that need widening. Loop uses carry
+more weight, and uses in conditional arms carry less weight than an
+unconditional use at the same loop depth.
+
+Native halfword comparisons, bitwise operations and eligible arithmetic
+read the narrow slot directly. Numeric results still have Wasm `i32`
+semantics. Unsigned ordering of a sign-extended halfword and products
+that can exceed the signed `Int32` range use the wide lowering. A
+branch can test a halfword directly. Stores in loops or at multiple sites
+can share a typed staging array. A lone store outside a loop uses the
+existing word staging array to avoid an additional initializer.
+Recursive calls save the physical slot type when
+the catalog supports it. Disable the local representation with
+`--without short_locals`. Disabling `short_operators` or `pending_loads`
+also disables it.
+
+Executed EXTERN counts against `2f65ad7` use the stock fixture scenarios.
+
+| Pass | Workload | Baseline externs | Enabled externs | Externs with pass disabled |
+|---|---|---:|---:|---:|
+| `short_locals` | `rhai-bench-rs` | 108,499,736 | 108,498,402 | 108,499,736 |
+| `short_locals` | `mruby-bench` | 24,791,765 | 24,791,176 | 24,791,765 |
+
+[Full benchmark results](benchmarks.md#address-guards-memory-transfers-and-halfword-locals)
+
 ## 2. Direct mappings
 
 One extern each.
