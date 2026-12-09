@@ -2699,6 +2699,25 @@ test "an invalid data.drop reports its segment index" {
     try testing.expectError(error.Invalid, load(mod, null));
 }
 
+test "dead constant bitwise operations preserve each explicit host call" {
+    const sig = "SystemInt32.__op_LogicalAnd__SystemInt32_SystemInt32__SystemInt32";
+    for ([_]I{ .{ .call = 0 }, .i32_and }, [_]usize{ 2, 0 }) |op, expected| {
+        const mod: wasm.Module = .{
+            .types_ = &.{ .{ .params = &.{ .i32, .i32 }, .results = &.{.i32} }, void_type },
+            .imports = &.{.{ .module = "udon", .name = sig, .desc = .{ .func = 0 } }},
+            .funcs = &.{1},
+            .exports = &.{.{ .name = "run", .desc = .{ .func = 1 } }},
+            .codes = &.{.{ .locals = &.{}, .body = &.{
+                .{ .i32_const = 6 }, .{ .i32_const = 3 }, op, .drop,
+                .{ .i32_const = 6 }, .{ .i32_const = 3 }, op, .drop,
+            } }},
+        };
+        var p = try load(mod, null);
+        defer p.deinit();
+        try testing.expectEqual(expected, std.mem.count(u8, p.text, "EXTERN, \"" ++ sig ++ "\""));
+    }
+}
+
 test "a reentrant host event preserves pending global reads" {
     const global = wasm.module.Global{ .ty = .{ .valtype = .i32, .mut = .mutable }, .init = &.{.{ .i32_const = 7 }} };
     const mod: wasm.Module = .{

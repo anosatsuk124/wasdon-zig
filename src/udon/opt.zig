@@ -225,7 +225,7 @@ const Pass = struct {
             while (w != 0) writes[args[take(&w)].arg] +|= 1;
             for (args, 0..) |arg, j| if (arg.arg == pool) {
                 if (g.ins.op != .extern_) return;
-                const info = &p.infos[g.ins.arg];
+                const info = p.operationInfo(g.ins);
                 if (j == 1 and info.from_base64 and encoded == null) {
                     const src = args[0].arg;
                     const init = p.a.vars.items[src].init;
@@ -274,7 +274,7 @@ const Pass = struct {
         for (p.blocks.items, 0..) |b, bi| {
             for (p.groups.items[b.lo..b.hi], b.lo..) |g, i| {
                 const args = p.operands(g);
-                const info = if (g.ins.op == .extern_) &p.infos[g.ins.arg] else &unknown;
+                const info = if (g.ins.op == .extern_) p.operationInfo(g.ins) else &unknown;
                 var writes = p.masks(g).write;
                 while (writes != 0) if (args[take(&writes)].arg == p.memory) {
                     memory_writes += 1;
@@ -340,7 +340,7 @@ const Pass = struct {
         for (p.groups.items[start..@min(end, start +| 96)]) |g| {
             if (g.deleted or g.ins.op != .extern_) continue;
             const args = p.operands(g);
-            const e = p.infos[g.ins.arg].effect;
+            const e = p.operationInfo(g.ins).effect;
             if (e == .set and args[0].arg == s and p.constI32(args[1].arg) == 0) return true;
             if ((e == .get or e == .block_copy) and args[0].arg == s) return false;
             if (e == .block_copy and args[2].arg == s and p.constI32(args[4].arg) == stageSize(p.a.vars.items[s].type_name)) return true;
@@ -381,8 +381,14 @@ const Pass = struct {
         }
     }
 
+    /// Imported calls retain their catalogued operand types and directions,
+    /// but even a primitive signature denotes an observable host operation.
+    fn operationInfo(p: *const Pass, ins: Instr) *const Info {
+        return if (ins.call_origin == .host_import) &.{} else &p.infos[ins.arg];
+    }
+
     fn effect(p: *const Pass, g: Group) effects.Effect {
-        const info = &p.infos[g.ins.arg];
+        const info = p.operationInfo(g.ins);
         // Dynamic object slots can carry incompatible boxed primitives.
         // Even a scalar addition can fault on its typed read in that case.
         if (info.effect == .pure or info.effect == .guard or info.effect == .read or info.effect == .get or info.effect == .set) {
@@ -1322,7 +1328,7 @@ const Forward = struct {
             if (s[0].arg != buf or f.bits(f.read(s[1].arg)) != 0) break;
             const ci = (try w.next(false)) orelse break;
             const transfer = p.groups.items[ci];
-            if (transfer.ins.op != .extern_ or p.infos[transfer.ins.arg].effect != .block_copy) break;
+            if (transfer.ins.op != .extern_ or p.operationInfo(transfer.ins).effect != .block_copy) break;
             const c = p.operands(transfer);
             if (c[0].arg != buf or c[2].arg != p.memory or p.constI32(f.read(c[1].arg)) != 0 or p.constI32(f.read(c[4].arg)) != width) break;
             const index = f.read(c[3].arg);
@@ -1472,7 +1478,7 @@ const Forward = struct {
                 continue;
             }
             if (g.ins.op == .extern_) {
-                const raw = &f.p.infos[g.ins.arg];
+                const raw = f.p.operationInfo(g.ins);
                 if (raw.shift64_left) {
                     try f.simplifyWrap(@intCast(i), b.hi);
                     if (g.deleted) continue;
@@ -1505,7 +1511,7 @@ const Forward = struct {
                 continue;
             }
             if (g.ins.op != .extern_) continue;
-            var info = &f.p.infos[g.ins.arg];
+            var info = f.p.operationInfo(g.ins);
             const e = f.p.effect(g.*);
             if (e == .unknown) {
                 // These constructors create fresh arrays and do not invoke
@@ -1544,7 +1550,7 @@ const Forward = struct {
             f.visibleWrite(result);
             if (try f.fold(g, info)) continue;
             args = f.p.operands(g.*);
-            info = &f.p.infos[g.ins.arg];
+            info = f.p.operationInfo(g.ins);
             const a = args[0].arg;
             const c = if (args.len == 3) args[1].arg else none;
             const value = f.scalarFact(g.ins.arg, a, c, result);
@@ -1614,7 +1620,7 @@ const Forward = struct {
                 }
                 const args = f.p.operands(g);
                 if (g.ins.op == .extern_) {
-                    const e = f.p.infos[g.ins.arg].effect;
+                    const e = f.p.operationInfo(g.ins).effect;
                     if (e == .set or e == .block_copy or e == .write_array)
                         try f.join_stores.append(f.p.mem, @intCast(i));
                 }
@@ -1631,7 +1637,7 @@ const Forward = struct {
         for (f.join_stores.items) |i| {
             const g = f.p.groups.items[i];
             const args = f.p.operands(g);
-            const info = &f.p.infos[g.ins.arg];
+            const info = f.p.operationInfo(g.ins);
             const di: usize = if (info.effect == .block_copy) 2 else 0;
             var loc = f.range(args[di].arg, f.read(args[di + 1].arg), 0);
             if (f.p.effect(g) == .checked) {
@@ -2138,7 +2144,7 @@ fn loopPreservesLoad(p: *const Pass, load: Group, region: []const Group) bool {
     const width = p.infos[load.ins.arg].width;
     for (region) |g| {
         if (g.deleted or g.ins.op != .extern_) continue;
-        const info = &p.infos[g.ins.arg];
+        const info = p.operationInfo(g.ins);
         const e = info.effect;
         if (e != .set and e != .write_array and e != .block_copy) continue;
         const a = p.operands(g);

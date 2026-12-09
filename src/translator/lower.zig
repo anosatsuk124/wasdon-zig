@@ -761,11 +761,15 @@ const Lowerer = struct {
 
     /// Emit `sig(ins…) → new temporary` and return the entry for it.
     fn compute(self: *Lowerer, ty: ValType, pool: u8, sig: []const u8, ins: []const Sym) Error!Entry {
+        return self.computeWithOrigin(ty, pool, sig, ins, .synthesized);
+    }
+
+    fn computeWithOrigin(self: *Lowerer, ty: ValType, pool: u8, sig: []const u8, ins: []const Sym, origin: udon.asm_.CallOrigin) Error!Entry {
         const d = try self.newTemp(pool);
         for (ins) |s| try self.a.push(s);
         const def = self.a.here();
         try self.a.push(d);
-        try self.a.call(sig, &.{});
+        try self.a.callWithOrigin(sig, &.{}, origin);
         return .{ .ty = ty, .kind = .temp, .sym = d, .owned = true, .pool = pool, .def = def, .def_end = self.a.here() };
     }
 
@@ -3660,26 +3664,29 @@ const Lowerer = struct {
         const ret = sig.ret;
         if (!sig.returnsValue()) {
             if (ty.results.len != 0) return self.t.fail(error.Invalid, "import '{s}' returns nothing in Udon but a value in WASM", .{imp.name});
-            try self.a.call(name, ops.items);
+            try self.a.callWithOrigin(name, ops.items, .host_import);
         } else if (ty.results.len == 0) {
             // Udon always wants the result slot, even if WASM discards it.
             const pool = try self.poolFor(handleType(ret));
             const d = try self.newTemp(pool);
             try ops.append(a, d);
-            try self.a.call(name, ops.items);
+            try self.a.callWithOrigin(name, ops.items, .host_import);
             try self.freeTemp(pool, d);
         } else {
             const want = ty.results[0];
             if (scalarOf(ret)) |vt| {
                 if (vt != want) return self.t.fail(error.Invalid, "import '{s}' returns {s}, which is not WASM {t}", .{ imp.name, ret, want });
-                try self.result(vt, name, ops.items);
+                try self.push(try self.computeWithOrigin(vt, try self.valPool(vt), name, ops.items, .host_import));
             } else if (std.mem.eql(u8, ret, "SystemBoolean")) {
-                try self.resultCond(name, null, ops.items);
+                var e = try self.computeWithOrigin(.i32, try self.poolFor("SystemBoolean"), name, ops.items, .host_import);
+                e.kind = .cond;
+                e.nonneg = true;
+                try self.push(e);
             } else if (nodes.AbiType.of(ret) == .narrow) {
                 const pool = try self.poolFor(ret);
                 const raw = try self.newTemp(pool);
                 try ops.append(a, raw);
-                try self.a.call(name, ops.items);
+                try self.a.callWithOrigin(name, ops.items, .host_import);
                 try self.freeTemp(pool, raw);
                 try self.result(.i32, try self.t.name("SystemConvert.__ToInt32__{s}__SystemInt32", .{ret}), &.{raw});
             } else if (std.mem.eql(u8, ret, "SystemUInt32") or std.mem.eql(u8, ret, "SystemUInt64")) {
@@ -3690,7 +3697,7 @@ const Lowerer = struct {
                 const bytes_pool = try self.poolFor("SystemByteArray");
                 const bytes = try self.newTemp(bytes_pool);
                 try ops.append(a, raw);
-                try self.a.call(name, ops.items);
+                try self.a.callWithOrigin(name, ops.items, .host_import);
                 try self.a.call(if (wide) "SystemBitConverter.__GetBytes__SystemUInt64__SystemByteArray" else "SystemBitConverter.__GetBytes__SystemUInt32__SystemByteArray", &.{ raw, bytes });
                 try self.freeTemp(pool, raw);
                 try self.freeTemp(bytes_pool, bytes);
@@ -3698,7 +3705,7 @@ const Lowerer = struct {
             } else {
                 // Any other type is an opaque handle carried in an i32.
                 if (want != .i32) return self.t.fail(error.Invalid, "import '{s}' returns {s}; declare its WASM result as i32 (an opaque handle)", .{ imp.name, ret });
-                try self.resultIn(.i32, try self.poolFor(handleType(ret)), name, ops.items);
+                try self.push(try self.computeWithOrigin(.i32, try self.poolFor(handleType(ret)), name, ops.items, .host_import));
             }
         }
         for (cells.items) |cell| try self.a.call("SystemArray.__SetValue__SystemObject_SystemInt32__SystemVoid", &.{ cell.array, cell.value, try self.t.constI32(0) });

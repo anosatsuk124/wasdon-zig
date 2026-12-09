@@ -52,8 +52,11 @@ pub const Var = struct {
     call_scratch: bool = false,
 };
 
+pub const CallOrigin = enum { synthesized, host_import };
+
 pub const Instr = struct {
     op: Opcode,
+    call_origin: CallOrigin = .synthesized,
     /// A transfer to or from a guest function ends shared temporary lifetimes.
     clobbers_call_scratch: bool = false,
     /// `push` / `jump_indirect`: `Sym`. `jump` / `jump_if_false`: `Label`.
@@ -183,8 +186,12 @@ pub const Asm = struct {
 
     /// `PUSH` every operand, then `EXTERN sig`.
     pub fn call(self: *Asm, sig: []const u8, operands: []const Sym) !void {
+        try self.callWithOrigin(sig, operands, .synthesized);
+    }
+
+    pub fn callWithOrigin(self: *Asm, sig: []const u8, operands: []const Sym, origin: CallOrigin) !void {
         for (operands) |s| try self.push(s);
-        try self.code.append(self.gpa, .{ .op = .extern_, .arg = try self.internExtern(sig) });
+        try self.code.append(self.gpa, .{ .op = .extern_, .arg = try self.internExtern(sig), .call_origin = origin });
     }
 
     /// Number of instructions emitted so far; the index the next one gets.
