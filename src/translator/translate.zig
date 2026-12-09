@@ -163,6 +163,10 @@ pub const Disable = struct {
     relative_aligned_swaps: bool = false,
     merge_wrap_masks: bool = false,
     masked_negation: bool = false,
+    interproc_dataflow: bool = false,
+    value_folding: bool = false,
+    loop_reassoc: bool = false,
+    scoped_frame_types: bool = false,
 };
 
 pub const Stats = Asm.Stats;
@@ -276,6 +280,7 @@ pub const Func = struct {
     short_locals: []?Short = &.{},
     unsigned: []bool = &.{},
     parameter_facts: ?[]@import("dataflow.zig").Fact = null,
+    return_facts: ?[]@import("dataflow.zig").Fact = null,
     unsigned_return: ?Sym = null,
     unsigned_ops: std.AutoHashMapUnmanaged(*const Instruction, bool) = .empty,
     shadow_start: usize = 0,
@@ -579,6 +584,7 @@ pub const Translator = struct {
             .relative_aligned_swaps = !self.options.disable.relative_aligned_swaps,
             .merge_wrap_masks = !self.options.disable.merge_wrap_masks,
             .masked_negation = !self.options.disable.masked_negation,
+            .value_folding = !self.options.disable.value_folding,
         });
     }
 

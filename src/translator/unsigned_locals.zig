@@ -682,7 +682,10 @@ fn countCalls(t: *tr.Translator, body: []const I, w: i64, weights: []i64) void {
 }
 
 pub fn select(t: *tr.Translator) tr.Error!void {
-    if (!t.options.disable.dataflow) try @import("dataflow.zig").globalAlignment(t);
+    if (!t.options.disable.dataflow) {
+        try @import("dataflow.zig").globalAlignment(t);
+        if (!t.options.disable.interproc_dataflow) try @import("dataflow.zig").analyzeInterproc(t);
+    }
     const domains = !t.options.disable.unsigned_locals;
     const handles = if (domains) try handleLocals(t) else null;
     var scratch = std.heap.ArenaAllocator.init(t.gpa);
@@ -734,7 +737,7 @@ pub fn select(t: *tr.Translator) tr.Error!void {
         defer flow_arena.deinit();
         const body = t.mod.codes[i - t.num_imported_funcs].body;
         m.function = i;
-        m.facts = if (t.options.disable.dataflow) .{} else try @import("dataflow.zig").analyze(flow_arena.allocator(), t, f, body, true);
+        m.facts = if (t.options.disable.dataflow) .{} else try @import("dataflow.zig").analyze(flow_arena.allocator(), t, f, body, t.options.disable.interproc_dataflow);
         if (!domains) continue;
         ops[i].start = m.nodes.items.len;
         const w = @max(1, weights[i]);

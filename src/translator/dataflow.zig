@@ -315,12 +315,22 @@ const Join = struct {
     }
 };
 
+const Interproc = struct {
+    param_eligible: []const bool,
+    queued: []bool,
+    visits: []u8,
+    work: *std.ArrayList(usize),
+    work_alloc: A,
+};
+
 const Pass = struct {
     t: *tr.Translator,
     scratch: A,
     arena: A,
     result: Analysis = .{},
     call_facts: bool = false,
+    interproc: ?Interproc = null,
+    collect_returns: bool = false,
     alignment_changed: ?*bool = null,
     memory_limit: u32 = signed_max,
     labels: std.ArrayList(*Join) = .empty,
@@ -466,7 +476,41 @@ const Pass = struct {
                     _ = try p.save(&p.result.exits, site, locals);
                     continue;
                 },
-                .throw_, .throw_ref, .rethrow, .unreachable_, .return_, .return_call_indirect, .return_call => {
+                .throw_, .throw_ref, .rethrow, .unreachable_ => {
+                    return false;
+                },
+                .return_ => {
+                    if (p.collect_returns and p.labels.items.len != 0)
+                        try p.labels.items[0].add(p.scratch, locals, stack.items);
+                    return false;
+                },
+                .return_call => |i| {
+                    if (p.collect_returns and p.labels.items.len != 0) {
+                        const dst = p.labels.items[0];
+                        if (i < p.t.funcs.len) {
+                            const callee = &p.t.funcs[i];
+                            const rets = if (!p.t.options.disable.interproc_dataflow) callee.return_facts else null;
+                            var tmp: Stack = .empty;
+                            defer tmp.deinit(p.scratch);
+                            for (0..dst.arity) |k| try tmp.append(p.scratch, .{ .fact = if (rets != null and k < rets.?.len) rets.?[k] else .{} });
+                            try dst.add(p.scratch, locals, tmp.items);
+                        } else {
+                            var tmp: Stack = .empty;
+                            defer tmp.deinit(p.scratch);
+                            try tmp.appendNTimes(p.scratch, .{}, dst.arity);
+                            try dst.add(p.scratch, locals, tmp.items);
+                        }
+                    }
+                    return false;
+                },
+                .return_call_indirect => {
+                    if (p.collect_returns and p.labels.items.len != 0) {
+                        const dst = p.labels.items[0];
+                        var tmp: Stack = .empty;
+                        defer tmp.deinit(p.scratch);
+                        try tmp.appendNTimes(p.scratch, .{}, dst.arity);
+                        try dst.add(p.scratch, locals, tmp.items);
+                    }
                     return false;
                 },
                 .nop => continue,
@@ -538,9 +582,46 @@ const Pass = struct {
                         _ = pop(stack);
                         break :t if (i < p.t.mod.types_.len) p.t.mod.types_[i] else return false;
                     };
-                    if (p.call_facts and ins == .call and ty.params.len != 0 and stack.items.len >= ty.params.len) {
+                    if (ins == .call and ty.params.len != 0 and stack.items.len >= ty.params.len) {
                         const callee = &p.t.funcs[i];
-                        if (callee.import == null and !p.t.schedulerEntry(i) and !callee.tail_target and !callee.in_table and callee.event_uses == 0 and !p.t.cg.recursive[i]) {
+                        if (p.interproc) |ip| {
+                            if (ip.param_eligible[i]) {
+                                const first = callee.parameter_facts == null;
+                                if (first) callee.parameter_facts = try p.t.arena().alloc(Fact, ty.params.len);
+                                var changed = first;
+                                const widen = ip.visits[i] >= 2;
+                                const drop_bits = ip.visits[i] >= 4;
+                                for (callee.parameter_facts.?, stack.items[stack.items.len - ty.params.len ..], ty.params) |*dst, v, param_ty| {
+                                    var f = v.fact;
+                                    f.const_val = null;
+                                    f.upper_local = null;
+                                    f.strict = false;
+                                    f = f.normalize(param_ty);
+                                    if (first) {
+                                        dst.* = f;
+                                        continue;
+                                    }
+                                    var joined = dst.meet(f);
+                                    if (widen and joined.u32_max > dst.u32_max) {
+                                        for ([_]u32{ 255, 65535, signed_max, max32 }) |limit| if (joined.u32_max <= limit) {
+                                            joined.u32_max = limit;
+                                            break;
+                                        };
+                                    }
+                                    if (widen and joined.u32_min < dst.u32_min) joined.u32_min = 0;
+                                    if (drop_bits and !std.meta.eql(dst.*, joined)) joined = .{};
+                                    joined = joined.normalize(param_ty);
+                                    if (!std.meta.eql(dst.*, joined)) {
+                                        dst.* = joined;
+                                        changed = true;
+                                    }
+                                }
+                                if (changed and !ip.queued[i]) {
+                                    ip.queued[i] = true;
+                                    try ip.work.append(ip.work_alloc, i);
+                                }
+                            }
+                        } else if (p.call_facts and callee.import == null and !p.t.schedulerEntry(i) and !callee.tail_target and !callee.in_table and callee.event_uses == 0 and !p.t.cg.recursive[i]) {
                             const first = callee.parameter_facts == null;
                             if (first) callee.parameter_facts = try p.t.arena().alloc(Fact, ty.params.len);
                             for (callee.parameter_facts.?, stack.items[stack.items.len - ty.params.len ..]) |*dst, v| {
@@ -555,6 +636,15 @@ const Pass = struct {
                         }
                     }
                     for (ty.params) |_| _ = pop(stack);
+                    if (ins == .call and !p.t.options.disable.interproc_dataflow and i < p.t.funcs.len) {
+                        if (p.t.funcs[i].return_facts) |rets| {
+                            if (rets.len == ty.results.len) {
+                                for (rets) |rf| try stack.append(p.scratch, .{ .fact = rf });
+                                if (rets.len == 1) try p.observe(site, rets[0]);
+                                continue;
+                            }
+                        }
+                    }
                     for (ty.results) |_| try stack.append(p.scratch, .{});
                     continue;
                 },
@@ -668,11 +758,107 @@ fn scanFunction(p: *Pass, f: *const tr.Func, body: []const I) !Analysis {
     defer t.gpa.free(locals);
     for (locals, f.local_types, 0..) |*fact, ty, i| fact.* = if (i < f.ty.params.len or ty == .v128) .{} else Fact.constant(ty, 0);
     if (f.parameter_facts) |params| @memcpy(locals[0..params.len], params);
+    var ret_join = Join{ .arity = f.ty.results.len };
+    defer ret_join.deinit(t.gpa);
+    if (p.collect_returns) try p.labels.append(t.gpa, &ret_join);
     var stack: Stack = .empty;
     defer stack.deinit(t.gpa);
     var prefix: ?*const I = null;
-    _ = try p.scan(body, locals, &stack, &prefix);
+    const falls = try p.scan(body, locals, &stack, &prefix);
+    if (p.collect_returns) {
+        if (falls) try ret_join.add(t.gpa, locals, stack.items);
+        if (ret_join.locals != null and f.ty.results.len != 0) {
+            const out = try t.arena().alloc(Fact, f.ty.results.len);
+            for (out, ret_join.results, f.ty.results) |*dst, r, ty| {
+                var clean = r;
+                clean.const_val = null;
+                clean.upper_local = null;
+                clean.strict = false;
+                dst.* = clean.normalize(ty);
+            }
+            @constCast(f).return_facts = out;
+        }
+    }
     return p.result;
+}
+
+/// Interprocedural fixed-point parameter and return bounds across direct calls,
+/// including recursive SCCs whose members are not externally callable.
+pub fn analyzeInterproc(t: *tr.Translator) !void {
+    const n = t.funcs.len;
+    if (n == 0) return;
+    var scratch = std.heap.ArenaAllocator.init(t.gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+
+    // Callee-first order from Tarjan SCC numbering.
+    var order: std.ArrayList(usize) = .empty;
+    for (t.funcs, 0..) |f, i| {
+        if (f.import == null and f.reachable) try order.append(a, i);
+    }
+    std.mem.sort(usize, order.items, t.cg.scc, struct {
+        fn less(scc: []u32, x: usize, y: usize) bool {
+            return scc[x] < scc[y];
+        }
+    }.less);
+
+    // Phase 1: conservative bottom-up return facts under top parameter facts.
+    for (order.items) |i| {
+        const f = &t.funcs[i];
+        if (f.ty.results.len == 0) continue;
+        var flow_arena = std.heap.ArenaAllocator.init(t.gpa);
+        defer flow_arena.deinit();
+        var p = Pass{ .arena = flow_arena.allocator(), .scratch = t.gpa, .t = t, .collect_returns = true };
+        _ = try scanFunction(&p, f, t.mod.codes[i - t.num_imported_funcs].body);
+    }
+
+    // Phase 2: monotone worklist fixed-point for parameter facts.
+    const param_eligible = try a.alloc(bool, n);
+    const queued = try a.alloc(bool, n);
+    const visits = try a.alloc(u8, n);
+    @memset(param_eligible, false);
+    @memset(queued, false);
+    @memset(visits, 0);
+    var work: std.ArrayList(usize) = .empty;
+    for (t.funcs, 0..) |f, i| {
+        if (f.import != null or !f.reachable) continue;
+        const eligible = !t.schedulerEntry(i) and !f.tail_target and !f.in_table and f.event_uses == 0 and t.mod.start != @as(u32, @intCast(i)) and f.ty.params.len != 0;
+        param_eligible[i] = eligible;
+        if (!eligible) {
+            queued[i] = true;
+            try work.append(a, i);
+        }
+    }
+    while (work.pop()) |i| {
+        queued[i] = false;
+        visits[i] +|= 1;
+        const f = &t.funcs[i];
+        var flow_arena = std.heap.ArenaAllocator.init(t.gpa);
+        defer flow_arena.deinit();
+        var p = Pass{
+            .arena = flow_arena.allocator(),
+            .scratch = t.gpa,
+            .t = t,
+            .interproc = .{
+                .param_eligible = param_eligible,
+                .queued = queued,
+                .visits = visits,
+                .work = &work,
+                .work_alloc = a,
+            },
+        };
+        _ = try scanFunction(&p, f, t.mod.codes[i - t.num_imported_funcs].body);
+    }
+
+    // Phase 3: refine return facts once under the converged parameter facts.
+    for (order.items) |i| {
+        const f = &t.funcs[i];
+        if (f.ty.results.len == 0) continue;
+        var flow_arena = std.heap.ArenaAllocator.init(t.gpa);
+        defer flow_arena.deinit();
+        var p = Pass{ .arena = flow_arena.allocator(), .scratch = t.gpa, .t = t, .collect_returns = true };
+        _ = try scanFunction(&p, f, t.mod.codes[i - t.num_imported_funcs].body);
+    }
 }
 
 /// Inductive low bits of a private mutable global, such as an aligned
