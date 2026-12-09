@@ -14,8 +14,8 @@ const std = @import("std");
 pub const Immediate = enum {
     none,
     labelidx, // br, br_if
-    funcidx, // call
-    typeidx_reserved, // call_indirect (typeidx followed by 0x00)
+    funcidx, // call and return_call
+    typeidx_reserved, // indirect calls: typeidx and LEB-encoded table index 0
     localidx,
     globalidx,
     br_table,
@@ -62,6 +62,8 @@ pub const spec = [_]OpSpec{
     .{ .opcode = 0x0F, .tag = "return_", .mnemonic = "return", .imm = .none },
     .{ .opcode = 0x10, .tag = "call", .mnemonic = "call", .imm = .funcidx },
     .{ .opcode = 0x11, .tag = "call_indirect", .mnemonic = "call_indirect", .imm = .typeidx_reserved },
+    .{ .opcode = 0x12, .tag = "return_call", .mnemonic = "return_call", .imm = .funcidx },
+    .{ .opcode = 0x13, .tag = "return_call_indirect", .mnemonic = "return_call_indirect", .imm = .typeidx_reserved },
 
     // --- parametric ---
     .{ .opcode = 0x1A, .tag = "drop", .mnemonic = "drop", .imm = .none },
@@ -310,8 +312,8 @@ test "opcode table: expected count" {
     // Core 1: 11 control + 2 parametric + 5 variable + 25 memory + 4 const
     // + 11 i32 cmp + 11 i64 cmp + 6 f32 cmp + 6 f64 cmp
     // + 18 i32 arith + 18 i64 arith + 14 f32 arith + 14 f64 arith + 25 conv
-    // = 170; plus 5 sign-extension, 8 saturating truncation, 4 bulk memory.
-    try std.testing.expectEqual(@as(usize, 170 + 5 + 8 + 4), spec.len);
+    // = 170; plus 5 sign-extension, 8 saturating truncation, 4 bulk memory and 2 tail calls.
+    try std.testing.expectEqual(@as(usize, 170 + 5 + 8 + 4 + 2), spec.len);
 }
 
 test "opcode table: critical entries present" {
@@ -324,7 +326,7 @@ test "opcode table: critical entries present" {
     try std.testing.expect(find(0xBF) != null);
     // Unknown
     try std.testing.expect(find(0x05) == null);
-    try std.testing.expect(find(0x12) == null);
+    try std.testing.expect(find(0x14) == null);
     try std.testing.expect(std.mem.eql(u8, find(0xC0).?.tag, "i32_extend8_s"));
     try std.testing.expect(find(0xC5) == null);
     try std.testing.expect(find(0xFC) == null);

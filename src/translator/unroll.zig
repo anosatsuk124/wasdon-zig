@@ -117,6 +117,8 @@ fn count(body: []const I) u32 {
     return n;
 }
 
+// A self tail call already reuses the current frame. Only an ordinary
+// self call justifies cloning. mapCalls preserves both forms in a clone.
 fn calls(body: []const I, f: u32) bool {
     return wasm.instruction.any(body, f, struct {
         fn found(callee: u32, ins: I) bool {

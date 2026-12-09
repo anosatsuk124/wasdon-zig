@@ -97,7 +97,7 @@ const WordRanges = struct {
                     live = p.target(table.default);
                     for (table.labels) |d| live = p.merge(live, p.target(d));
                 },
-                .return_, .unreachable_ => live = none,
+                .return_, .return_call, .return_call_indirect, .unreachable_ => live = none,
                 .if_ => |b| {
                     try p.labels.append(p.a, live);
                     const yes = try p.scan(b.then_body, live);
@@ -283,7 +283,7 @@ const Pass = struct {
                     copyBits(&live, self.labelAt(bt.default));
                     for (bt.labels) |d| live.setUnion(self.labelAt(d));
                 },
-                .return_, .unreachable_ => live.unsetAll(),
+                .return_, .return_call, .return_call_indirect, .unreachable_ => live.unsetAll(),
                 .block => |b| {
                     const saved = try self.acquireCopy(live);
                     try self.labels.append(self.arena, saved);

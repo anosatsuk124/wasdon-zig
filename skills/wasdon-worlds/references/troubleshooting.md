@@ -7,7 +7,7 @@
 | `<pack> toolchain unavailable` | `wasdon language doctor <id>` shows what is missing; `wasdon language setup <id>` installs it |
 | `__udon_meta field 'x': no import named 'x'` | a declared field is never read by the code (or the compiler removed the unused getter): use it or remove it |
 | `Events not exported` / `(not exported)` in `run` | the function is not exported, has parameters/results, or the name is not a valid label; custom event names must not start with `_` |
-| `unsupported …` from translate / inspect | the module uses SIMD, exceptions, tail calls, multi-value or reference types; change compiler flags (see the pack README) or the library |
+| `unsupported …` from translate / inspect | the module uses SIMD, exceptions or reference types; change compiler flags (see the pack README) or the library |
 | `strict: import … is not an Udon extern` | the import name is not in the node list: find the exact node with `wasdon nodes search` |
 | emulator: `halted … extern not implemented` | the emulator lacks that .NET method; the program may still be fine in Unity — test there, or isolate the call behind an event the test does not run |
 | Unity: heap size error with the stock assembly asset | use the Wasdon Assembly Program Asset (it sizes the heap) |

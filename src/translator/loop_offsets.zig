@@ -193,7 +193,7 @@ fn bounded(body: []const I, c: Cursor, exits: *[64]u3, depth: usize, entry: u3) 
                 if (d < depth) exits[depth - 1 - d] |= if (ins == .br_if) taken else flow;
                 flow = if (ins == .br_if) missed else 0;
             },
-            .return_, .unreachable_ => flow = 0,
+            .return_, .return_call, .return_call_indirect, .unreachable_ => flow = 0,
             else => {},
         }
     }

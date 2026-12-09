@@ -225,7 +225,7 @@ const Pass = struct {
                 if (p.unknownWrite(b.then_body)) return true;
                 if (b.else_body) |e| if (p.unknownWrite(e)) return true;
             },
-            .call, .call_indirect, .atomic, .memory_init, .memory_copy => return true,
+            .call, .call_indirect, .return_call, .return_call_indirect, .atomic, .memory_init, .memory_copy => return true,
             .memory_fill => if (!p.ranges.contains(op)) return true,
             else => if (Mem.of(op.*)) |m| {
                 if (m.store and !p.accesses.contains(op) and !p.ranges.contains(op)) return true;

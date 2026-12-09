@@ -187,8 +187,8 @@ const Ctrl = struct {
     label: Label,
     /// Value types a branch to this frame carries.
     types: []const ValType,
-    /// Slots those values are joined in, allocated on first use.
-    results: []Sym = &.{},
+    /// Loop entry slots or end-of-block join slots.
+    slots: []Sym = &.{},
     /// Something branches to `label`.
     targeted: bool = false,
     /// Operand stack height below this frame.
@@ -220,7 +220,7 @@ pub const LoopInvariants = struct {
     pub fn inspect(self: *@This(), ins: Instruction) void {
         switch (ins) {
             .local_set, .local_tee => |i| if (i < self.writes.capacity()) self.writes.set(i),
-            .call, .call_indirect => self.calls = true,
+            .call, .call_indirect, .return_call, .return_call_indirect => self.calls = true,
             else => {},
         }
     }
@@ -351,7 +351,7 @@ const Lowerer = struct {
                 scanNested(b.then_body, assigned, needs);
                 if (b.else_body) |e| scanNested(e, assigned, needs);
             },
-            .br, .br_table, .return_, .unreachable_ => return,
+            .br, .br_table, .return_, .return_call, .return_call_indirect, .unreachable_ => return,
             else => {},
         };
     }
@@ -962,7 +962,7 @@ const Lowerer = struct {
     //  Control flow
     // ------------------------------------------------------------------
 
-    fn blockTypes(self: *Lowerer, bt: wasm.types.BlockType) Error![]const ValType {
+    fn blockType(self: *Lowerer, bt: wasm.types.BlockType) Error!FuncType {
         const one = struct {
             const i32_ = [_]ValType{.i32};
             const i64_ = [_]ValType{.i64};
@@ -970,53 +970,68 @@ const Lowerer = struct {
             const f64_ = [_]ValType{.f64};
         };
         return switch (bt) {
-            .empty => &.{},
-            .value => |v| switch (v) {
+            .empty => .{ .params = &.{}, .results = &.{} },
+            .value => |v| .{ .params = &.{}, .results = switch (v) {
                 .i32 => &one.i32_,
                 .i64 => &one.i64_,
                 .f32 => &one.f32_,
                 .f64 => &one.f64_,
-            },
+            } },
             .type_index => |i| blk: {
                 if (i >= self.t.mod.types_.len) return self.t.fail(error.Invalid, "block type index {d} out of range", .{i});
-                const ft = self.t.mod.types_[i];
-                if (ft.params.len != 0) return self.t.fail(error.Unsupported, "blocks with parameters (multi-value) are not supported", .{});
-                break :blk ft.results;
+                break :blk self.t.mod.types_[i];
             },
         };
     }
 
-    fn ensureResults(self: *Lowerer, c: *Ctrl) Error!void {
+    fn operandBase(self: *Lowerer, types: []const ValType) Error!usize {
+        const height = std.math.sub(usize, self.stack.items.len, types.len) catch return self.t.fail(error.Invalid, "missing operands in function {s}", .{self.f.name});
+        for (self.stack.items[height..], types) |e, ty| if (e.ty != ty)
+            return self.t.fail(error.Invalid, "operand type mismatch in function {s}", .{self.f.name});
+        return height;
+    }
+
+    fn slotsFor(self: *Lowerer, types: []const ValType) Error![]Sym {
+        const slots = try self.t.arena().alloc(Sym, types.len);
+        for (slots, types) |*s, ty| s.* = try self.tempOf(ty);
+        return slots;
+    }
+
+    fn ensureLabelSlots(self: *Lowerer, c: *Ctrl) Error!void {
         c.targeted = true;
-        if (c.results.len == c.types.len) return;
-        const syms = try self.t.arena().alloc(Sym, c.types.len);
-        for (syms, c.types) |*s, ty| s.* = try self.tempOf(ty);
-        c.results = syms;
+        if (c.slots.len == c.types.len) return;
+        c.slots = try self.slotsFor(c.types);
     }
 
     /// Copy the top `types.len` values into the frame's join slots without
     /// disturbing the stack (the fall-through path still needs them).
-    fn copyResults(self: *Lowerer, c: *Ctrl) Error!void {
-        try self.ensureResults(c);
-        const base = self.stack.items.len - c.types.len;
-        for (c.results, 0..) |dst, k| {
+    fn copyToLabel(self: *Lowerer, c: *Ctrl) Error!void {
+        try self.ensureLabelSlots(c);
+        const base = try self.operandBase(c.types);
+        for (c.slots, 0..) |dst, k| {
             const s = try self.operand(&self.stack.items[base + k]);
             if (s != dst) try self.a.copy(s, dst);
         }
     }
 
     /// Move the top values into the join slots, consuming them.
-    fn moveResults(self: *Lowerer, c: *Ctrl) Error!void {
-        try self.ensureResults(c);
-        var k = c.types.len;
-        while (k > 0) {
-            k -= 1;
-            try self.store(try self.pop(), c.results[k]);
-        }
+    fn moveToLabel(self: *Lowerer, c: *Ctrl) Error!void {
+        try self.ensureLabelSlots(c);
+        try self.passArguments(c.slots, &.{}, true);
     }
 
-    fn pushResults(self: *Lowerer, c: *const Ctrl) Error!void {
-        for (c.results, c.types) |s, ty| try self.push(.{ .ty = ty, .kind = .temp, .sym = s, .owned = true, .pool = try self.valPool(ty) });
+    fn pushSlots(self: *Lowerer, slots: []const Sym, types: []const ValType) Error!void {
+        for (slots, types) |s, ty| try self.push(.{ .ty = ty, .kind = .temp, .sym = s, .owned = true, .pool = try self.valPool(ty) });
+    }
+
+    /// The body owns its operand temporaries. Reserved input slots stay
+    /// disjoint from branch arguments, selectors and all enclosing labels.
+    fn pushSlotCopies(self: *Lowerer, slots: []const Sym, types: []const ValType) Error!void {
+        for (slots, types) |src, ty| {
+            var e = Entry{ .ty = ty, .kind = .alias, .sym = src };
+            try self.materialize(&e);
+            try self.push(e);
+        }
     }
 
     const StoreRun = struct {
@@ -1256,7 +1271,7 @@ const Lowerer = struct {
             if (end >= pc + 3 and current == other and
                 std.meta.eql(operands[0], body[end - 2]) and std.meta.eql(operands[1], body[end - 1])) break;
             switch (current) {
-                .block, .loop, .if_, .br, .br_if, .br_table, .call, .call_indirect, .return_, .unreachable_ => return null,
+                .block, .loop, .if_, .br, .br_if, .br_table, .call, .call_indirect, .return_call, .return_call_indirect, .return_, .unreachable_ => return null,
                 .local_set, .local_tee => |i| for (operands) |v| {
                     if (v == .local_get and v.local_get == i) return null;
                 },
@@ -1292,7 +1307,7 @@ const Lowerer = struct {
             const ins = &body[pc];
             self.current = ins;
             switch (ins.*) {
-                .block, .loop, .if_, .br, .br_if, .br_table, .return_, .unreachable_, .memory_grow => previous_call = null,
+                .block, .loop, .if_, .br, .br_if, .br_table, .return_, .return_call, .return_call_indirect, .unreachable_, .memory_grow => previous_call = null,
                 else => {},
             }
             if (ins.* == .local_tee and ins.local_tee >= self.f.shadow_start and ins.local_tee < self.f.shadow_end and
@@ -1470,7 +1485,8 @@ const Lowerer = struct {
     fn lowerBlock(self: *Lowerer, b: wasm.instruction.Block) Error!bool {
         const site = self.current;
         try self.flushForBlock();
-        try self.ctrl.append(self.t.gpa, .{ .kind = .block, .label = try self.a.newLabel(), .types = try self.blockTypes(b.bt), .height = self.stack.items.len });
+        const ty = try self.blockType(b.bt);
+        try self.ctrl.append(self.t.gpa, .{ .kind = .block, .label = try self.a.newLabel(), .types = ty.results, .height = try self.operandBase(ty.params) });
         const falls = try self.lowerBody(b.body);
         return self.endFrame(falls, site);
     }
@@ -1486,18 +1502,10 @@ const Lowerer = struct {
             if (!falls) try self.truncate(c.height) else self.restore(snapshot);
             return falls;
         }
-        if (falls) try self.moveResults(&c);
-        if (c.results.len != c.types.len) {
-            // Every path that reaches the end stores the values (a branch
-            // copies them, a fall-through moves them), allocating the join
-            // slots. None did: an `if` frame starts out targeted, but both
-            // arms left by br/return, so the end is dead (found by fuzzing).
-            try self.truncate(c.height);
-            return false;
-        }
+        if (falls) try self.moveToLabel(&c);
         try self.truncate(c.height);
         self.bindJoin(c.label, snapshot);
-        try self.pushResults(&c);
+        try self.pushSlots(c.slots, c.types);
         return true;
     }
 
@@ -1562,16 +1570,16 @@ const Lowerer = struct {
     fn lowerLoop(self: *Lowerer, b: wasm.instruction.Block) Error!bool {
         const loop_site = self.current;
         try self.flushForBlock();
+        const ty = try self.blockType(b.bt);
+        const height = try self.operandBase(ty.params);
+        const params = try self.slotsFor(ty.params);
+        try self.passArguments(params, &.{}, true);
         const head = try self.a.newLabel();
-
-        const height = self.stack.items.len;
-        // A branch to a loop carries its parameters, of which MVP has none.
-        _ = try self.blockTypes(b.bt);
-        try self.ctrl.append(self.t.gpa, .{ .kind = .loop, .label = head, .types = &.{}, .height = height });
-        const hoist = !self.t.options.disable.loop_invariants and
+        try self.ctrl.append(self.t.gpa, .{ .kind = .loop, .label = head, .types = ty.params, .slots = params, .height = height });
+        const hoist = ty.params.len == 0 and !self.t.options.disable.loop_invariants and
             !wasm.instruction.any(b.body, {}, struct {
                 fn hasCall(_: void, ins: Instruction) bool {
-                    return ins == .call or ins == .call_indirect;
+                    return ins == .call or ins == .call_indirect or ins == .return_call or ins == .return_call_indirect;
                 }
             }.hasCall);
         var guarded_base: ?u32 = null;
@@ -1588,9 +1596,11 @@ const Lowerer = struct {
             try self.loops.append(self.t.gpa, region);
         }
         self.bindJoin(head, if (loop_site) |site| self.flow.headers.get(site) else null);
+        try self.pushSlotCopies(params, ty.params);
         if (guarded_base) |base| self.local_nonneg[base] = true;
         const falls = try self.lowerBody(b.body);
         _ = self.ctrl.pop();
+        for (params, ty.params) |s, p| try self.freeTemp(try self.valPool(p), s);
         if (!falls) try self.truncate(height);
         if (b.bt == .empty and falls and !self.t.options.disable.loop_paths) {
             const DeadBools = struct {
@@ -1620,32 +1630,41 @@ const Lowerer = struct {
         const site = self.current;
         var c = try self.pop();
         try self.flushForBlock();
-        const types = try self.blockTypes(b.bt);
+        const ty = try self.blockType(b.bt);
+        const height = try self.operandBase(ty.params);
+        if (b.else_body == null and !std.mem.eql(ValType, ty.params, ty.results))
+            return self.t.fail(error.Invalid, "if without else must forward its parameter types", .{});
         if (c.kind == .konst) {
             // Constant condition: only one arm exists.
             const taken: ?[]const Instruction = if (c.bits != 0) b.then_body else b.else_body;
-            try self.ctrl.append(self.t.gpa, .{ .kind = .block, .label = try self.a.newLabel(), .types = types, .height = self.stack.items.len });
+            try self.ctrl.append(self.t.gpa, .{ .kind = .block, .label = try self.a.newLabel(), .types = ty.results, .height = height });
             return self.endFrame(try self.lowerBody(taken orelse &.{}), site);
         }
         const end = try self.a.newLabel();
-        const else_label = if (b.else_body != null) try self.a.newLabel() else end;
+        const params = try self.slotsFor(ty.params);
+        try self.passArguments(params, &.{}, true);
+        // An implicit else with parameters is the identity function.
+        const has_else_path = b.else_body != null or params.len != 0;
+        const else_label = if (has_else_path) try self.a.newLabel() else end;
         const swap = !self.t.options.disable.extern_fusions and b.else_body != null and c.kind == .cond and
             c.negated and (c.flip == null or !c.owned or c.def_end != self.a.here());
         try self.branchIf(&c, swap, else_label);
         try self.release(c);
-        try self.ctrl.append(self.t.gpa, .{ .kind = .if_, .label = end, .types = types, .height = self.stack.items.len, .targeted = true });
+        try self.ctrl.append(self.t.gpa, .{ .kind = .if_, .label = end, .types = ty.results, .height = height, .targeted = !has_else_path });
         const frame = self.ctrl.items.len - 1;
 
         if (site) |key| self.restore(if (swap) self.flow.else_entries.get(key) else self.flow.then_entries.get(key));
+        try self.pushSlotCopies(params, ty.params);
         var falls = try self.lowerBody(if (swap) b.else_body.? else b.then_body);
-        if (b.else_body) |else_body| {
+        if (has_else_path) {
             if (falls) {
-                try self.moveResults(&self.ctrl.items[frame]);
+                try self.moveToLabel(&self.ctrl.items[frame]);
                 try self.a.jump(end);
             }
             try self.truncate(self.ctrl.items[frame].height);
             self.bindJoin(else_label, if (site) |key| (if (swap) self.flow.then_entries.get(key) else self.flow.else_entries.get(key)) else null);
-            falls = try self.lowerBody(if (swap) b.then_body else else_body);
+            try self.pushSlots(params, ty.params);
+            falls = try self.lowerBody(if (swap) b.then_body else b.else_body orelse &.{});
         }
         return self.endFrame(falls, site);
     }
@@ -1663,8 +1682,8 @@ const Lowerer = struct {
     fn lowerBr(self: *Lowerer, depth: u32) Error!void {
         const c = try self.frameAt(depth);
         if (c.kind == .func) return self.emitReturn();
-        try self.flushDiscardedLoads(if (c.kind == .loop) 0 else c.types.len);
-        if (c.kind != .loop) try self.moveResults(c) else c.targeted = true;
+        try self.flushDiscardedLoads(c.types.len);
+        try self.moveToLabel(c);
         try self.a.jump(c.label);
     }
 
@@ -1673,7 +1692,8 @@ const Lowerer = struct {
         try self.flushLoads();
         const c = try self.frameAt(depth);
         if (cond.kind == .konst and cond.bits == 0) return;
-        const carries = c.kind == .func or (c.kind != .loop and c.types.len != 0);
+        try self.flushDiscardedLoads(c.types.len);
+        const carries = c.kind == .func or c.types.len != 0;
         if (!carries and cond.kind != .konst) {
             c.targeted = true;
             try self.branchIf(&cond, true, c.label);
@@ -1685,8 +1705,8 @@ const Lowerer = struct {
         // load, turning a condition into a number — is remembered for both
         // paths. Whatever the carried values need is therefore done first,
         // where both paths execute it.
-        const carried = if (c.kind == .func) self.f.ty.results.len else c.types.len;
-        for (self.stack.items[self.stack.items.len - carried ..]) |*e| {
+        const base = try self.operandBase(c.types);
+        for (self.stack.items[base..]) |*e| {
             _ = if (c.kind == .func and self.f.unsigned_return != null) try self.uintOperand(e) else try self.operand(e);
         }
         if (cond.kind != .konst) {
@@ -1696,7 +1716,7 @@ const Lowerer = struct {
         if (c.kind == .func) {
             try self.copyReturn();
         } else {
-            if (c.kind != .loop) try self.copyResults(c) else c.targeted = true;
+            try self.copyToLabel(c);
             try self.a.jump(c.label);
         }
         self.a.bind(skip);
@@ -1714,7 +1734,14 @@ const Lowerer = struct {
             return self.lowerBr(if (i < bt.labels.len) bt.labels[i] else bt.default);
         }
         const default = try self.frameAt(bt.default);
-        const arity = if (default.kind == .loop) 0 else default.types.len;
+        var cases: usize = 0;
+        for (bt.labels) |d| {
+            if (d == bt.default) continue;
+            cases += 1;
+            if (!std.mem.eql(ValType, default.types, (try self.frameAt(d)).types))
+                return self.t.fail(error.Invalid, "br_table label type mismatch", .{});
+        }
+        const arity = default.types.len;
         const domain_max = index.u32_max;
         const bounded = !self.t.options.disable.dataflow and index.nonneg and domain_max < bt.labels.len;
         const small_domain = !self.t.options.disable.dataflow and index.nonneg and domain_max <= 255;
@@ -1722,21 +1749,24 @@ const Lowerer = struct {
         // Each case below is code only its own path runs; the values the
         // branches carry are made ready before the paths part (see
         // `lowerBrIf`).
-        const carried = if (default.kind == .func) self.f.ty.results.len else arity;
-        try self.flushDiscardedLoads(carried);
-        for (self.stack.items[self.stack.items.len - carried ..]) |*e| _ = try self.operand(e);
+        try self.flushDiscardedLoads(arity);
+        const base = try self.operandBase(default.types);
+        for (self.stack.items[base..]) |*e| _ = try self.operand(e);
 
         // Values a taken branch carries go to every distinct target's join
         // slots up front; the dispatch below then only jumps.
         if (arity != 0) {
+            const copied = try self.t.arena().alloc(bool, self.ctrl.items.len);
+            @memset(copied, false);
+            if (default.kind != .func) try self.copyToLabel(default);
+            copied[bt.default] = true;
             for (bt.labels) |d| {
                 const c = try self.frameAt(d);
-                if (c.kind != .func and c.kind != .loop) try self.copyResults(c);
+                if (copied[d]) continue;
+                if (c.kind != .func) try self.copyToLabel(c);
+                copied[d] = true;
             }
-            if (default.kind != .func and default.kind != .loop) try self.copyResults(default);
         }
-        var cases: usize = 0;
-        for (bt.labels) |d| cases += @intFromBool(d != bt.default);
         const direct = !self.t.options.disable.direct_jump_tables and small_domain and bt.labels.len >= 3 and cases >= 2;
         if ((cases >= jump_table_min or direct) and !self.t.options.disable.jump_tables) {
             const length = if (direct) @as(usize, domain_max) + 1 else bt.labels.len;
@@ -1827,12 +1857,25 @@ const Lowerer = struct {
     /// Return, leaving the operand stack intact (conditional returns).
     fn copyReturn(self: *Lowerer) Error!void {
         const types = self.f.ty.results;
-        const base = self.stack.items.len - types.len;
-        for (types, 0..) |ty, k| {
-            const dst = self.f.unsigned_return orelse try self.t.retSym(@intCast(k), ty);
-            const v = &self.stack.items[base + k];
-            const s = if (self.f.unsigned_return != null) try self.uintOperand(v) else try self.operand(v);
-            if (s != dst) try self.a.copy(s, dst);
+        const base = try self.operandBase(types);
+        const Move = struct { src: Sym, dst: Sym, staged: bool };
+        const moves = try self.t.arena().alloc(Move, types.len);
+        for (moves, self.stack.items[base..], types, 0..) |*move, *entry, ty, k| {
+            move.* = .{ .src = if (self.f.unsigned_return != null) try self.uintOperand(entry) else try self.operand(entry), .dst = self.f.unsigned_return orelse try self.t.retSym(@intCast(k), ty), .staged = false };
+            // An earlier result may overwrite this return register. Keep
+            // the fall-through stack intact when this is a conditional return.
+            if (entry.kind == .shared and move.src != move.dst) {
+                for (moves[0..k]) |earlier| if (earlier.dst == move.src) {
+                    move.src = try self.tempOf(ty);
+                    try self.a.copy(entry.sym, move.src);
+                    move.staged = true;
+                    break;
+                };
+            }
+        }
+        for (moves, types) |move, ty| {
+            if (move.src != move.dst) try self.a.copy(move.src, move.dst);
+            if (move.staged) try self.freeTemp(try self.valPool(ty), move.src);
         }
         try self.jumpBack();
     }
@@ -1912,14 +1955,16 @@ const Lowerer = struct {
             },
             // The callee uses the same derived-value slots, and an extern
             // can run another event of this behaviour.
-            .call => |f| {
+            .call, .return_call => |f| {
                 try self.flushLoads();
-                try self.lowerCall(f);
+                try self.lowerCall(f, ins == .return_call);
+                if (ins == .return_call) return false;
                 self.forgetDerived();
             },
-            .call_indirect => |ty| {
+            .call_indirect, .return_call_indirect => |ty| {
                 try self.flushLoads();
-                try self.lowerCallIndirect(ty);
+                try self.lowerCallIndirect(ty, ins == .return_call_indirect);
+                if (ins == .return_call_indirect) return false;
                 self.forgetDerived();
             },
 
@@ -3427,23 +3472,51 @@ const Lowerer = struct {
         for (ty.results, 0..) |r, k| try self.push(.{ .ty = r, .kind = .shared, .sym = try self.t.retSym(@intCast(k), r) });
     }
 
-    fn lowerCall(self: *Lowerer, callee_idx: u32) Error!void {
+    /// Cross-function tail transfers use a heap RA at the destination.
+    /// Planning keeps a dynamic continuation in a slot whenever the
+    /// caller forwards it. A self transfer leaves its continuation alone.
+    fn forwardReturn(self: *Lowerer, dst: Sym) Error!void {
+        const src = switch (self.f.ret) {
+            .halt => try self.t.haltAddress(),
+            .direct => try self.t.newRac(self.f.ret_label),
+            .indirect => self.f.ra,
+            .stack => unreachable,
+        };
+        try self.a.copy(src, dst);
+    }
+
+    fn checkTailResults(self: *Lowerer, ty: FuncType) Error!void {
+        if (!std.mem.eql(ValType, self.f.ty.results, ty.results))
+            return self.t.fail(error.Invalid, "tail call result types differ from function {s}", .{self.f.name});
+    }
+
+    fn lowerCall(self: *Lowerer, callee_idx: u32, tail: bool) Error!void {
         if (callee_idx >= self.t.funcs.len) return self.t.fail(error.Invalid, "call to function {d}, which does not exist", .{callee_idx});
         const callee = &self.t.funcs[callee_idx];
-        if (callee.import != null) return self.lowerImportCall(callee_idx);
+        if (tail) try self.checkTailResults(callee.ty);
+        if (callee.import != null) {
+            try self.lowerImportCall(callee_idx);
+            if (tail) try self.emitReturn();
+            return;
+        }
         const n = callee.ty.params.len;
-        if (self.stack.items.len < n) return self.t.fail(error.Invalid, "operand stack underflow in function {s}", .{self.f.name});
-        const below = self.stack.items.len - n;
+        const below = try self.operandBase(callee.ty.params);
         // The callee may write globals and return registers.
-        try self.flushShared(null, below);
-        try self.protectBelow(below);
-
-        const reenters = self.t.mayReenter(self.f_idx, callee_idx);
+        if (!tail) {
+            try self.flushShared(null, below);
+            try self.protectBelow(below);
+        }
         if (callee_idx == self.f_idx) {
             // Arguments of a self call are written over our own parameters;
             // any argument that still reads one must be detached first.
             for (self.stack.items[below..]) |*e| if (e.kind == .local and e.local < n) try self.materialize(e);
         }
+        if (tail) {
+            try self.passArguments(callee.locals[0..n], callee.unsigned[0..n], true);
+            if (callee != self.f) try self.forwardReturn(callee.ra);
+            return self.a.functionJump(.jump, callee.entry);
+        }
+        const reenters = self.t.mayReenter(self.f_idx, callee_idx);
         const frame: Frame = if (reenters) try self.frameSlots(below) else .{};
         const save = self.a.here();
         try self.saveFrame(frame.slots);
@@ -3458,17 +3531,19 @@ const Lowerer = struct {
         } else try self.pushResultsOf(callee.ty);
     }
 
-    fn lowerCallIndirect(self: *Lowerer, type_index: u32) Error!void {
+    fn lowerCallIndirect(self: *Lowerer, type_index: u32, tail: bool) Error!void {
         if (type_index >= self.t.mod.types_.len) return self.t.fail(error.Invalid, "call_indirect type index {d} out of range", .{type_index});
         const ty = self.t.mod.types_[type_index];
+        if (tail) try self.checkTailResults(ty);
         var index = try self.pop();
         const n = ty.params.len;
-        if (self.stack.items.len < n) return self.t.fail(error.Invalid, "operand stack underflow in function {s}", .{self.f.name});
-        const below = self.stack.items.len - n;
-        try self.flushShared(null, below);
-        try self.protectBelow(below);
+        const below = try self.operandBase(ty.params);
+        if (!tail) {
+            try self.flushShared(null, below);
+            try self.protectBelow(below);
+        }
 
-        const reenters = self.t.mayReenterIndirect(self.f_idx, type_index);
+        const reenters = !tail and self.t.mayReenterIndirect(self.f_idx, type_index);
         const frame: Frame = if (reenters) try self.frameSlots(below) else .{};
         const save = self.a.here();
         try self.saveFrame(frame.slots);
@@ -3481,9 +3556,13 @@ const Lowerer = struct {
         const target = try self.t.returnSlot();
         try self.a.call("SystemUInt32Array.__Get__SystemInt32__SystemUInt32", &.{ try self.t.tableSym(), try self.operand(&index), target });
         try self.release(index);
-        const back = try self.a.newLabel();
         if (self.t.dispatch_expected) |expected|
             try self.a.copy(try self.t.constI32(@intCast(self.t.dispatch_ids[type_index].?)), expected);
+        if (tail) {
+            try self.forwardReturn(try self.t.indRa());
+            return self.a.functionJump(.jump_indirect, target);
+        }
+        const back = try self.a.newLabel();
         try self.a.copy(try self.t.newRac(back), try self.t.indRa());
         const transfer = self.a.here();
         try self.a.functionJump(.jump_indirect, target);

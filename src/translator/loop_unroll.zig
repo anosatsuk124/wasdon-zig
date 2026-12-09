@@ -217,7 +217,7 @@ const Pointer = struct {
 // such updates in place unless the copy reaches its end unconditionally.
 fn secondaryPointers(a: A, work: []const I, primary: u32) ![]Pointer {
     for (work) |op| switch (op) {
-        .br, .br_if, .br_table, .block, .loop, .if_, .return_, .unreachable_ => return &.{},
+        .br, .br_if, .br_table, .block, .loop, .if_, .return_, .return_call, .return_call_indirect, .unreachable_ => return &.{},
         else => {},
     };
     var ptrs: std.ArrayList(Pointer) = .empty;

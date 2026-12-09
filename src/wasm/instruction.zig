@@ -50,6 +50,8 @@ pub const Instruction = union(enum) {
     return_,
     call: u32,
     call_indirect: u32,
+    return_call: u32,
+    return_call_indirect: u32,
 
     // parametric
     drop,
@@ -361,11 +363,15 @@ pub fn rewrite(
     return out.items;
 }
 
-/// A copy of `body` in which every `call f` is `call target(ctx, f)`.
+/// Remap function indices in direct calls, preserving tail position.
 pub fn mapCalls(arena: std.mem.Allocator, body: []const Instruction, ctx: anytype, comptime target: fn (@TypeOf(ctx), u32) u32) error{OutOfMemory}![]const Instruction {
     return rewrite(arena, body, ctx, struct {
         fn replace(c: @TypeOf(ctx), ins: Instruction, out: *std.ArrayList(Instruction), a: std.mem.Allocator) error{OutOfMemory}!void {
-            try out.append(a, if (ins == .call) .{ .call = target(c, ins.call) } else ins);
+            try out.append(a, switch (ins) {
+                .call => |f| .{ .call = target(c, f) },
+                .return_call => |f| .{ .return_call = target(c, f) },
+                else => ins,
+            });
         }
     }.replace);
 }
@@ -661,6 +667,14 @@ test "decode call_indirect bad reserved" {
         error.MalformedReserved,
         decodeInstruction(std.testing.allocator, &r),
     );
+}
+
+test "decode tail calls with multibyte indices and a padded table zero" {
+    var r = mk(&.{ 0x12, 0x81, 0x01, 0x13, 0x82, 0x01, 0x80, 0x00 });
+    try std.testing.expectEqual(@as(u32, 129), (try decodeInstruction(std.testing.allocator, &r)).return_call);
+    try std.testing.expectEqual(@as(u32, 130), (try decodeInstruction(std.testing.allocator, &r)).return_call_indirect);
+    var bad = mk(&.{ 0x13, 0x00, 0x01 });
+    try std.testing.expectError(error.MalformedReserved, decodeInstruction(std.testing.allocator, &bad));
 }
 
 test "decode br_table" {

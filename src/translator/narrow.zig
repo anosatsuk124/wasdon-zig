@@ -169,7 +169,7 @@ const Pass = struct {
                     const v = try versions.getOrPut(p.a, l);
                     v.value_ptr.* = if (v.found_existing) v.value_ptr.* + 1 else 1;
                 },
-                .block, .loop, .if_, .br, .br_table, .return_, .unreachable_ => {
+                .block, .loop, .if_, .br, .br_table, .return_, .return_call, .return_call_indirect, .unreachable_ => {
                     first_read.clearRetainingCapacity();
                     versions.clearRetainingCapacity();
                 },

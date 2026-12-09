@@ -131,9 +131,8 @@ pub fn decodeName(r: *Reader) errors.ParseError![]const u8 {
 pub const BlockType = union(enum) {
     empty,
     value: ValType,
-    /// typeidx referring to the type section (Core 1 validation ultimately
-    /// restricts this, but the binary format itself allows any non-negative
-    /// s33). Stored as u32 to match other indices.
+    /// Multi-value block signature in the type section, encoded as a
+    /// non-negative s33 and stored as a u32 like other indices.
     type_index: u32,
 };
 

@@ -216,14 +216,15 @@ Two ways to deliver it:
 
 Core 1 (MVP) plus bulk memory (`memory.copy`/`fill`, passive segments,
 `memory.init`, `data.drop`), sign-extension, non-trapping float-to-int,
-mutable globals, `call_indirect`, `br_table`, the start function, and WASI
+mutable globals, multi-value functions and blocks, `call_indirect`,
+`return_call`, `return_call_indirect`, `br_table`, the start function, and WASI
 preview 1 imports (linked: stdout/stderr lines go to the Unity log, clocks
 work, files and sockets answer "not available"). Atomics are rewritten for
 the one thread there is.
 
-**Rejected**: multi-value block parameters, reference types beyond the
+**Rejected**: reference types beyond the
 `call_indirect` table encoding (no `externref`, `table.get/set`, GC types),
-SIMD, tail calls, exception handling (incl. `setjmp`/`longjmp` built on
+SIMD, exception handling (incl. `setjmp`/`longjmp` built on
 it), memory64. Toolchains that default to these need flags to turn them
 off (languages.md). Languages that only target WasmGC (Kotlin/Wasm, Dart,
 wasm_of_ocaml) cannot be used.
