@@ -142,6 +142,8 @@ pub const Disable = struct {
     memory_copies: bool = false,
     /// No byte operators or byte tests on bytes still in memory.
     byte_operators: bool = false,
+    short_operators: bool = false,
+    unsigned_memory: bool = false,
     /// Recompute `local + offset` and sign flips every time.
     derived: bool = false,
     /// No mask merging and no non-negativity carried through locals.
@@ -154,6 +156,7 @@ pub const Disable = struct {
     assembly: bool = false,
     offset_comparisons: bool = false,
     merge_copies: bool = false,
+    scalable_liveness: bool = false,
     merge_wrap_masks: bool = false,
     masked_negation: bool = false,
 };
@@ -276,7 +279,20 @@ pub const FieldAccess = struct { sym: Sym, type_name: []const u8, is_setter: boo
 
 const PoolKey = struct { size: u8, bits: u64 };
 const TypedConst = struct { ty: ValType, bits: u64 };
-const PooledConst = struct { sym: Sym, ty: ValType, offset: u32, unsigned: bool = false };
+const PooledConst = struct {
+    sym: Sym,
+    offset: u32,
+    read: []const u8,
+
+    fn reader(ty: ValType) []const u8 {
+        return switch (ty) {
+            .i64 => "SystemBitConverter.__ToInt64__SystemByteArray_SystemInt32__SystemInt64",
+            .f32 => "SystemBitConverter.__ToSingle__SystemByteArray_SystemInt32__SystemSingle",
+            .f64 => "SystemBitConverter.__ToDouble__SystemByteArray_SystemInt32__SystemDouble",
+            else => unreachable,
+        };
+    }
+};
 const EventBinding = struct { label: []const u8, func: u32 };
 const SymbolField = struct { sym: Sym, type_name: []const u8, address: u32 };
 
@@ -306,6 +322,7 @@ pub const Translator = struct {
     shared_temp_slots: std.StringHashMapUnmanaged(std.ArrayList(Sym)) = .empty,
     unsigned_consts: std.AutoHashMapUnmanaged(TypedConst, Sym) = .empty,
     unsigned_arrays: [2]?Sym = @splat(null),
+    short_consts: std.AutoHashMapUnmanaged(u17, Sym) = .empty,
     pooled: std.ArrayList(PooledConst) = .empty,
     pool_bytes: std.ArrayList(u8) = .empty,
     pool_offsets: std.AutoHashMapUnmanaged(PoolKey, u32) = .empty,
@@ -540,6 +557,7 @@ pub const Translator = struct {
         if (self.options.optimizeAssembly()) try udon.opt.optimizeWithOptions(&self.a, .{
             .offset_comparisons = !self.options.disable.offset_comparisons,
             .merge_copies = !self.options.disable.merge_copies,
+            .scalable_liveness = !self.options.disable.scalable_liveness,
             .merge_wrap_masks = !self.options.disable.merge_wrap_masks,
             .masked_negation = !self.options.disable.masked_negation,
         });
@@ -1145,7 +1163,7 @@ pub const Translator = struct {
                 const bits = std.mem.readInt(u64, bytes[i * 8 ..][0..8], .little);
                 if (bits != 0) try self.pooled.append(self.arena(), .{
                     .sym = sym + @as(u32, @intCast(i)),
-                    .ty = .i64,
+                    .read = PooledConst.reader(.i64),
                     .offset = try self.poolOffset(8, bits),
                 });
             }
@@ -1305,7 +1323,7 @@ pub const Translator = struct {
         }
         const sym = try self.a.declare(v);
         gop.value_ptr.* = sym;
-        if (pooled) try self.pooled.append(self.arena(), .{ .sym = sym, .ty = ty, .offset = try self.poolOffset(byteSize(ty), bits) });
+        if (pooled) try self.pooled.append(self.arena(), .{ .sym = sym, .read = PooledConst.reader(ty), .offset = try self.poolOffset(byteSize(ty), bits) });
         return sym;
     }
 
@@ -1326,7 +1344,7 @@ pub const Translator = struct {
         const sym = try self.a.declare(.{ .name = try self.name("__c_u{d}_{x}", .{ byteSize(ty) * 8, bits }), .type_name = uintType(ty), .init = if (ty == .i32) .{ .uint32 = @truncate(bits) } else .null_ });
         g.value_ptr.* = sym;
         if (ty == .i64 and bits != 0)
-            try self.pooled.append(self.arena(), .{ .sym = sym, .ty = ty, .unsigned = true, .offset = try self.poolOffset(8, bits) });
+            try self.pooled.append(self.arena(), .{ .sym = sym, .read = "SystemBitConverter.__ToUInt64__SystemByteArray_SystemInt32__SystemUInt64", .offset = try self.poolOffset(8, bits) });
         return sym;
     }
 
@@ -1376,6 +1394,22 @@ pub const Translator = struct {
         const s = try self.a.declare(.{ .name = try self.name("__c_u8_{d}", .{value}), .type_name = "SystemByte" });
         self.byte_consts[value] = s;
         return s;
+    }
+
+    pub fn constShort(self: *Translator, bits: u16, unsigned: bool) Error!Sym {
+        const key = @as(u17, bits) << 1 | @intFromBool(unsigned);
+        const g = try self.short_consts.getOrPut(self.arena(), key);
+        if (!g.found_existing) {
+            const ty = if (unsigned) "SystemUInt16" else "SystemInt16";
+            const sym = try self.a.declare(.{ .name = try self.name("__c_{s}16_{x}", .{ if (unsigned) "u" else "i", bits }), .type_name = ty });
+            try self.pooled.append(self.arena(), .{
+                .sym = sym,
+                .offset = try self.poolOffset(2, bits),
+                .read = if (unsigned) "SystemBitConverter.__ToUInt16__SystemByteArray_SystemInt32__SystemUInt16" else "SystemBitConverter.__ToInt16__SystemByteArray_SystemInt32__SystemInt16",
+            });
+            g.value_ptr.* = sym;
+        }
+        return g.value_ptr.*;
     }
 
     pub fn derivedSym(self: *Translator, index: usize) Error!Sym {
@@ -1713,12 +1747,7 @@ pub const Translator = struct {
             const text = try encodeBase64(self.arena(), self.pool_bytes.items);
             const src = try a.declare(.{ .name = "__kpool_b64", .type_name = "SystemString", .init = .{ .string = text } });
             try a.call(from_b64, &.{ src, pool });
-            for (self.pooled.items) |k| try a.call(if (k.unsigned) "SystemBitConverter.__ToUInt64__SystemByteArray_SystemInt32__SystemUInt64" else switch (k.ty) {
-                .v128, .i32, .externref, .funcref, .exnref, .exnref_nonnull => unreachable,
-                .i64 => "SystemBitConverter.__ToInt64__SystemByteArray_SystemInt32__SystemInt64",
-                .f32 => "SystemBitConverter.__ToSingle__SystemByteArray_SystemInt32__SystemSingle",
-                .f64 => "SystemBitConverter.__ToDouble__SystemByteArray_SystemInt32__SystemDouble",
-            }, &.{ pool, try self.constI32(@intCast(k.offset)), k.sym });
+            for (self.pooled.items) |k| try a.call(k.read, &.{ pool, try self.constI32(@intCast(k.offset)), k.sym });
         }
 
         for (self.byte_consts, 0..) |slot, value| if (slot) |sym| {

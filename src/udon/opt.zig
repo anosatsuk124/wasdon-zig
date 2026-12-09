@@ -15,6 +15,7 @@ pub const Options = struct {
     merge_copies: bool = true,
     merge_wrap_masks: bool = true,
     masked_negation: bool = true,
+    scalable_liveness: bool = true,
 };
 
 const Group = struct {
@@ -1720,7 +1721,7 @@ const Forward = struct {
             .exprs = .{ .items = try filled(p.mem, Expr, 1024, .{}) },
             .loads = .{ .items = try filled(p.mem, MemValue, 16, .{}) },
         };
-        const graph = try Graph.init(p);
+        const graph = try Graph.init(p, p.mem);
         const dom = try dominators(p, graph);
         const seen = try filled(p.mem, u32, dom.parent.len, none);
         const root: u32 = @intCast(p.blocks.items.len);
@@ -1771,18 +1772,18 @@ const Graph = struct {
     succ: Adj,
     pred: Adj,
 
-    fn init(p: *Pass) !Graph {
+    fn init(p: *Pass, mem: Allocator) !Graph {
         const nb: u32 = @intCast(p.blocks.items.len);
         const indirect = nb;
         const events = nb + 1;
         var edges: std.ArrayList(Edge) = .empty;
         // Shared fan-out nodes avoid a product of indirect sites and targets.
-        try edges.append(p.mem, .{ .from = indirect, .to = events });
+        try edges.append(mem, .{ .from = indirect, .to = events });
         for (p.a.labels.items, p.label_block) |l, b| if (l.export_name.len != 0 and b < nb) {
-            try edges.append(p.mem, .{ .from = events, .to = b });
+            try edges.append(mem, .{ .from = events, .to = b });
         };
-        if (edges.items.len == 1 and nb != 0) try edges.append(p.mem, .{ .from = events, .to = 0 });
-        const target = try filled(p.mem, bool, nb, false);
+        if (edges.items.len == 1 and nb != 0) try edges.append(mem, .{ .from = events, .to = 0 });
+        const target = try filled(mem, bool, nb, false);
         for (p.a.vars.items) |v| switch (v.init) {
             .address => |l| if (l != none and p.label_block[l] < nb) {
                 target[p.label_block[l]] = true;
@@ -1794,7 +1795,7 @@ const Graph = struct {
         };
         if (p.a.zero_entry) |l| target[p.label_block[l]] = true;
         for (target, 0..) |t, b| if (t) {
-            try edges.append(p.mem, .{ .from = indirect, .to = @intCast(b) });
+            try edges.append(mem, .{ .from = indirect, .to = @intCast(b) });
         };
         for (p.blocks.items, 0..) |block, idx| {
             if (!block.reachable) continue;
@@ -1807,17 +1808,17 @@ const Graph = struct {
                 if (g.deleted) continue;
                 if (g.ins.op == .jump or g.ins.op == .jump_if_false) {
                     const dest = if (g.ins.arg == none) events else p.label_block[g.ins.arg];
-                    try edges.append(p.mem, .{ .from = b, .to = if (dest < nb) dest else events });
+                    try edges.append(mem, .{ .from = b, .to = if (dest < nb) dest else events });
                     fall = g.ins.op == .jump_if_false;
                 } else if (g.ins.op == .jump_indirect) {
-                    try edges.append(p.mem, .{ .from = b, .to = indirect });
+                    try edges.append(mem, .{ .from = b, .to = indirect });
                     fall = false;
                 }
                 break;
             }
-            if (fall) try edges.append(p.mem, .{ .from = b, .to = if (b + 1 < nb) b + 1 else events });
+            if (fall) try edges.append(mem, .{ .from = b, .to = if (b + 1 < nb) b + 1 else events });
         }
-        return .{ .succ = try .init(p.mem, nb + 2, edges.items, false), .pred = try .init(p.mem, nb + 2, edges.items, true) };
+        return .{ .succ = try .init(mem, nb + 2, edges.items, false), .pred = try .init(mem, nb + 2, edges.items, true) };
     }
 };
 
@@ -1880,29 +1881,173 @@ fn take(mask: *u32) usize {
     return i;
 }
 
+const SparseLiveness = struct {
+    const VariableAccess = struct { sym: u32, reads: bool, kills: bool, kills_before_observer: bool };
+    const Visit = struct { block: u32, parent: u32 };
+    offsets: []u32,
+    accesses: []const VariableAccess,
+    observes: []bool,
+    seen: []u32,
+    queue: []Visit,
+    cache: []u64,
+    stamp: u32 = 0,
+
+    fn init(p: *Pass, mem: Allocator) !SparseLiveness {
+        const n = p.blocks.items.len + 2;
+        const offsets = try mem.alloc(u32, n + 1);
+        const observes = try filled(mem, bool, n, false);
+        const index = try filled(mem, u32, p.visible.len, none);
+        var accesses: std.ArrayList(VariableAccess) = .empty;
+        for (0..n) |b| {
+            offsets[b] = @intCast(accesses.items.len);
+            if (b >= p.blocks.items.len or !p.blocks.items[b].reachable) continue;
+            const block = p.blocks.items[b];
+            for (p.groups.items[block.lo..block.hi]) |g| {
+                if (g.deleted) continue;
+                const args = p.operands(g);
+                var masks = p.masks(g);
+                observes[b] = observes[b] or (g.ins.op == .extern_ and p.effect(g) == .unknown);
+                while (masks.read != 0) try note(p, mem, &accesses, index, args[take(&masks.read)].arg, true, observes[b]);
+                if (g.ins.op == .jump_indirect) try note(p, mem, &accesses, index, g.ins.arg, true, observes[b]);
+                while (masks.write != 0) try note(p, mem, &accesses, index, args[take(&masks.write)].arg, false, observes[b]);
+            }
+            const row = accesses.items[offsets[b]..];
+            for (row) |access| index[access.sym] = none;
+            std.mem.sort(VariableAccess, row, {}, struct {
+                fn less(_: void, a: VariableAccess, b_: VariableAccess) bool {
+                    return a.sym < b_.sym;
+                }
+            }.less);
+        }
+        offsets[n] = @intCast(accesses.items.len);
+        return .{
+            .offsets = offsets,
+            .accesses = accesses.items,
+            .observes = observes,
+            .seen = try filled(mem, u32, n, 0),
+            .queue = try mem.alloc(Visit, n),
+            .cache = try filled(mem, u64, 1 << 18, 0),
+        };
+    }
+
+    fn note(p: *Pass, mem: Allocator, accesses: *std.ArrayList(VariableAccess), index: []u32, sym: Sym, read: bool, observed: bool) !void {
+        if (p.visible[sym]) return;
+        if (index[sym] == none) {
+            index[sym] = @intCast(accesses.items.len);
+            try accesses.append(mem, .{ .sym = sym, .reads = read, .kills = !read, .kills_before_observer = !read and !observed });
+        } else {
+            const entry = &accesses.items[index[sym]];
+            if (read) {
+                entry.reads = entry.reads or !entry.kills;
+            } else {
+                entry.kills = true;
+                entry.kills_before_observer = entry.kills_before_observer or !observed;
+            }
+        }
+    }
+
+    fn transfer(s: *const SparseLiveness, b: u32, sym: Sym) VariableAccess {
+        const row = s.accesses[s.offsets[b]..s.offsets[b + 1]];
+        var lo: usize = 0;
+        var hi = row.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const v = row[mid];
+            if (v.sym == sym) return v;
+            if (v.sym < sym) lo = mid + 1 else hi = mid;
+        }
+        return .{ .sym = sym, .reads = false, .kills = false, .kills_before_observer = false };
+    }
+
+    fn key(b: u32, sym: Sym) u64 {
+        return ((@as(u64, b) << 32) | sym) * 2 + 2;
+    }
+
+    fn cacheSlot(s: *SparseLiveness, k: u64) *u64 {
+        return &s.cache[std.hash.int(k) & (s.cache.len - 1)];
+    }
+
+    fn add(s: *SparseLiveness, len: *usize, b: u32, parent: u32) void {
+        if (s.seen[b] == s.stamp) return;
+        s.seen[b] = s.stamp;
+        s.queue[len.*] = .{ .block = b, .parent = parent };
+        len.* += 1;
+    }
+
+    // Search for an upward-exposed read without crossing a definition.
+    // A successful search can cache its witness path. Only an exhausted
+    // search can cache all visited blocks as dead, because the CFG has cycles.
+    fn liveOut(s: *SparseLiveness, l: *const Liveness, b: u32, sym: Sym) bool {
+        const graph = l.graph.?;
+        const scratch = l.p.a.vars.items[sym].call_scratch;
+        if (!l.exposed[sym] or (scratch and b < l.p.blocks.items.len and l.clobbersScratch(b))) return false;
+        s.stamp +%= 1;
+        if (s.stamp == 0) {
+            @memset(s.seen, 0);
+            s.stamp = 1;
+        }
+        var len: usize = 0;
+        for (graph.succ.of(b)) |next| s.add(&len, next, none);
+        var head: usize = 0;
+        while (head < len) : (head += 1) {
+            const u = s.queue[head].block;
+            const k = key(u, sym);
+            const cached = s.cacheSlot(k).*;
+            if (cached == k) continue;
+            if (cached != k + 1) {
+                const access = s.transfer(u, sym);
+                if (!access.reads and (scratch or !s.observes[u] or access.kills_before_observer)) {
+                    if (!access.kills and !(scratch and u < l.p.blocks.items.len and l.clobbersScratch(u)))
+                        for (graph.succ.of(u)) |next| s.add(&len, next, @intCast(head));
+                    continue;
+                }
+            }
+            var path: u32 = @intCast(head);
+            while (path != none) {
+                const entry = s.queue[path];
+                const pk = key(entry.block, sym);
+                s.cacheSlot(pk).* = pk + 1;
+                path = entry.parent;
+            }
+            return true;
+        }
+        for (s.queue[0..len]) |visit| {
+            const k = key(visit.block, sym);
+            s.cacheSlot(k).* = k;
+        }
+        return false;
+    }
+};
+
 const Liveness = struct {
     p: *Pass,
     id: []u32,
     exposed: []bool,
     graph: ?Graph = null,
     words: usize,
+    sparse: ?SparseLiveness = null,
+    block: u32 = undefined,
     entry: []u64 = &.{},
     scratch: []u64,
     call_scratch: []u64,
 
-    fn init(p: *Pass) !Liveness {
-        const id = try p.mem.alloc(u32, p.visible.len);
+    fn init(p: *Pass, mem: Allocator) !Liveness {
+        return initWithLimit(p, mem, 1 << 20);
+    }
+
+    fn initWithLimit(p: *Pass, mem: Allocator, dense_words: usize) !Liveness {
+        const id = try mem.alloc(u32, p.visible.len);
         var count: usize = 0;
         for (p.visible, id) |visible, *d| {
             d.* = if (visible) none else @intCast(count);
             if (!visible) count += 1;
         }
         const words = (count + 63) / 64;
-        var l: Liveness = .{ .p = p, .id = id, .words = words, .scratch = try p.mem.alloc(u64, words), .exposed = try filled(p.mem, bool, id.len, false), .call_scratch = try filled(p.mem, u64, words, 0) };
+        var l: Liveness = .{ .p = p, .id = id, .words = words, .scratch = try mem.alloc(u64, words), .exposed = try filled(mem, bool, id.len, false), .call_scratch = try filled(mem, u64, words, 0) };
         for (p.a.vars.items, id) |v, d| if (v.call_scratch and d != none) {
             set(l.call_scratch, d);
         };
-        const defined = try filled(p.mem, u32, id.len, none);
+        const defined = try filled(mem, u32, id.len, none);
         for (p.blocks.items, 0..) |b, k| {
             if (!b.reachable) continue;
             for (p.groups.items[b.lo..b.hi]) |g| {
@@ -1919,14 +2064,19 @@ const Liveness = struct {
         }
 
         const n = p.blocks.items.len + 2;
-        // Three bit matrices, up to 24 MiB. Above the limit the union of
-        // all upward-exposed reads is a safe live-out set for every block.
-        if (words == 0 or n > (1 << 20) / words) return l;
-        l.graph = try Graph.init(p);
-        l.entry = try filled(p.mem, u64, n * words, 0);
-        const gen = try filled(p.mem, u64, n * words, 0);
-        const kill = try filled(p.mem, u64, n * words, 0);
-        const reenter = try filled(p.mem, u64, words, 0);
+        if (words == 0) return l;
+        if (n > dense_words / words) {
+            if (p.options.scalable_liveness) {
+                l.graph = try Graph.init(p, mem);
+                l.sparse = try SparseLiveness.init(p, mem);
+            }
+            return l;
+        }
+        l.graph = try Graph.init(p, mem);
+        l.entry = try filled(mem, u64, n * words, 0);
+        const gen = try filled(mem, u64, n * words, 0);
+        const kill = try filled(mem, u64, n * words, 0);
+        const reenter = try filled(mem, u64, words, 0);
         for (p.a.vars.items, id, l.exposed) |v, d, used| if (used and d != none and !v.call_scratch) {
             set(reenter, d);
         };
@@ -1949,9 +2099,9 @@ const Liveness = struct {
                 }
             }
         }
-        const queued = try filled(p.mem, bool, n, true);
+        const queued = try filled(mem, bool, n, true);
         var work: std.ArrayList(u32) = .empty;
-        for (0..n) |i| try work.append(p.mem, @intCast(i));
+        for (0..n) |i| try work.append(mem, @intCast(i));
         while (work.pop()) |b| {
             queued[b] = false;
             l.liveOut(b);
@@ -1965,7 +2115,7 @@ const Liveness = struct {
             if (change) for (l.graph.?.pred.of(b)) |pred| {
                 if (!queued[pred]) {
                     queued[pred] = true;
-                    try work.append(p.mem, pred);
+                    try work.append(mem, pred);
                 }
             };
         }
@@ -1993,6 +2143,16 @@ const Liveness = struct {
         }
     }
 
+    fn selectBlock(l: *Liveness, b: u32) void {
+        l.block = b;
+        if (l.graph != null and l.sparse == null) l.liveOut(b);
+    }
+
+    fn isLive(l: *Liveness, v: Sym) bool {
+        if (l.sparse) |*sparse| return sparse.liveOut(l, l.block, v);
+        return if (l.graph != null) has(l.scratch, l.id[v]) else l.exposed[v];
+    }
+
     fn clobbersScratch(l: *const Liveness, b: usize) bool {
         const last = l.p.groups.items[l.p.blocks.items[b].hi - 1];
         return !last.deleted and last.ins.clobbers_call_scratch;
@@ -2016,7 +2176,7 @@ const Backwards = struct {
         if (!call_scratch and s.l.exposed[v] and s.observer != none and s.observer <= s.touched[v]) return true;
         if (s.touched[v] < s.end) return s.live[v];
         if (call_scratch and s.clobbers_scratch) return false;
-        return if (s.l.graph != null) Liveness.has(s.l.scratch, s.l.id[v]) else s.l.exposed[v];
+        return s.l.isLive(v);
     }
 
     fn touch(s: *Backwards, v: Sym, at: u32, read: bool) void {
@@ -2026,7 +2186,10 @@ const Backwards = struct {
     }
 
     fn run(p: *Pass) !void {
-        var s: Backwards = .{ .l = try Liveness.init(p), .touched = try filled(p.mem, u32, p.visible.len, none), .live = try p.mem.alloc(bool, p.visible.len), .pending = try filled(p.mem, u32, p.visible.len, none), .end = 0, .observer = none, .barrier_at = none };
+        var arena = std.heap.ArenaAllocator.init(p.a.gpa);
+        defer arena.deinit();
+        const mem = arena.allocator();
+        var s: Backwards = .{ .l = try Liveness.init(p, mem), .touched = try filled(mem, u32, p.visible.len, none), .live = try mem.alloc(bool, p.visible.len), .pending = try filled(mem, u32, p.visible.len, none), .end = 0, .observer = none, .barrier_at = none };
         if (p.exposed.len == 0) p.exposed = try p.program_mem.dupe(bool, s.l.exposed) else @memcpy(p.exposed, s.l.exposed[0..p.exposed.len]);
         // Descending block order makes a stale timestamp exceed the block end.
         var k = p.blocks.items.len;
@@ -2034,7 +2197,7 @@ const Backwards = struct {
             k -= 1;
             const b = p.blocks.items[k];
             if (!b.reachable) continue;
-            if (s.l.graph != null) s.l.liveOut(@intCast(k));
+            s.l.selectBlock(@intCast(k));
             s.end = b.hi;
             s.clobbers_scratch = s.l.clobbersScratch(k);
             s.barrier_at = b.hi;
@@ -2085,7 +2248,10 @@ const Backwards = struct {
 
 fn optimizeMergeBlocks(p: *Pass) !void {
     if (p.reflects_heap) return;
-    var live = try Liveness.init(p);
+    var arena = std.heap.ArenaAllocator.init(p.a.gpa);
+    defer arena.deinit();
+    const mem = arena.allocator();
+    var live = try Liveness.init(p, mem);
     const graph = live.graph orelse return;
     var writes: std.ArrayList(*Instr) = .empty;
     for (p.blocks.items, 0..) |block, index| {
@@ -2105,13 +2271,13 @@ fn optimizeMergeBlocks(p: *Pass) !void {
         if (p.visible[src] or !p.stable(src) or !p.stable(dst) or !p.typeEqual(src, dst)) continue;
         // The old temporary may still be used after the entry copy, locally
         // or through any successor. A new local definition ends that lifetime.
-        live.liveOut(b);
-        if (!deadMergeSource(p, block, first + 1, src, Liveness.has(live.scratch, live.id[src]))) continue;
+        live.selectBlock(b);
+        if (!deadMergeSource(p, block, first + 1, src, live.isLive(src))) continue;
         writes.clearRetainingCapacity();
         for (predecessors) |pred| {
             if (pred == b or pred >= p.blocks.items.len or graph.succ.of(pred).len != 1) break;
             const output = mergeProducer(p, p.blocks.items[pred], src, dst) orelse break;
-            try writes.append(p.mem, output);
+            try writes.append(mem, output);
         } else {
             for (writes.items) |output| output.arg = dst;
             copy.deleted = true;
@@ -2127,7 +2293,7 @@ fn maskIncomingWraps(p: *Pass, live: *Liveness, graph: Graph, b: u32, first: u32
     var aliases: [4]struct { source: Sym, at: u32 } = undefined;
     var count: usize = 0;
     var value: ?Sym = null;
-    live.liveOut(b);
+    live.selectBlock(b);
     while (count < aliases.len) {
         const g = p.groups.items[at];
         if (g.ins.op != .copy or g.count != 2) break;
@@ -2173,9 +2339,9 @@ fn maskIncomingWraps(p: *Pass, live: *Liveness, graph: Graph, b: u32, first: u32
         if (left.ins.op != .extern_ or !p.infos[left.ins.arg].shift64_left or p.effect(left.*) != .pure) continue;
         const l = p.operands(left.*);
         if (l[2].arg != r[0].arg or p.constI32(l[1].arg) != 32) continue;
-        live.liveOut(pred);
-        if (p.visible[r[2].arg] or Liveness.has(live.scratch, live.id[r[2].arg])) continue;
-        if (l[2].arg != r[2].arg and (p.visible[l[2].arg] or Liveness.has(live.scratch, live.id[l[2].arg]))) continue;
+        live.selectBlock(pred);
+        if (p.visible[r[2].arg] or live.isLive(r[2].arg)) continue;
+        if (l[2].arg != r[2].arg and (p.visible[l[2].arg] or live.isLive(l[2].arg))) continue;
         l[1].arg = try p.mask64(args[1 - from].arg);
         left.ins.arg = p.and64;
         right.deleted = true;
@@ -2192,8 +2358,8 @@ fn previousLive(p: *const Pass, lo: u32, cursor: *u32) ?*Group {
     return null;
 }
 
-fn deadOnExit(live: *const Liveness, block: Block, start: u32, s: Sym) bool {
-    return !live.p.visible[s] and deadMergeSource(live.p, block, start, s, Liveness.has(live.scratch, live.id[s]));
+fn deadOnExit(live: *Liveness, block: Block, start: u32, s: Sym) bool {
+    return !live.p.visible[s] and deadMergeSource(live.p, block, start, s, live.isLive(s));
 }
 
 fn deadMergeSource(p: *const Pass, block: Block, start: u32, src: Sym, live_out: bool) bool {
@@ -2265,7 +2431,7 @@ fn invertBranch(p: *Pass, b: u32, at: u32, cond: Sym) !void {
 // prefix on entry and skips it on every back edge.
 fn hoistLoopPrefixes(p: *Pass) !void {
     if (p.reflects_heap) return;
-    const graph = try Graph.init(p);
+    const graph = try Graph.init(p, p.mem);
     const writes = try filled(p.mem, u16, p.visible.len, 0);
     for (p.blocks.items, 0..) |*header, h| {
         if (h == 0 or !header.reachable) continue;
@@ -4125,4 +4291,138 @@ test "faulting stores retain element zero when a later event can read the stagin
     try a.optimize();
     try testing.expectEqual(2, calls(&a, copy_bytes));
     try executeProbe(&a, "__st_i32", 0, 4, true);
+}
+
+fn testPass(a: *Asm, mem: Allocator) !Pass {
+    const visible = try mem.alloc(bool, a.vars.items.len);
+    for (a.vars.items, visible) |v, *flag| flag.* = !private(v);
+    const infos = try mem.alloc(Info, a.externs.items.len);
+    for (a.externs.items, infos) |sig, *info| info.* = Info.init(sig);
+    var p: Pass = .{
+        .a = a,
+        .options = .{},
+        .mem = mem,
+        .program_mem = mem,
+        .label_block = try mem.alloc(u32, a.labels.items.len),
+        .infos = infos,
+        .visible = visible,
+        .unstable = try filled(mem, bool, visible.len, false),
+    };
+    try testing.expect(try p.parse());
+    try p.reach();
+    return p;
+}
+
+test "sparse and dense liveness agree across loops, calls and host re-entry" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const mem = arena.allocator();
+    var a: Asm = .init(mem);
+    const cond = try slot(&a, "cond", "SystemBoolean");
+    const x = try slot(&a, "__f_L0__", i32_type);
+    const y = try slot(&a, "__f_L1__", i32_type);
+    const scratch = try a.declare(.{ .name = "__tmp", .type_name = i32_type, .call_scratch = true });
+    const one = try integer(&a, "one", 1);
+    const result = try slot(&a, "result", i32_type);
+    const other = try a.newLabel();
+    const join = try a.newLabel();
+    const loop = try a.newLabel();
+    const callee = try a.newLabel();
+    const resume_label = try a.newLabel();
+    const ra = try a.declare(.{ .name = "ra", .type_name = "SystemUInt32", .init = .{ .address = resume_label } });
+    try a.exportHere("Go");
+    try a.jumpIfFalse(cond, other);
+    try a.copy(one, x);
+    try a.jump(join);
+    a.bind(other);
+    try a.copy(one, y);
+    a.bind(join);
+    try a.jumpIfFalse(cond, loop);
+    try a.copy(one, scratch);
+    try a.functionJump(.jump, callee);
+    a.bind(resume_label);
+    try a.copy(scratch, result);
+    try a.jump(none);
+    a.bind(callee);
+    try a.call(add_i32, &.{ x, y, result });
+    try a.functionJump(.jump_indirect, ra);
+    a.bind(loop);
+    try a.copy(one, y);
+    const msg = try a.declare(.{ .name = "msg", .type_name = "SystemString", .init = .{ .string = "observe" } });
+    try a.call("UnityEngineDebug.__Log__SystemObject__SystemVoid", &.{msg});
+    try a.copy(one, x);
+    try a.jumpIfFalse(cond, loop);
+    try a.copy(y, result);
+    try a.jump(none);
+
+    var p = try testPass(&a, mem);
+    var dense = try Liveness.initWithLimit(&p, mem, 1 << 20);
+    var sparse = try Liveness.initWithLimit(&p, mem, 0);
+    try testing.expect(sparse.sparse != null);
+    for (0..p.blocks.items.len + 2) |b| {
+        dense.selectBlock(@intCast(b));
+        sparse.selectBlock(@intCast(b));
+        for (p.visible, 0..) |visible, v| {
+            if (!visible) try testing.expectEqual(dense.isLive(@intCast(v)), sparse.isLive(@intCast(v)));
+        }
+    }
+}
+
+test "sparse liveness keeps dead-write removal and merge copies above the dense limit" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const mem = arena.allocator();
+    var a: Asm = .init(mem);
+    const cond = try slot(&a, "cond", "SystemBoolean");
+    const src = try integer(&a, "src", 42);
+    const dst = try slot(&a, "dst", i32_type);
+    const unused = try slot(&a, "__f_L0__", i32_type);
+    const tmp = try slot(&a, "__f_T0__", i32_type);
+    for (0..1024) |i| _ = try slot(&a, try std.fmt.allocPrint(mem, "__g_T{d}__", .{i}), i32_type);
+    const alternative = try a.newLabel();
+    const join = try a.newLabel();
+    try a.exportHere("Go");
+    try a.jumpIfFalse(cond, alternative);
+    try a.copy(src, unused);
+    try a.copy(src, tmp);
+    try a.jump(join);
+    a.bind(alternative);
+    try a.copy(src, tmp);
+    a.bind(join);
+    try a.copy(tmp, dst);
+    try a.copy(src, unused);
+    for (0..100_000) |_| {
+        const next = try a.newLabel();
+        try a.jumpIfFalse(cond, next);
+        a.bind(next);
+    }
+    try a.jump(none);
+    // The second definition reaches this event. The first is overwritten
+    // on every path before the event can read it.
+    try a.exportHere("Observe");
+    try a.copy(unused, dst);
+    try a.jump(none);
+    var p = try testPass(&a, mem);
+    const budget = try testing.allocator.alloc(u8, 32 * 1024 * 1024);
+    defer testing.allocator.free(budget);
+    var fixed = std.heap.FixedBufferAllocator.init(budget);
+    const live = try Liveness.init(&p, fixed.allocator());
+    try testing.expect(live.sparse != null);
+    try optimizeMergeBlocks(&p);
+    var merge_removed = false;
+    for (p.groups.items) |g| {
+        if (g.ins.op == .copy and p.operands(g)[0].arg == tmp) merge_removed = g.deleted;
+    }
+    try testing.expect(merge_removed);
+    try Backwards.run(&p);
+    var writes: usize = 0;
+    for (p.groups.items) |g| {
+        if (g.ins.op == .copy and p.operands(g)[1].arg == unused) {
+            try testing.expectEqual(writes == 0, g.deleted);
+            writes += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 2), writes);
+    try emit(&p);
+    try execute(&a, "dst", 42);
 }
