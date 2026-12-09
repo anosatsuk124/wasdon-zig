@@ -98,6 +98,10 @@ inputs across host calls. `--without shared_temps` uses private pools.
 
 ### Return modes
 
+Cooperative modules use `indirect` for every function. Calls that can
+suspend save live frames in the current thread's stack slice. The following
+table gives mode selection for single-thread modules. [Cooperative frames](spec_multithreading.md#continuations-and-frames)
+
 | Mode | When | Callee returns with | Caller sets up |
 |---|---|---|---|
 | `halt` | only Udon events call the function | `JUMP, 0xFFFFFFFC` | nothing |

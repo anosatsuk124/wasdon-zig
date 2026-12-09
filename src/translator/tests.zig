@@ -23,19 +23,19 @@ const Value = udon.vm.Value;
 //  Harness
 // ----------------------------------------------------------------------
 
-const Program = struct {
+pub const Program = struct {
     arena: std.heap.ArenaAllocator,
     text: []const u8,
     prog: *udon.program.Program,
     vm: *Vm,
 
-    fn deinit(self: *Program) void {
+    pub fn deinit(self: *Program) void {
         self.vm.deinit();
         self.prog.deinit();
         self.arena.deinit();
     }
 
-    fn global(self: *Program, name: []const u8) Value {
+    pub fn global(self: *Program, name: []const u8) Value {
         return self.vm.getVar(name) orelse std.debug.panic("no Udon variable {s}", .{name});
     }
 };
@@ -50,7 +50,7 @@ fn unrolled(depth: u32) wasm.UdonMeta {
 }
 
 /// Translate, check and load a module. Any checker finding fails the test.
-fn load(mod: wasm.Module, meta: ?wasm.UdonMeta) !Program {
+pub fn load(mod: wasm.Module, meta: ?wasm.UdonMeta) !Program {
     return loadWith(mod, meta, .{});
 }
 
@@ -4030,8 +4030,12 @@ fn atomic(op: u32) I {
     return .{ .atomic = .{ .op = op, .memarg = .{ .@"align" = 0, .offset = 0 } } };
 }
 
-fn word(p: *Program, address: usize) u32 {
+pub fn word(p: *Program, address: usize) u32 {
     return std.mem.readInt(u32, p.global("__G__memory").array.bytes[address..][0..4], .little);
+}
+
+test {
+    _ = @import("threads_tests.zig");
 }
 
 test "atomics on one thread: loads, stores, read-modify-write, compare-exchange, wait and notify" {

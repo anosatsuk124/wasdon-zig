@@ -47,6 +47,7 @@ pub const UnknownPolicy = enum { ignore, warn, error_ };
 /// that may re-enter them. `disabled`: the producer asserts no function is
 /// ever re-entered, and no frames are saved.
 pub const RecursionMode = enum { disabled, stack };
+pub const ThreadMode = enum { single, cooperative };
 
 pub const Source = struct {
     kind: SourceKind,
@@ -99,6 +100,9 @@ pub const MemoryOptions = struct {
 };
 
 pub const Options = struct {
+    threads: ?ThreadMode = null,
+    max_threads: u32 = 8,
+    thread_quantum: u32 = 64,
     strict: bool = false,
     unknown_field_policy: ?UnknownPolicy = null,
     unknown_function_policy: ?UnknownPolicy = null,
@@ -231,6 +235,11 @@ fn parseImport(pattern: []const u8, o: Obj) ParseError!ImportBinding {
 
 fn parseOptions(o: Obj) ParseError!Options {
     var out: Options = .{};
+    out.threads = try o.tag(ThreadMode, "threads", error.MalformedMeta);
+    out.max_threads = try o.get(u32, "maxThreads") orelse out.max_threads;
+    out.thread_quantum = try o.get(u32, "threadQuantum") orelse out.thread_quantum;
+    if (out.max_threads < 1 or out.max_threads > 64 or out.thread_quantum < 1 or out.thread_quantum > std.math.maxInt(i32))
+        return error.MalformedMeta;
     out.strict = try o.get(bool, "strict") orelse false;
     out.unknown_field_policy = try o.tag(UnknownPolicy, "unknownFieldPolicy", error.InvalidUnknownPolicy);
     out.unknown_function_policy = try o.tag(UnknownPolicy, "unknownFunctionPolicy", error.InvalidUnknownPolicy);

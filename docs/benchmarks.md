@@ -1792,6 +1792,21 @@ Both measurements used the same 29,966,656-byte kernel and boot scenario.
 | Executed instructions | 202,167,014 | 202,224,760 |
 | Executed externs | 40,407,245 | 40,418,952 |
 
+## Cooperative scheduling
+
+All 13 default examples and all 14 standard benchmarks produced the same
+Udon code and assembly sizes, heap sizes, static instruction counts and
+per-event execution counts as the Memory64 revision (`f587c3d`). The atomic
+store/load fixture in `src/translator/threads_tests.zig` measures the cost
+of requesting a scheduler even for a single participant. It stores 7 at
+address 0 and copies it to address 4 using an atomic load. Counts include
+initialization and the first `run` event.
+
+| Mode | Heap slots | Code bytes | Executed instructions | Executed externs |
+|---|---:|---:|---:|---:|
+| Default single-thread rewrite | 15 | 228 | 28 | 5 |
+| Cooperative, one slot and quantum 1 | 88 | 3,200 | 446 | 78 |
+
 ## How the numbers are produced
 
 ```sh

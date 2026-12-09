@@ -225,8 +225,12 @@ each program, beyond the stock asset's 512 slots.
       and modern `try_table` / `exnref` / `throw_ref`. [Exception handling](docs/spec_exceptions.md)
 - [x] All load/store widths and alignments, memory growth, bulk copy/fill and passive data segments.
       Memory64 supports 64-bit addresses up to the Udon array limit of 32767 pages.
-      Table64 supports 64-bit indices for table operations and indirect calls. Shared memory and atomics run on one thread.
+      Table64 supports 64-bit indices for table operations and indirect calls.
       [Linear memory](docs/spec_linear_memory.md)
+- [x] Cooperative WASI threads on a single Udon VM. Workers share linear memory, have private
+      globals and call stacks, and synchronize with atomic waits and notifications. A spawn import
+      activates the scheduler. Modules using only atomics keep the single-thread fast path.
+      [Thread ABI and configuration](docs/spec_multithreading.md)
 - [x] Host imports with string marshalling, opaque object handles and `ref`/`out` cells. Metadata
       binds events, Inspector fields, synced state and options.
       [Host imports](docs/spec_host_import_conversion.md) ·
@@ -235,7 +239,7 @@ each program, beyond the stock asset's 512 slots.
       redirected to Unity's console. [WASI calls and limits](docs/spec_wasi_preview_1.md)
 - [x] Assembly checker, VM emulator, Unity editor integration and ready-made example assets.
       [VM behaviour](docs/udon_vm.md) · [Unity examples](unity/Wasdon/README.md#examples)
-- [ ] Relaxed SIMD and multiple threads.
+- [ ] Relaxed SIMD.
       [Target features](docs/producer_guide.md#1-target-features)
 
 </details>
