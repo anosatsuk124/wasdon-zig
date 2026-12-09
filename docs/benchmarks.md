@@ -1238,10 +1238,10 @@ above controls for input differences.
 
 </details>
 
-## Wave 5C integer domains, dataflow and recursive calls
+## Integer domain selection, relational dataflow and recursive frame coalescing
 
 Across 35 workloads, the geometric mean reduction factor for executed EXTERNs
-is 1.0227× from Wave 4 and 1.1025× from v0.3.2. For weighted emulator cost
+is 1.0227× from the earlier combined passes at `f83f850` and 1.1025× from v0.3.2. For weighted emulator cost
 the factors are 1.0206× and 1.0960×, respectively. Each workload has equal
 weight. Both metrics held steady or fell on every workload in both comparisons.
 
@@ -1259,7 +1259,7 @@ and off, including the binary-tree and Fibonacci, Takeuchi and Ackermann
 workloads. The latter also use recursion unrolling and tail-call conversion.
 
 The previous signed/unsigned boundary choice contributed to both regressions.
-On Wave 4, disabling unsigned locals reduced grid's weighted cost from
+On `f83f850`, disabling unsigned locals reduced grid's weighted cost from
 1,326,166 to 1,326,051 and WASI hello's from 114,257 to 113,510. Disabling
 loop-invariant hoisting alone gave 1,326,086 and 114,207. The current
 translator prices conversions across private calls and tracks their shared
@@ -1267,12 +1267,12 @@ argument bounds. Loaded values with independent lifetimes can use different
 representations even when a compiler reused the same Wasm local.
 
 Counts below use the same Zig 0.16.0 and Rust 1.94.0 guests and event sequences
-as the Waves 1–4 comparison. The two original snapshots cover the 27 default
+as the [earlier combined benchmark](#combined-wasm-lowering-and-assembly-optimizations). The two original snapshots cover the 27 default
 workloads. Their matched extended snapshots supply the eight Rust and Rhai
 workloads. Standard kernels count `Run`. The examples include their full
 fixture scenarios.
 
-| Workload | v0.3.2 EXTERNs | Wave 4 EXTERNs | Wave 5C EXTERNs | v0.3.2 cost | Wave 4 cost | Wave 5C cost |
+| Workload | v0.3.2 EXTERNs | `f83f850` EXTERNs | Optimized EXTERNs | v0.3.2 cost | `f83f850` cost | Optimized cost |
 |---|---:|---:|---:|---:|---:|---:|
 | `wasm-bench` | 7,669 | 7,305 | 7,078 | 98,939 | 93,234 | 89,949 |
 | `udon-orbit` | 1,926 | 1,926 | 1,926 | 22,536 | 22,535 | 22,535 |
@@ -1310,7 +1310,7 @@ fixture scenarios.
 | `bench-lz-codec` | 178,381 | 177,765 | 164,930 | 2,126,281 | 2,112,265 | 1,981,212 |
 | `bench-kmp-search` | 140,200 | 107,356 | 107,356 | 1,527,580 | 1,248,412 | 1,248,412 |
 
-## Combined Waves 1–4
+## Combined Wasm, lowering and assembly optimizations
 
 Across all 35 workloads, the geometric mean reduction factor for weighted
 emulator cost was 1.0739×. CRC32 had the largest reduction
@@ -1391,7 +1391,7 @@ Each cell below gives the baseline and integrated counts.
 
 The two stored snapshots cover 27 workloads. Counts are summed across those workloads. Each ratio is the geometric mean of the per-workload earlier count divided by the new count. A ratio above one means the metric decreased.
 
-| Metric | v0.3.2 | After Wave 4 | After Wave 5A | v0.3.2 / 5A | Wave 4 / 5A |
+| Metric | v0.3.2 | Earlier combined passes | Value and range passes | v0.3.2 / value and range passes | Earlier combined / value and range passes |
 |---|---:|---:|---:|---:|---:|
 | Executed instructions | 32,326,487 | 30,412,192 | 30,286,711 | 1.1063× | 1.0051× |
 | Executed EXTERNs | 6,952,325 | 6,532,458 | 6,498,135 | 1.0988× | 1.0022× |
@@ -1399,9 +1399,9 @@ The two stored snapshots cover 27 workloads. Counts are summed across those work
 | Code bytes | 875,324 | 883,704 | 876,072 | 0.8895× | 1.0070× |
 | Heap slots | 9,644 | 7,739 | 7,686 | 1.1131× | 1.0010× |
 
-The extended comparison uses the same 35 guest inputs as the integrated Wave 4 table, including the original 1,162,332-byte Rhai binary. With seven alternating ReleaseFast CLI measurements per revision after a warm-up, median Rhai translation and rendering to `/dev/null` took **0.569 s at `f83f850` and 0.679 s with Wave 5A**. Both processes loaded the same node catalog and ran on the same performance core.
+The extended comparison uses the same 35 guest inputs as the earlier combined benchmark, including the original 1,162,332-byte Rhai binary. With seven alternating ReleaseFast CLI measurements per revision after a warm-up, median Rhai translation and rendering to `/dev/null` took **0.569 s at `f83f850` and 0.679 s with value numbering and memory range analysis**. Both processes loaded the same node catalog and ran on the same performance core.
 
-| Rhai, identical guest | v0.3.2 | After Wave 4 | After Wave 5A |
+| Rhai, identical guest | v0.3.2 | Earlier combined passes | Value and range passes |
 |---|---:|---:|---:|
 | Executed instructions | 651,958,367 | 620,074,722 | 613,315,828 |
 | Executed EXTERNs | 118,927,412 | 112,612,797 | 111,629,771 |
@@ -1415,7 +1415,7 @@ The clean Zig 0.16.0 and Rust 1.94.0 build produced a 1,162,357-byte Rhai guest 
 
 Ragdoll saves 32,720 executed EXTERNs and stencil saves 1,232. N-body has the same dynamic counts and uses three additional heap slots. Weighted cost falls or holds steady on all 35 matched workloads.
 
-Changes below are Wave 5A minus Wave 4 on the matched inputs. Negative values indicate reductions. Standard kernels count the `Run` event.
+Each change below subtracts the count at `f83f850` from the count after value numbering and memory range analysis on the same input. Negative values indicate reductions. Standard kernels count the `Run` event.
 
 | Workload | Executed instructions Δ | Executed EXTERNs Δ | Weighted cost Δ | Code bytes Δ | Heap slots Δ |
 |---|---:|---:|---:|---:|---:|
@@ -1455,13 +1455,13 @@ Changes below are Wave 5A minus Wave 4 on the matched inputs. Negative values in
 | `bench-lz-codec` | 0 | 0 | 0 | -8 | +1 |
 | `bench-kmp-search` | -15 | 0 | -20 | -48 | 0 |
 
-## Wave 6A post-lowering optimization
+## Typed store coalescing and conversion simplification
 
-The comparison runs the same 35 guest fixtures through the optimizer at
-`a3b8308` and Wave 6A. The 14 standard kernels count the `Run` event.
+The comparison runs the same 35 guest fixtures through the optimizer before
+(`a3b8308`) and after (`41ef1ff`) typed store coalescing and conversion simplification. The 14 standard kernels count the `Run` event.
 The remaining workloads count their fixture's full event scenario.
 
-| Metric | 14 kernels, base | 14 kernels, Wave 6A | All 35, base | All 35, Wave 6A |
+| Metric | 14 kernels, base | 14 kernels, store and conversion passes | All 35, base | All 35, store and conversion passes |
 |---|---:|---:|---:|---:|
 | Executed instructions | 5,688,127 | 5,663,173 | 646,423,261 | 646,253,192 |
 | Executed EXTERNs | 1,225,776 | 1,222,016 | 118,622,364 | 118,607,804 |
@@ -1469,7 +1469,7 @@ The remaining workloads count their fixture's full event scenario.
 | Code bytes | 243,156 | 242,308 | 11,514,936 | 11,509,356 |
 | Heap slots | 2,350 | 2,348 | 59,691 | 59,647 |
 
-Selected changes below are Wave 6A minus the base. Weighted cost fell or held
+Selected changes below subtract the base measurement from the result with both passes. Weighted cost fell or held
 steady on all 35 workloads. The historical standard-suite baseline gives a
 geometric mean weighted-cost ratio of 1.1612× across 14 kernels. The historical
 all-suite baseline gives 1.0974× across the 27 workloads it contains.
@@ -1494,7 +1494,7 @@ four and eight bytes lower. For `i = −2763` those addresses are 4, 0, and
 first is insufficient until the compiler can exclude that index.
 
 The all-suite table uses a 1,162,341-byte Rhai guest. For comparison with the
-pinned 1,162,332-byte guest in the Wave 5A table, the checker reported zero
+pinned 1,162,332-byte guest in the value numbering and memory range analysis table, the checker reported zero
 findings and the VM executed 613,235,466 instructions and 111,629,749 EXTERNs.
 ReleaseFast translation and rendering of that pinned guest to `/dev/null`
 took a median **0.629 s** across seven runs after one warm-up on CPU 0 of an
@@ -1503,25 +1503,25 @@ CPU 2 during concurrent builds had a median of 1.540 s.
 
 ## Shadow-stack slots, loop expansion and recursive call sites
 
-Wave 5B adds scalar replacement for fixed shadow-stack slots, derived pointers for
+Revision `cb45426` adds scalar replacement for fixed shadow-stack slots, derived pointers for
 ordered and multi-exit loops, counter substitution across unrolled copies, and
 one level of self-recursion inlining. The reference builds use Zig 0.16.0,
 Rust 1.94.0 and the portable Int64 contract. The table divides the reference
-count by the Wave 5B count and weights each workload equally.
+count by the count at `cb45426` and weights each workload equally.
 
 | Reference | Workloads | Instructions | EXTERNs | Weighted cost | Code bytes | Heap slots |
 |---|---:|---:|---:|---:|---:|---:|
 | v0.3.2 | 27 | 1.1222× | 1.1194× | 1.1115× | 0.8414× | 1.0749× |
-| Wave 4 | 27 | 1.0196× | 1.0211× | 1.0189× | 0.9526× | 0.9666× |
+| `f83f850` | 27 | 1.0196× | 1.0211× | 1.0189× | 0.9526× | 0.9666× |
 | v0.3.2 extended | 35 | 1.1019× | 1.0971× | 1.0917× | 0.8711× | 1.1036× |
-| Wave 4 extended | 35 | 1.0174× | 1.0177× | 1.0166× | 0.9500× | 0.9677× |
+| `f83f850` extended | 35 | 1.0174× | 1.0177× | 1.0166× | 0.9500× | 0.9677× |
 
 The 35 rows use the archived Wasm guests and the UdonSharp assembly control.
-Running the Wave 4 translator at `f83f850` reproduced all 35 snapshot rows exactly.
-Against Wave 4, the geometric mean code size grew 5.3% and heap slots grew 3.3%.
-Instructions and EXTERNs below count the same events as [Combined Waves 1–4](#combined-waves-14).
+Running the translator at `f83f850` reproduced all 35 snapshot rows exactly.
+Against `f83f850`, the geometric mean code size grew 5.3% and heap slots grew 3.3%.
+Instructions and EXTERNs below count the same events as [Combined Wasm, lowering and assembly optimizations](#combined-wasm-lowering-and-assembly-optimizations).
 
-| Workload | v0.3.2 EXTERNs | Wave 4 EXTERNs | Wave 5B EXTERNs | Wave 4 → 5B instructions | Wave 4 → 5B weighted cost |
+| Workload | v0.3.2 EXTERNs | `f83f850` EXTERNs | `cb45426` EXTERNs | `f83f850` → `cb45426` instructions | `f83f850` → `cb45426` weighted cost |
 |---|---:|---:|---:|---:|---:|
 | `wasm-bench` | 7,669 | 7,305 | 7,307 | 38,491 → 38,442 | 93,234 → 93,201 |
 | `udon-orbit` | 1,926 | 1,926 | 1,926 | 8,122 → 8,122 | 22,535 → 22,535 |
@@ -1562,7 +1562,7 @@ Instructions and EXTERNs below count the same events as [Combined Waves 1–4](#
 The freshly compiled Rhai guest ran 620,078,416 instructions and 112,613,887 EXTERNs
 for a weighted cost of 1,543,417,194. Its Wasm code contains different hash constants.
 The archived Rhai guest used 10,034,588 code bytes and 47,677 heap slots
-after translation, up from 9,990,448 bytes and 47,577 slots at Wave 4.
+after translation, up from 9,990,448 bytes and 47,577 slots at `f83f850`.
 
 The SROA toggle gave identical executed counts on all 35 freshly built
 workloads. A 16-iteration read/increment/write loop over one i32 frame
@@ -1578,14 +1578,15 @@ EXTERNs fell from 38,000 to 34,520 and indirect jumps from
 
 ## Four-copy loop endpoints and disjoint memory windows
 
-The Wave 6B and Wave 5B (`cb45426`) measurements use the same archived
-Wasm guests and UdonSharp control. Across all 35 workloads, the geometric mean
+The comparison adds loop endpoint and memory window optimizations (`e74709c`)
+to the shadow-stack and loop expansion passes (`cb45426`). Both revisions use
+the same archived Wasm guests and UdonSharp control. Across all 35 workloads, the geometric mean
 speedups were 1.0070× for executed instructions, 1.0038× for EXTERNs and
 1.0056× for weighted cost. Geometric mean code size and heap use increased
 by 1.2% and 1.3%, respectively. Counts below use the same events as the
-Wave 5B table.
+shadow-stack and loop expansion table.
 
-| Workload | Wave 4 instructions | Wave 5B instructions | Wave 6B instructions | Wave 5B EXTERNs | Wave 6B EXTERNs |
+| Workload | `f83f850` instructions | `cb45426` instructions | `e74709c` instructions | `cb45426` EXTERNs | `e74709c` EXTERNs |
 |---|---:|---:|---:|---:|---:|
 | `bench-poly-stencil` | 308,844 | 308,844 | 275,404 | 70,962 | 65,154 |
 | `bench-poly-matmul` | 235,071 | 222,770 | 220,210 | 53,585 | 53,329 |
@@ -1608,25 +1609,25 @@ The CoreMark list regression came from grouping a loop with an outward
 exit and repeatedly testing its remaining distance. The new group backedge
 uses one integer comparison. The binary-tree regression came from peeling
 a recursive body that reads several node fields. Charging for those loads
-restores the Wave 4 instruction and EXTERN counts. In both Rust benchmarks,
+restores the instruction and EXTERN counts at `f83f850`. In both Rust benchmarks,
 two derived pointers each saved one addition and introduced one update.
 The allocator also traverses unknown-length chains in which each load
 supplies the next address. Keeping these traversals scalar brings its
-instruction and EXTERN counts below Wave 4. The Rust `wasm-bench-rs`
-scenario saves 487 instructions relative to Wave 5B and uses 37 more
+instruction and EXTERN counts below those at `f83f850`. The Rust `wasm-bench-rs`
+scenario saves 487 instructions relative to `cb45426` and uses 37 more
 EXTERNs. The only matched workload with a higher instruction count is
 the Zig `wasm-bench` scenario, up eight instructions and two EXTERNs.
 
 Dijkstra's 3,104-byte shadow-stack frame has six fixed access shapes and
 ten other frame references, including a call that receives the frame
-address. Wave 5B left at least one frame reference unclassified in all
+address. The analysis at `cb45426` left at least one frame reference unclassified in all
 nine recognized Rust allocator frames, 46 of 47 WASI frames, and 2,174 of
 2,178 Rhai frames. Bounded subscript analysis lets a scalar slot survive a
 disjoint indexed store. The SROA toggle gave the same executed counts on
 Dijkstra, `wasm-bench-alloc-rs`, `bench-wasi-rs` and the archived Rhai
 guest. On Rhai, enabling SROA added 356 code bytes and seven heap slots.
 
-## Combined Waves 1–6
+## Combined optimization suite
 
 Weighted Udon VM cost fell on all 34 translated workloads. The UdonSharp control
 gave identical counts. Relative to the v0.3.2 translator, weighted cost fell
