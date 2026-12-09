@@ -209,8 +209,8 @@ Two ways to deliver it:
    `__udon_meta_ptr` and `__udon_meta_len`, each either an exported `i32`
    global with a constant initializer or an exported nullary function whose
    whole body is one `i32.const` (or one `global.get` of such a global). The
-   byte range must lie inside one data segment. This is what macros should
-   produce; check with `wasdon inspect program.wasm`.
+   byte range must lie inside one active data segment. Memory64 also accepts
+   `i64` constants for these locators. This is what macros should produce; check with `wasdon inspect program.wasm`.
 
 ## 9. What WebAssembly is accepted
 
@@ -220,12 +220,10 @@ mutable globals, multi-value functions and blocks, `call_indirect`,
 `return_call`, `return_call_indirect`, `br_table`, the start function, and WASI
 preview 1 imports (linked: stdout/stderr lines go to the Unity log, clocks
 work, files and sockets answer "not available"). Atomics are rewritten for
-the one thread there is.
+the one thread there is. Memory64 pointers and table64 indices use `i64`.
+Linear memory is capped at 32767 pages on Udon.
 
-**Rejected**: reference types beyond the
-`call_indirect` table encoding (no `externref`, `table.get/set`, GC types),
-SIMD, exception handling (incl. `setjmp`/`longjmp` built on
-it), memory64. Toolchains that default to these need flags to turn them
+**Rejected**: GC types, relaxed SIMD and multiple threads. Toolchains that default to these need flags to turn them
 off (languages.md). Languages that only target WasmGC (Kotlin/Wasm, Dart,
 wasm_of_ocaml) cannot be used.
 

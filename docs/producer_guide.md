@@ -22,6 +22,7 @@ The translator accepts WebAssembly Core 1 (MVP) plus:
 | tail calls | `return_call` and `return_call_indirect` reuse the caller's continuation, including across mutual recursion. |
 | fixed-width SIMD (`simd128`) | All 236 operations on 128-bit vectors, including unaligned lane memory accesses |
 | exception handling | legacy `try` / `catch` / `delegate` and modern `try_table`, including saved exception references |
+| memory64 and table64 | `i64` memory addresses and table indices |
 
 Passive data segments support `memory.init` and `data.drop`. Reference types
 support `funcref`, `externref`, typed `select`, multiple tables and all table
@@ -47,7 +48,7 @@ Exception tags may be defined, imported or exported. Both handler formats can
 catch a throw from a direct or indirect callee. An exception escaping an event
 faults the behaviour. [Exception handling](spec_exceptions.md)
 
-Relaxed SIMD and memory64 remain outside the supported feature set.
+Relaxed SIMD remains outside the supported feature set.
 `wasdon_zig inspect` lists what a given module uses.
 
 | Toolchain | Setup |
@@ -181,8 +182,9 @@ extern "env" fn @"udon.set_score"(v: i32) void;      //               setter
 The translator finds the JSON through two exports: `__udon_meta_ptr`
 (address) and `__udon_meta_len` (byte length). Each must be an exported
 constant global, or an exported nullary function whose body is exactly one
-`i32.const` or one `global.get` of such a global. The translator never
-executes WASM.
+integer constant or one `global.get` of such a global. Use `i32.const`
+for memory32. Memory64 accepts `i64.const` pointers and either width
+for a byte length. The JSON must fit in one active data segment.
 
 ```zig
 const udon_meta_json = \\{ "version": 1, ... };
@@ -251,6 +253,12 @@ actually recurse can set `"options": { "recursion": "disabled" }`.
 
 - Linear memory is one .NET `byte[]`; loads are 1–2 externs, stores 2, at
   any alignment (`docs/spec_linear_memory.md`).
+- Memory64 uses `i64` addresses, page counts and growth deltas. A single
+  Udon array holds at most 32767 pages (2 GiB minus 64 KiB). Growth
+  beyond this limit returns `-1i64`; out-of-range accesses trap.
+- For memory64, give active data segments `i64` offsets. For table64,
+  use `i64` offsets for active element segments and `i64` indices for
+  table operations, indirect calls and indirect tail calls. The memory and table widths are independent.
 - The initial size is the module's declared minimum. Zig reserves 1 MiB of
   stack by default (17 pages); lower it if you instantiate many behaviours.
 - `memory.grow` reallocates and copies; grow rarely and in large steps.

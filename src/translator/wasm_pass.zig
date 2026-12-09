@@ -164,6 +164,7 @@ pub const Mem = struct {
         @setEvalBranchQuota(10000);
         return switch (op) {
             inline else => |arg, tag| if (comptime @TypeOf(arg) == wasm.instruction.MemArg) blk: {
+                if (arg.atomic) return null;
                 const name = @tagName(tag);
                 const ty = comptime std.meta.stringToEnum(wasm.types.ValType, name[0..3]).?;
                 const store = comptime std.mem.startsWith(u8, name[4..], "store");
@@ -171,7 +172,7 @@ pub const Mem = struct {
                 const width: u32 = if (suffix.len == 0)
                     (if (ty == .i64 or ty == .f64) 8 else 4)
                 else if (comptime std.mem.startsWith(u8, suffix, "8")) 1 else if (comptime std.mem.startsWith(u8, suffix, "16")) 2 else if (comptime std.mem.startsWith(u8, suffix, "32")) 4 else @compileError("unclassified scalar memory width");
-                break :blk .{ .ty = ty, .width = width, .offset = arg.offset, .store = store, .full = suffix.len == 0 };
+                break :blk .{ .ty = ty, .width = width, .offset = std.math.cast(u32, arg.offset) orelse return null, .store = store, .full = suffix.len == 0 };
             } else null,
         };
     }

@@ -70,12 +70,14 @@ and operators (`op_*`) are always static.
 | `SystemBoolean` | `i32` | the `Boolean` if the value is a comparison result, else `Convert.ToBoolean(Int32)` |
 | `SystemByte`, `SystemSByte`, `SystemInt16`, `SystemUInt16`, `SystemChar` | `i32` | `Convert.To<T>(Int32)` (range-checked) |
 | `SystemUInt32`, `SystemUInt64` | `i32`, `i64` | bit reinterpretation (`BitConverter.GetBytes` + `ToUInt32/64`) |
-| `SystemString` | `i32, i32` (pointer, length) | `Encoding.UTF8.GetString(memory, ptr, len)` |
+| `SystemString` | pointer and length (see below) | `Encoding.UTF8.GetString(memory, ptr, len)` |
 | `SystemString` | `i32` | a string handle (see below) |
-| `<T>Ref` (`ref` / `out`) of a 32/64-bit scalar | `i32` (address) | a temporary loaded from that address before the call and stored back after |
+| `<T>Ref` (`ref` / `out`) of a 32/64-bit scalar | address of the memory index type | a temporary loaded from that address before the call and stored back after |
 | other host types | `externref` or `i32` | an object reference or an opaque handle |
 
-**Strings.** If the parameter count fits "every `SystemString` is a
+**Strings.** A pointer has the memory index type. The length is i32 in memory32
+and may be i32 or i64 in Memory64. Both values must fit the byte array.
+If the parameter count fits "every `SystemString` is a
 (pointer, length) pair", strings are marshalled from linear memory — one
 extern each. If it fits "one parameter per argument", they are handles.
 With exactly one string argument the two readings can collide (*A* + 1

@@ -17,7 +17,10 @@ const opcode = @import("opcode.zig");
 
 pub const MemArg = struct {
     @"align": u32,
-    offset: u32,
+    offset: u64,
+    /// A scalar access introduced by the single-thread atomic rewrite.
+    /// Its effective address must be naturally aligned.
+    atomic: bool = false,
 };
 
 pub const BrTable = struct {
@@ -482,7 +485,7 @@ pub fn mapFunctionIndices(arena: std.mem.Allocator, body: []const Instruction, c
 
 fn readMemArg(r: *Reader) errors.ParseError!MemArg {
     const a = try leb128.readULEB128(u32, r);
-    const o = try leb128.readULEB128(u32, r);
+    const o = try leb128.readULEB128(u64, r);
     return .{ .@"align" = a, .offset = o };
 }
 
@@ -1084,4 +1087,11 @@ test "malformed exception handlers are rejected" {
         var r = mk(bytes);
         try std.testing.expectError(error.InvalidCatchClause, decodeInstruction(arena.allocator(), &r));
     }
+}
+
+test "memarg offsets retain all 64 bits" {
+    var r = Reader.init(&([_]u8{ 0x28, 2 } ++ [_]u8{0xff} ** 9 ++ [_]u8{1}));
+    const ins = try decodeInstruction(std.testing.allocator, &r);
+    try std.testing.expectEqual(std.math.maxInt(u64), ins.i32_load.offset);
+    try std.testing.expect(r.eof());
 }

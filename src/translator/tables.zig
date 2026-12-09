@@ -107,13 +107,19 @@ pub fn refValue(t: *T, ty: wasm.types.ValType, ins: wasm.Instruction) E!Sym {
     return t.fail(error.Invalid, "expected a {t} constant expression", .{ty});
 }
 
-fn offsetValue(t: *T, expr: []const wasm.Instruction) E!Sym {
+fn offsetValue(t: *T, expr: []const wasm.Instruction, wide: bool) E!Sym {
     if (expr.len == 1) switch (expr[0]) {
-        .i32_const => |x| return t.constI32(x),
-        .global_get => |g| if (g < t.globals.len and t.globals[g].ty == .i32) return t.globals[g].sym,
+        .i32_const => |x| if (!wide) return t.constI32(x),
+        .i64_const => |x| if (wide) return t.constI32(std.math.cast(u31, x) orelse return t.fail(error.Invalid, "table64 offset exceeds the managed array limit", .{})),
+        .global_get => |g| if (g < t.globals.len and t.globals[g].ty == (if (wide) wasm.types.ValType.i64 else .i32)) {
+            if (!wide) return t.globals[g].sym;
+            const index = try t.rtVar("SystemInt32");
+            try t.a.call("SystemConvert.__ToInt32__SystemInt64__SystemInt32", &.{ t.globals[g].sym, index });
+            return index;
+        },
         else => {},
     };
-    return t.fail(error.Invalid, "expected an i32 element offset", .{});
+    return t.fail(error.Invalid, "element offset must match the table index type", .{});
 }
 
 fn populate(t: *T, index: usize, e: wasm.module.Element, dst: Sym, len: Sym, image: *?Sym) E!void {
@@ -177,7 +183,7 @@ pub fn initialize(t: *T) E!void {
             const src = scratch.getPtr(e.ty);
             if (src.* == null) src.* = try t.rtVar(ops(e.ty).array);
             try populate(t, i, e, src.*.?, try t.constI32(len), &image);
-            try t.a.call(copy, &.{ src.*.?, zero, tbl.array, try offsetValue(t, e.offset), try t.constI32(len) });
+            try t.a.call(copy, &.{ src.*.?, zero, tbl.array, try offsetValue(t, e.offset, tbl.ty.limits.memory64), try t.constI32(len) });
         }
         if (retained) |s| {
             if (e.mode == .passive) {
@@ -203,8 +209,10 @@ pub fn initialize(t: *T) E!void {
 pub fn routine(t: *T, tbl: *Table, grow: bool) E!Routine {
     const slot = if (grow) &tbl.grow else &tbl.fill;
     if (slot.* == null) {
+        // Reserve the pooled i64 bound before emitting initialization.
+        if (grow and tbl.ty.limits.memory64) _ = try t.constSym(.i64, @intCast(tbl.maximum()));
         const value = try t.rtVar(tr.udonType(tbl.ty.elem.valType()));
-        const index = try t.rtVar("SystemInt32");
+        const index = try t.rtVar(if (grow and tbl.ty.limits.memory64) "SystemInt64" else "SystemInt32");
         slot.* = .{
             .label = try t.a.newLabel(),
             .ra = try t.rtVar("SystemUInt32"),
@@ -250,13 +258,22 @@ pub fn emitRoutines(t: *T) E!void {
             try t.a.jumpIndirect(r.ra);
         }
         if (tbl.grow) |r| {
-            const value, const delta, _ = r.args;
+            const value, const input, _ = r.args;
+            var delta = input;
             const fail = try t.a.newLabel();
             const done = try t.a.newLabel();
             const ret = try t.retSym(0, .i32);
             const new = try t.rtVar(ops(tbl.ty.elem).array);
             const pos = try t.rtVar("SystemInt32");
             t.a.bind(r.label);
+            if (tbl.ty.limits.memory64) {
+                try t.a.call("SystemInt64.__op_GreaterThanOrEqual__SystemInt64_SystemInt64__SystemBoolean", &.{ input, try t.constSym(.i64, 0), ok });
+                try t.a.jumpIfFalse(ok, fail);
+                try t.a.call("SystemInt64.__op_LessThanOrEqual__SystemInt64_SystemInt64__SystemBoolean", &.{ input, try t.constSym(.i64, @intCast(tbl.maximum())), ok });
+                try t.a.jumpIfFalse(ok, fail);
+                delta = try t.rtVar("SystemInt32");
+                try t.a.call("SystemConvert.__ToInt32__SystemInt64__SystemInt32", &.{ input, delta });
+            }
             try t.a.copy(tbl.size, ret);
             try t.a.call(le, &.{ zero, delta, ok });
             try t.a.jumpIfFalse(ok, fail);

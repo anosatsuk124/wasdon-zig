@@ -1090,6 +1090,7 @@ const Lowerer = struct {
             const m = switch (body[2]) {
                 inline else => |arg| if (@TypeOf(arg) == wasm.instruction.MemArg) arg else return null,
             };
+            if (m.atomic) return null;
             v.source = @as(u64, @as(u32, @bitCast(body[1].i32_const))) + m.offset;
             v.length = 4;
         } else v.bits = switch (body[1]) {
@@ -1111,6 +1112,7 @@ const Lowerer = struct {
         const m = switch (store_op) {
             inline else => |arg| if (@TypeOf(arg) == wasm.instruction.MemArg) arg else return null,
         };
+        if (m.atomic) return null;
         v.offset += m.offset;
         return v;
     }
@@ -1347,7 +1349,7 @@ const Lowerer = struct {
                     continue;
                 }
             }
-            if (!self.scalar_stores and !self.t.options.disable.store_coalescing) {
+            if (!self.t.memory64 and !self.scalar_stores and !self.t.options.disable.store_coalescing) {
                 const consumed = try self.coalesce(body[pc..]);
                 if (consumed != 0) {
                     pc += consumed - 1;
@@ -2302,7 +2304,7 @@ const Lowerer = struct {
                     _ = try self.lowerBody(&snippets.i32_extend8_s);
                 } else {
                     var base = try self.pop();
-                    const raw = try self.readRaw(&loads.i32_load8_u, (try self.memory()).sym, try self.effectiveAddress(&base, m.offset));
+                    const raw = try self.readRaw(&loads.i32_load8_u, (try self.memory()).sym, try self.effectiveAddress(&base, try self.prepareAddress(&base, m, 1)));
                     try self.release(base);
                     try self.result(.i32, byteSig("LeftShift", "SystemInt32"), &.{ raw, try self.t.constByte(24) });
                     try self.pushI32(24);
@@ -2320,7 +2322,10 @@ const Lowerer = struct {
             .i64_store8 => |m| try self.storeMem(m, .i64, 1),
             .i64_store16 => |m| try self.storeMem(m, .i64, 2),
             .i64_store32 => |m| try self.storeMem(m, .i64, 4),
-            .memory_size => try self.push(.{ .ty = .i32, .kind = .shared, .sym = (try self.memory()).pages, .nonneg = true }),
+            .memory_size => {
+                try self.push(.{ .ty = .i32, .kind = .shared, .sym = (try self.memory()).pages, .nonneg = true });
+                if (self.t.memory64) try self.extend(true);
+            },
             .memory_grow, .memory_copy, .memory_fill => {
                 try self.flushLoads();
                 switch (ins) {
@@ -2337,7 +2342,7 @@ const Lowerer = struct {
                 var dst = try self.pop();
                 // Out-of-range offsets make BlockCopy throw, as the
                 // instruction traps.
-                try self.a.call(block_copy, &.{ try self.t.segmentSym(segment), try self.operand(&src), mem.sym, try self.operand(&dst), try self.operand(&n) });
+                try self.a.call(block_copy, &.{ try self.t.segmentSym(segment), try self.indexOperand(&src, false), mem.sym, try self.indexOperand(&dst, self.t.memory64), try self.indexOperand(&n, false) });
                 try self.release(n);
                 try self.release(src);
                 try self.release(dst);
@@ -3324,6 +3329,63 @@ const Lowerer = struct {
         return .{ .sym = sym, .pages = self.t.mem_pages };
     }
 
+    /// Narrow an operand to the signed CLR array-index type. Convert throws
+    /// outside the signed Int32 range. Array operations reject negative indices.
+    fn indexOperand(self: *Lowerer, e: *Entry, wide: bool) Error!Sym {
+        const ty: ValType = if (wide) .i64 else .i32;
+        if (e.ty != ty) return self.t.fail(error.Invalid, "expected {t} index in function {s}", .{ ty, self.f.name });
+        if (wide) {
+            if (e.kind == .konst) {
+                const index = std.math.cast(u31, e.bits);
+                e.* = .{ .ty = .i32, .kind = .konst, .bits = index orelse @as(u32, 0xffffffff), .nonneg = index != null };
+            } else {
+                const nonneg = e.nonneg;
+                const narrowed = try self.compute(.i32, try self.valPool(.i32), "SystemConvert.__ToInt32__SystemInt64__SystemInt32", &.{try self.operand(e)});
+                try self.release(e.*);
+                e.* = narrowed;
+                e.nonneg = nonneg;
+            }
+        }
+        return self.operand(e);
+    }
+
+    /// Pending loads and the derived-address cache hold Int32 indices.
+    /// Fold a wide immediate before narrowing, including the 65th sum bit.
+    fn prepareAddress(self: *Lowerer, e: *Entry, m: wasm.instruction.MemArg, width: u8) Error!u32 {
+        const ty: ValType = if (self.t.memory64) .i64 else .i32;
+        if (e.ty != ty) return self.t.fail(error.Invalid, "expected {t} memory address in function {s}", .{ ty, self.f.name });
+        if (!self.t.memory64 and !m.atomic and e.kind != .konst) return @intCast(m.offset);
+        const mask: u8 = if (m.atomic) width - 1 else 0;
+        if (e.kind == .konst or m.offset > std.math.maxInt(i32)) {
+            const sum = @as(u128, e.bits) + m.offset;
+            const valid = sum <= std.math.maxInt(i32) and sum & mask == 0;
+            try self.release(e.*);
+            e.* = .{ .ty = .i32, .kind = .konst, .bits = if (valid) @intCast(sum) else 0xffff_ffff };
+            return 0;
+        }
+        if (self.t.memory64) {
+            const local = if (e.kind == .local) e.local else null;
+            _ = try self.indexOperand(e, true);
+            if (m.offset != 0 and !e.nonneg) {
+                try self.checkBase(try self.operand(e));
+                e.nonneg = true;
+                if (local) |i| if (i < self.local_nonneg.len) {
+                    self.local_nonneg[i] = true;
+                };
+            }
+        }
+        if (mask != 0) {
+            // (base + offset) is aligned iff the low bits of base equal
+            // those of -offset. The full sum still gets its bounds check.
+            const low = try self.compute(.i32, try self.valPool(.i32), binSig(.i32, .and_), &.{ try self.operand(e), try self.t.constI32(mask) });
+            const aligned = try self.compute(.i32, try self.poolFor("SystemBoolean"), cmpSig(.i32, .eq), &.{ low.sym, try self.t.constI32(@intCast((0 -% m.offset) & mask)) });
+            try self.a.jumpIfFalse(aligned.sym, try self.t.trapLabel());
+            try self.release(aligned);
+            try self.release(low);
+        }
+        return @intCast(m.offset);
+    }
+
     // A byte[] index must fit Int32. The checked conversion both enforces
     // that requirement and provides the correctly typed index.
     fn addressDomain(self: *Lowerer, e: *Entry) Error!void {
@@ -3372,15 +3434,12 @@ const Lowerer = struct {
     fn load(self: *Lowerer, m: wasm.instruction.MemArg, op: *const Load) Error!void {
         _ = try self.memory();
         var addr = try self.pop();
-        if (addr.uint) try self.addressDomain(&addr);
+        if (addr.uint and addr.ty == .i32) try self.addressDomain(&addr);
         if (addr.kind == .mem) try self.loadNow(&addr);
-        var e: Entry = .{ .ty = op.ty, .kind = .mem, .load = op, .offset = m.offset, .nonneg = op.nonneg, .fits_i32 = op.ty == .i64 and (op.size < 4 or op == &loads.i64_load32_s), .base = addr.kind, .base_nonneg = addr.nonneg, .base_max = addr.u32_max };
+        const offset = try self.prepareAddress(&addr, m, op.size);
+        var e: Entry = .{ .ty = op.ty, .kind = .mem, .load = op, .offset = offset, .nonneg = op.nonneg, .fits_i32 = op.ty == .i64 and (op.size < 4 or op == &loads.i64_load32_s), .base = addr.kind, .base_nonneg = addr.nonneg, .base_max = addr.u32_max };
         switch (addr.kind) {
-            .konst => {
-                const sum = addr.bits + m.offset;
-                e.bits = if (sum <= std.math.maxInt(i32)) sum else 0xFFFF_FFFF;
-                e.offset = 0;
-            },
+            .konst => e.bits = addr.bits,
             .local => {
                 e.sym = addr.sym;
                 e.local = addr.local;
@@ -3471,6 +3530,7 @@ const Lowerer = struct {
         // Loads that came before this store must read what was there.
         try self.flushLoads();
         if (addr.kind == .mem) try self.loadNow(&addr);
+        const offset = try self.prepareAddress(&addr, m, size);
         const n = try self.t.constI32(size);
         // Truncating a wider read must still check every source byte.
         if (v.kind == .mem and v.load.?.size > size) try self.loadNow(&v);
@@ -3483,12 +3543,12 @@ const Lowerer = struct {
             // holds the source address.
             var base = v.address();
             const src = try self.effectiveAddress(&base, v.offset);
-            const dst = try self.effectiveAddress(&addr, m.offset);
+            const dst = try self.effectiveAddress(&addr, offset);
             try self.a.call(block_copy, &.{ mem.sym, src, mem.sym, dst, n });
             try self.release(base);
             return self.release(addr);
         }
-        const sa = try self.effectiveAddress(&addr, m.offset);
+        const sa = try self.effectiveAddress(&addr, offset);
         const c0 = try self.t.constI32(0);
         if (v.kind == .konst and size == 1 and !self.t.options.disable.scalar_addressing) {
             try self.a.call("SystemByteArray.__Set__SystemInt32_SystemByte__SystemVoid", &.{ mem.sym, sa, try self.t.constByte(@truncate(v.bits)) });
@@ -3528,7 +3588,7 @@ const Lowerer = struct {
         try self.release(addr);
     }
 
-    /// Call a runtime routine with up to three i32 arguments.
+    /// Call a runtime routine with up to three arguments.
     fn callRoutine(self: *Lowerer, r: Translator.Routine, n_args: usize) Error!void {
         var k = n_args;
         while (k > 0) {
@@ -3544,9 +3604,13 @@ const Lowerer = struct {
     fn memoryGrow(self: *Lowerer) Error!void {
         _ = try self.memory();
         // The routine replaces the memory array and its size.
+        if (self.stack.items.len == 0) return self.t.fail(error.Invalid, "memory.grow requires a delta", .{});
         try self.flushShared(null, self.stack.items.len - 1);
+        if (self.stack.items[self.stack.items.len - 1].ty != (if (self.t.memory64) ValType.i64 else ValType.i32))
+            return self.t.fail(error.Invalid, "memory.grow delta has the wrong type", .{});
         try self.callRoutine(try self.t.growRoutine(), 1);
         try self.push(.{ .ty = .i32, .kind = .shared, .sym = try self.t.retSym(0, .i32) });
+        if (self.t.memory64) try self.extend(true);
     }
 
     fn lowerTable(self: *Lowerer, ins: Instruction) Error!void {
@@ -3563,21 +3627,30 @@ const Lowerer = struct {
         };
         const tbl = try table_ops.get(self.t, idx);
         const ty = tbl.ty.elem.valType();
+        const addr: ValType = if (tbl.ty.limits.memory64) .i64 else .i32;
+        const src_addr: ValType = if (ins == .table_copy and (try table_ops.get(self.t, ins.table_copy.src)).ty.limits.memory64) .i64 else .i32;
+        const count: ValType = if (addr == .i64 and src_addr == .i64) .i64 else .i32;
         const args: []const ValType = switch (ins) {
             .table_size => &.{},
-            .table_get => &.{.i32},
-            .table_set => &.{ .i32, ty },
-            .table_grow => &.{ ty, .i32 },
-            .table_fill => &.{ .i32, ty, .i32 },
-            .table_copy, .table_init => &.{ .i32, .i32, .i32 },
+            .table_get => &.{addr},
+            .table_set => &.{ addr, ty },
+            .table_grow => &.{ ty, addr },
+            .table_fill => &.{ addr, ty, addr },
+            .table_copy, .table_init => &.{ addr, src_addr, count },
             else => unreachable,
         };
         if (self.stack.items.len < args.len) return self.t.fail(error.Invalid, "table operand stack underflow", .{});
         const base = self.stack.items.len - args.len;
         for (self.stack.items[base..], args) |v, want| if (!want.accepts(v.ty))
             return self.t.fail(error.Invalid, "expected {t} for {t} operand", .{ want, std.meta.activeTag(ins) });
+        for (self.stack.items[base..], args) |*v, want| {
+            if (want == .i64 and ins != .table_grow) _ = try self.indexOperand(v, true);
+        }
         switch (ins) {
-            .table_size => try self.push(.{ .ty = .i32, .kind = .shared, .sym = tbl.size }),
+            .table_size => {
+                try self.push(.{ .ty = .i32, .kind = .shared, .sym = tbl.size });
+                if (addr == .i64) try self.extend(true);
+            },
             .table_get => {
                 var i = try self.pop();
                 try self.result(ty, table_ops.ops(tbl.ty.elem).get, &.{ tbl.array, try self.operand(&i) });
@@ -3594,7 +3667,10 @@ const Lowerer = struct {
                 const grow = ins == .table_grow;
                 if (grow) try self.flushShared(null, base);
                 try self.callRoutine(try table_ops.routine(self.t, tbl, grow), args.len);
-                if (grow) try self.push(.{ .ty = .i32, .kind = .shared, .sym = try self.t.retSym(0, .i32) });
+                if (grow) {
+                    try self.push(.{ .ty = .i32, .kind = .shared, .sym = try self.t.retSym(0, .i32) });
+                    if (addr == .i64) try self.extend(true);
+                }
             },
             .table_copy, .table_init => {
                 const src = if (ins == .table_copy) blk: {
@@ -3624,11 +3700,11 @@ const Lowerer = struct {
         var n = try self.pop();
         var src = try self.pop();
         var dst = try self.pop();
-        if (src.uint) try self.addressDomain(&src);
-        if (dst.uint) try self.addressDomain(&dst);
-        if (n.uint) try self.addressDomain(&n);
+        if (src.uint and src.ty == .i32) try self.addressDomain(&src);
+        if (dst.uint and dst.ty == .i32) try self.addressDomain(&dst);
+        if (n.uint and n.ty == .i32) try self.addressDomain(&n);
         // BlockCopy handles overlap like memmove, as memory.copy requires.
-        try self.a.call(block_copy, &.{ mem.sym, try self.operand(&src), mem.sym, try self.operand(&dst), try self.operand(&n) });
+        try self.a.call(block_copy, &.{ mem.sym, try self.indexOperand(&src, self.t.memory64), mem.sym, try self.indexOperand(&dst, self.t.memory64), try self.indexOperand(&n, self.t.memory64) });
         try self.release(n);
         try self.release(src);
         try self.release(dst);
@@ -3636,13 +3712,19 @@ const Lowerer = struct {
 
     fn memoryFill(self: *Lowerer) Error!void {
         const mem = try self.memory();
-        const value = self.stack.items[self.stack.items.len - 2];
+        if (self.stack.items.len < 3) return self.t.fail(error.Invalid, "memory.fill requires three operands", .{});
+        const args = self.stack.items[self.stack.items.len - 3 ..];
+        if (self.t.memory64) {
+            _ = try self.indexOperand(&args[0], true);
+            _ = try self.indexOperand(&args[2], true);
+        }
+        const value = args[1];
         if (value.isZero()) {
             var n = try self.pop();
             _ = try self.pop();
             var dst = try self.pop();
-            if (dst.uint) try self.addressDomain(&dst);
-            if (n.uint) try self.addressDomain(&n);
+            if (dst.uint and dst.ty == .i32) try self.addressDomain(&dst);
+            if (n.uint and n.ty == .i32) try self.addressDomain(&n);
             try self.a.call("SystemArray.__Clear__SystemArray_SystemInt32_SystemInt32__SystemVoid", &.{ mem.sym, try self.operand(&dst), try self.operand(&n) });
             try self.release(n);
             return self.release(dst);
@@ -3933,7 +4015,6 @@ const Lowerer = struct {
         const ty = self.t.mod.types_[type_index];
         if (tail) try self.checkTailResults(ty);
         var index = try self.pop();
-        if (index.ty != .i32) return self.t.fail(error.Invalid, "indirect call table index must be an i32", .{});
         const n = ty.params.len;
         const below = try self.operandBase(ty.params);
         if (!tail) {
@@ -3952,7 +4033,7 @@ const Lowerer = struct {
         // Look the target up last, so the final argument's computation can
         // still be retargeted above.
         const target = try self.t.returnSlot();
-        try self.a.call("SystemUInt32Array.__Get__SystemInt32__SystemUInt32", &.{ tbl.array, try self.operand(&index), target });
+        try self.a.call("SystemUInt32Array.__Get__SystemInt32__SystemUInt32", &.{ tbl.array, try self.indexOperand(&index, tbl.ty.limits.memory64), target });
         try self.release(index);
         if (self.t.dispatch_expected) |expected|
             try self.a.copy(try self.t.constI32(@intCast(self.t.cg.canonical_type[type_index])), expected);
@@ -4062,7 +4143,8 @@ const Lowerer = struct {
                 var pos: usize = @intFromBool(s.inst);
                 for (args) |arg| {
                     if (!arg.is_ref and std.mem.eql(u8, arg.type_name, "SystemString")) {
-                        if (ty.params[pos] != .i32 or ty.params[pos + 1] != .i32) break;
+                        const pointer: ValType = if (self.t.memory64) .i64 else .i32;
+                        if (ty.params[pos] != pointer or (ty.params[pos + 1] != pointer and ty.params[pos + 1] != .i32)) break;
                         pos += 2;
                     } else pos += 1;
                 } else break s;
@@ -4111,7 +4193,7 @@ const Lowerer = struct {
                 const tmp = try self.tempOf(vt);
                 try temps.append(a, .{ .pool = try self.valPool(vt), .sym = tmp });
                 const addr = try self.operand(e);
-                try self.push(.{ .ty = .i32, .kind = .alias, .sym = addr });
+                try self.push(.{ .ty = e.ty, .kind = .alias, .sym = addr });
                 _ = try self.lowerInstr(switch (vt) {
                     .v128 => unreachable,
                     .exnref, .exnref_nonnull => unreachable,
@@ -4131,7 +4213,7 @@ const Lowerer = struct {
                 const s = try self.newTemp(pool);
                 try temps.append(a, .{ .pool = pool, .sym = s });
                 try self.a.call("SystemTextEncoding.__GetString__SystemByteArray_SystemInt32_SystemInt32__SystemString", &.{
-                    try self.t.utf8Sym(), mem.sym, try self.operand(e), try self.operand(&in[cur + 1]), s,
+                    try self.t.utf8Sym(), mem.sym, try self.indexOperand(e, self.t.memory64), try self.indexOperand(&in[cur + 1], self.t.memory64 and in[cur + 1].ty == .i64), s,
                 });
                 try ops.append(a, s);
                 cur += 2;
@@ -4202,7 +4284,7 @@ const Lowerer = struct {
         }
         for (cells.items) |cell| try self.a.call("SystemArray.__SetValue__SystemObject_SystemInt32__SystemVoid", &.{ cell.array, cell.value, try self.t.constI32(0) });
         for (write_backs.items) |wb| {
-            try self.push(.{ .ty = .i32, .kind = .alias, .sym = wb.addr });
+            try self.push(.{ .ty = if (self.t.memory64) .i64 else .i32, .kind = .alias, .sym = wb.addr });
             try self.push(.{ .ty = wb.ty, .kind = .alias, .sym = wb.tmp });
             try self.storeMem(.{ .@"align" = 0, .offset = 0 }, wb.ty, tr.Translator.byteSize(wb.ty));
         }

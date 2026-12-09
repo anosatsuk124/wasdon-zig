@@ -433,6 +433,14 @@ pub fn referencedFunctions(a: std.mem.Allocator, mod: wasm.Module, count: usize)
     return funcs.toOwnedSlice(a);
 }
 
+fn constantTableIndex(ins: Instruction, wide: bool) ?u32 {
+    return switch (ins) {
+        .i32_const => |v| if (wide) null else @bitCast(v),
+        .i64_const => |v| if (wide) std.math.cast(u32, v) else null,
+        else => null,
+    };
+}
+
 /// Rewrite a known index in a private immutable table before constructing
 /// the call graph. Type equality is structural (two different type indices
 /// can describe the same function). Leave the general dispatch in place
@@ -464,11 +472,12 @@ pub fn directTableCalls(a: std.mem.Allocator, mod: wasm.Module, imported: u32) !
     for (mod.elements) |e| {
         if (e.mode != .active or e.table_index >= fixed.len or !fixed[e.table_index]) continue;
         // A global offset can be supplied or overridden by the host.
-        if (e.offset.len != 1 or e.offset[0] != .i32_const) {
+        const wide = mod.tables[e.table_index - n_imports].limits.memory64;
+        const offset = if (e.offset.len == 1) constantTableIndex(e.offset[0], wide) else null;
+        const base = offset orelse {
             fixed[e.table_index] = false;
             continue;
-        }
-        const base: u32 = @bitCast(e.offset[0].i32_const);
+        };
         for (e.init, 0..) |ins, i| {
             const index = std.math.add(u32, base, @intCast(i)) catch break;
             const key = .{ e.table_index, index };
@@ -497,8 +506,9 @@ pub fn directTableCalls(a: std.mem.Allocator, mod: wasm.Module, imported: u32) !
                     .call_indirect, .return_call_indirect => |site| {
                         const sig = site.type_index;
                         if (site.table >= immutable.len or !immutable[site.table]) continue;
-                        if (i == 0 or instructions[i - 1] != .i32_const or sig >= m.types_.len) continue;
-                        const index: u32 = @bitCast(instructions[i - 1].i32_const);
+                        if (i == 0 or sig >= m.types_.len) continue;
+                        const defined = site.table - (immutable.len - m.tables.len);
+                        const index = constantTableIndex(instructions[i - 1], m.tables[defined].limits.memory64) orelse continue;
                         const f = table.get(.{ site.table, index }) orelse continue;
                         if (f < n or f - n >= m.funcs.len or !sameFuncType(m.types_[sig], m.types_[m.funcs[f - n]])) continue;
                         if (copy == null) copy = try alloc.dupe(Instruction, instructions);

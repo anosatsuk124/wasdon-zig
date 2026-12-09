@@ -26,8 +26,8 @@ __G__memory_size_pages: %SystemInt32, <initial pages>
 - Multi-byte writes use `System.Buffer.BlockCopy`, which copies raw bytes
   between arrays of primitive types.
 - An out-of-range access raises a .NET exception inside the extern, which
-  halts the UdonBehaviour — the Udon equivalent of a WASM trap. No bounds
-  checks are emitted.
+  halts the UdonBehaviour. The array checks the access width. Address
+  conversions and bulk range checks are described in §§5–6.
 
 `__udon_meta.options.memory.udonName` renames the array; the size variable
 is `<name>_size_pages`.
@@ -142,7 +142,7 @@ Buffer.BlockCopy(__kpool, <offset>, mem, a, n)
 
 Adjacent modular `i32`/`i64` constant additions `(x + c1) + c2` are
 reassociated (`--without scalar_addressing`, kept strictly separate from
-33-bit memory immediates), and repeated `local + constant` expressions in a
+33-bit and 65-bit effective addresses), and repeated `local + constant` expressions in a
 basic block share a synthetic local (`--without address_cse`). When a
 loop preheader computes that address, its consumers can read the hoisted
 slot directly.
@@ -160,7 +160,7 @@ measure the individual stores.
 
 ### Fixed shadow-stack slots
 
-The Wasm pass controlled by `--without sroa` recognizes a frame of 1 to
+For memory32, the Wasm pass controlled by `--without sroa` recognizes a frame of 1 to
 65,536 bytes subtracted from a stack-pointer global and saved in a local.
 The local must keep that address through the function, and restoration must
 add the frame size back. The pass checks every use of the frame address.
@@ -196,7 +196,7 @@ faulting instruction.
 
 ### Repeated loads in a four-copy loop
 
-A straight-line loop over private linear memory can read overlapping
+A straight-line loop over private memory32 can read overlapping
 windows through one advancing pointer and store through another.
 The translator traces explicit i32 displacements, local assignments,
 memory immediates and access widths. It emits two loop bodies when the
@@ -216,9 +216,29 @@ before the faulting access. Shared memories keep the original loads.
 
 ## 5. Effective address
 
-`a = base + memarg.offset` in unsigned 33-bit arithmetic, as WebAssembly
-requires. Since linear memory is a single `SystemByteArray` indexed by a
-non-negative `Int32`:
+`a = base + memarg.offset` uses unsigned 33-bit arithmetic for memory32
+and unsigned 65-bit arithmetic for memory64. Both target the same CLR
+array. The last byte of the access must fit in that array.
+
+- Constant addresses fold at translation time. A sum above `Int32.MaxValue`
+  becomes the invalid index `-1`. An immediate above that limit makes
+  every possible base invalid.
+- For a dynamic memory64 base, `Convert.ToInt32(Int64)` checks the signed
+  range. With a zero offset this one conversion suffices. Values outside
+  the range throw, and a negative result fails the array access.
+  [.NET checked conversion](https://github.com/dotnet/runtime/blob/v8.0.0/src/libraries/System.Private.CoreLib/src/System/Convert.cs#L970-L974)
+- For a positive offset, `Convert.ToUInt32(Int32)` checks a base whose
+  sign is unknown before the `Int32` addition. Adding two nonnegative
+  `Int32` values yields a negative index whenever the sum exceeds the
+  signed range. A checked local retains its sign information within the
+  straight-line block. For example, base `-1i64` with immediate `1`
+  traps even though an ordinary Wasm `i64.add` would wrap to zero.
+
+Pending loads hold the checked CLR index, including when the consumer
+copies their bytes directly into another address. All load and store
+widths use this address calculation.
+
+For memory32, the lowering also uses range information.
 
 - When `offset == 0`, the base slot is passed directly (a negative `Int32`,
   i.e., `base >= 2^31`, fails the array bounds check on its own).
@@ -231,7 +251,7 @@ non-negative `Int32`:
   non-negative base and positive `Int32` offset, any 32-bit signed overflow
   produces a negative `Int32`, which always traps.
 
-After a load or store through a local, normal execution proves that its
+For memory32, after a load or store through a local, normal execution proves that its
 unsigned base lies in `[0, Int32.MaxValue - offset]`. This also applies to
 offset zero. A later access can reuse this proof across branches when it
 holds on every incoming path. Assigning a new base replaces the proof.
@@ -272,6 +292,14 @@ positions through the end of memory, inclusive. A negative count represents
 an unsigned length of at least 2³¹ and faults. A `data.drop` segment index
 must exist even when the module declares no segments.
 
+For memory64, `memory.copy` takes three `i64` operands and `memory.fill`
+takes an `i64` destination, an `i32` value and an `i64` count.
+`memory.init` takes an `i64` destination and two `i32` segment operands.
+The lowering narrows the wide operands with checked conversions. Even an
+empty range must start at or before the end of the array. A nonzero fill
+checks its last byte before the first write, so a fault leaves the
+destination untouched.
+
 **Passive data segments** are not copied into memory at startup. Each one
 that some `memory.init` names becomes a `byte[]` variable `__seg_{s}`,
 decoded from Base64 by the init routine; `memory.init` copies from it, and
@@ -286,7 +314,11 @@ it `memcpy` / `memset` are byte loops costing several externs per byte.
 
 ## 7. `memory.size` and `memory.grow`
 
-`memory.size` reads `__G__memory_size_pages`.
+`memory.size` reads `__G__memory_size_pages`. For memory64 it widens
+the page count to `i64`. The grow routine checks its `i64` delta against
+zero and the effective page maximum before converting it to `Int32`.
+Both the previous page count and the failure result `-1` are returned as
+`i64`. A rejected growth leaves the memory and its size intact.
 
 `memory.grow` calls a runtime routine, emitted once if any function uses it:
 
@@ -305,8 +337,8 @@ Growth copies the existing contents once; .NET zero-fills the new part.
 The init routine (`docs/spec_call_return_conversion.md` §7):
 
 1. `mem = new byte[initial_pages << 16]`.
-2. For each active data segment, with leading and trailing zero bytes
-   trimmed:
+2. Copy each active data segment in declaration order. Leading and
+   trailing zero bytes can be trimmed in fresh memory.
 
    ```
    __data_N: %SystemString, "<Base64 of the bytes>"
@@ -321,15 +353,20 @@ The init routine (`docs/spec_call_return_conversion.md` §7):
 4. Memory-backed fields (`docs/spec_udonmeta_conversion.md`) are written
    last, over whatever defaults steps 2 and 3 put there.
 
-Segment offsets must be constant expressions.
+Active data offsets must evaluate to the memory index type. A memory64
+offset can be an `i64.const` or a `global.get` of a global initialized
+with an `i64.const`. Its complete segment must fit the initial memory.
+Active element offsets use the table index type independently.
 
 ## 9. Sizing
 
 - `initial pages` = max(module minimum, `options.memory.initialPages`, pages
-  needed to hold every data segment).
+  needed to hold every data segment for memory32).
 - `max pages` = `options.memory.maxPages`, else the module's declared
   maximum, else `Options.default_max_pages` (1024 = 64 MiB); never below the
   initial size, and at most 32767 (the array is indexed by `Int32`).
+
+For memory64, the module's declared maximum also caps the configured maximum.
 
 `maxPages` only bounds `memory.grow`; nothing is preallocated for it.
 
@@ -381,12 +418,13 @@ WebAssembly before translation, so the lowering never sees them:
 | `T.atomic.rmw*.xchg` | `old = load; store(operand); old` |
 | `T.atomic.rmw*.cmpxchg` | `old = load; store(old == expected ? replacement : old); old` — for a narrow access `expected` is masked to its width first |
 | `atomic.fence` | nothing |
-| `memory.atomic.notify` | `0`: nobody is waiting |
+| `memory.atomic.notify` | check the addressed word and return `0` |
 | `memory.atomic.wait32/64` | `1` ("not equal") if the cell differs from the expected value; otherwise `2` ("timed out") — or, with no timeout, a trap: nobody can wake it |
 
 The rewriting uses seven scratch locals appended to each function that
-needs them. A shared memory is declared like any other; its maximum is
-capped at what one `byte[]` can hold (§13).
+needs them. The address local matches the memory index type. Atomic
+accesses check the natural alignment of the effective address as well as
+the full width of the access. The page limit in §13 also applies to shared memory.
 
 What this does not give a threaded program is its other threads. Code
 that only protects its data with atomics runs as it would with no
@@ -396,6 +434,6 @@ call that would have started one
 
 ## 13. Limits
 
-- At most 2 GiB − 64 KiB of memory.
-- One memory; no memory64. Shared memory and atomics as one thread
-  executes them (§12).
+- One linear memory with `i32` or `i64` addresses and at most 32767 pages
+  (2 GiB minus 64 KiB).
+- Shared memory uses the single-thread lowering in §12.

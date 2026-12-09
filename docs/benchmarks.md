@@ -1775,6 +1775,23 @@ A normally returning call to a potentially throwing function executes two
 additional instructions and zero additional externs for the exception check.
 The caller performs the check after restoring its recursion frame.
 
+## Memory64 and atomic address checks
+
+With the portable translator defaults, all 13 example benchmarks and all
+14 standard benchmarks matched commit `1ef2a89` on identical guest binaries.
+The full snapshots matched, including heap slots, code size, executed
+instructions, executed externs and weighted cost.
+
+The optional Linux fixture uses shared memory. Its atomic accesses check
+natural alignment, and `memory.atomic.notify` checks the addressed word.
+Both measurements used the same 29,966,656-byte kernel and boot scenario.
+
+| Linux boot metric | `1ef2a89` | With atomic address checks |
+|---|---:|---:|
+| Static instructions | 2,989,493 | 3,010,573 |
+| Executed instructions | 202,167,014 | 202,224,760 |
+| Executed externs | 40,407,245 | 40,418,952 |
+
 ## How the numbers are produced
 
 ```sh

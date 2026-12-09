@@ -275,31 +275,23 @@ pub fn parse(allocator: std.mem.Allocator, json_bytes: []const u8) ParseError!Ud
 // ---------------- module-side discovery ----------------
 
 pub fn findMetaBytes(mod: Module) errors.ParseError!?[]const u8 {
-    const ptr_opt = try const_eval.evalExportedI32(mod, "__udon_meta_ptr");
-    const len_opt = try const_eval.evalExportedI32(mod, "__udon_meta_len");
-    if (ptr_opt == null or len_opt == null) return null;
-    const ptr = ptr_opt.?;
-    const len = len_opt.?;
-    if (ptr < 0 or len < 0) return error.NonConstMetaLocator;
-
-    const uptr: u32 = @intCast(ptr);
-    const ulen: u32 = @intCast(len);
-    return try resolveDataRange(mod, uptr, ulen);
+    const ptr = try const_eval.evalLocator(mod, "__udon_meta_ptr") orelse return null;
+    const len = try const_eval.evalLocator(mod, "__udon_meta_len") orelse return null;
+    return try resolveDataRange(mod, ptr, len);
 }
 
-fn resolveDataRange(mod: Module, ptr: u32, len: u32) errors.ParseError![]const u8 {
+fn resolveDataRange(mod: Module, ptr: u64, len: u64) errors.ParseError![]const u8 {
+    const wide = mod.usesMemory64();
+    const req_end = @as(u128, ptr) + len;
     var saw_partial = false;
     for (mod.datas) |d| {
-        const off_i32 = try const_eval.evalConstI32(mod, d.offset);
-        if (off_i32 < 0) continue;
-        const off: u32 = @intCast(off_i32);
-        const seg_end = off +% @as(u32, @intCast(d.init.len));
-        // Fully inside this segment?
-        if (ptr >= off and ptr + len >= ptr and ptr + len <= seg_end) {
-            return d.init[ptr - off .. ptr - off + len];
+        if (d.passive) continue;
+        const off = try const_eval.evalOffset(mod, d.offset, wide);
+        const seg_end = @as(u128, off) + d.init.len;
+        if (ptr >= off and req_end <= seg_end) {
+            const start: usize = @intCast(ptr - off);
+            return d.init[start..][0..@intCast(len)];
         }
-        // Partial overlap detection.
-        const req_end = ptr + len;
         const overlaps = ptr < seg_end and req_end > off;
         if (overlaps) saw_partial = true;
     }
@@ -634,4 +626,22 @@ test "imports: host functions and constant answers, in the order written" {
         ,
         \\{"version":1,"imports":{"env.x":{"as":"teleport"}}}
     }) |bad| try std.testing.expectError(error.MalformedMeta, parse(arena.allocator(), bad));
+}
+
+test "memory64 metadata locators and active offsets keep their full width" {
+    const mod: Module = .{
+        .memories = &.{.{ .min = 1, .max = null, .memory64 = true }},
+        .globals = &.{.{ .ty = .{ .valtype = .i64, .mut = .immutable }, .init = &.{.{ .i64_const = 1 << 32 }} }},
+        .codes = &.{.{ .locals = &.{}, .body = &.{.{ .i32_const = 2 }} }},
+        .exports = &.{
+            .{ .name = "__udon_meta_ptr", .desc = .{ .global = 0 } },
+            .{ .name = "__udon_meta_len", .desc = .{ .func = 0 } },
+        },
+        .datas = &.{
+            .{ .memory_index = 0, .offset = &.{}, .passive = true, .init = "xx" },
+            .{ .memory_index = 0, .offset = &.{.{ .i64_const = 0 }}, .init = "yy" },
+            .{ .memory_index = 0, .offset = &.{.{ .global_get = 0 }}, .init = "{}" },
+        },
+    };
+    try std.testing.expectEqualStrings("{}", (try findMetaBytes(mod)).?);
 }

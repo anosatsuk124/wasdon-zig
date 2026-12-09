@@ -589,6 +589,7 @@ const Pass = struct {
                     const size = pop(stack);
                     const src = pop(stack);
                     const dst = pop(stack);
+                    if (p.t.memory64) continue;
                     const length = p.memory_limit;
                     accessed(locals, dst, length -| size.fact.u32_min);
                     if (ins == .memory_copy) accessed(locals, src, length -| size.fact.u32_min);
@@ -606,10 +607,10 @@ const Pass = struct {
                         const store = comptime std.mem.startsWith(u8, name[4..], "store");
                         if (store) _ = pop(stack);
                         const address = pop(stack);
-                        if (arg.offset <= signed_max) {
+                        if (!p.t.memory64 and arg.offset <= signed_max) {
                             if (address.local) |l| if (entry_loop) |loop| if (arg.offset != 0) try p.result.guards.put(p.arena, loop, l);
                             const bytes = comptime if (std.mem.indexOf(u8, name[4..], "8") != null) 1 else if (std.mem.indexOf(u8, name[4..], "16") != null) 2 else if (std.mem.indexOf(u8, name[4..], "32") != null or name[1] == '3') 4 else 8;
-                            accessed(locals, address, p.memory_limit -| bytes -| arg.offset);
+                            accessed(locals, address, p.memory_limit -| bytes -| @as(u32, @intCast(arg.offset)));
                         }
                         if (store) continue;
                         break :blk .{ .fact = loadFact(name) };

@@ -91,6 +91,15 @@ pub const Module = struct {
     codes: []const Code = &.{},
     datas: []const Data = &.{},
     customs: []const CustomSection = &.{},
+
+    pub fn memoryLimits(mod: Module) ?types.Limits {
+        for (mod.imports) |imp| if (imp.desc == .memory) return imp.desc.memory;
+        return if (mod.memories.len > 0) mod.memories[0] else null;
+    }
+
+    pub fn usesMemory64(mod: Module) bool {
+        return if (mod.memoryLimits()) |m| m.memory64 else false;
+    }
 };
 
 // ---------------- vec helper ----------------

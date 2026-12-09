@@ -6,11 +6,11 @@ const wasm = @import("wasm");
 const I = wasm.Instruction;
 const Allocator = std.mem.Allocator;
 
-pub fn optimize(arena: Allocator, code: wasm.module.Code, params: usize) Allocator.Error!wasm.module.Code {
+pub fn optimize(arena: Allocator, code: wasm.module.Code, params: usize, rebase_offsets: bool) Allocator.Error!wasm.module.Code {
     var n = params;
     for (code.locals) |g| n += g.count;
     if (n >= std.math.maxInt(u32)) return code;
-    var pass: Pass = .{ .arena = arena, .first_temp = @intCast(n), .function_body = code.body };
+    var pass: Pass = .{ .arena = arena, .first_temp = @intCast(n), .function_body = code.body, .rebase_offsets = rebase_offsets };
     const body = try pass.rewrite(code.body);
     if (body.ptr == code.body.ptr) return code;
     const locals = try arena.alloc(wasm.module.LocalGroup, code.locals.len + 1);
@@ -23,6 +23,7 @@ const Pass = struct {
     arena: Allocator,
     // Innermost loops can share their preheader temporaries.
     first_temp: u32,
+    rebase_offsets: bool,
     temp_count: u32 = 0,
     function_body: []const I,
     live: ?@import("liveness.zig").Liveness = null,
@@ -93,7 +94,8 @@ const Pass = struct {
         replacement[body.len - 5 ..][0..4].* = .{ .{ .local_get = cursor }, .{ .local_get = self.first_temp }, .i32_ne, .{ .br_if = 0 } };
         if (self.live == null) self.live = try @import("liveness.zig").analyzeAt(self.arena, self.first_temp, self.function_body, true, null);
         const live_out = self.live.?.after_loop.get(loop).?;
-        const pointers = try @import("loop_offsets.zig").plan(self.arena, replacement, self.first_temp + 1, live_out);
+        const offsets = @import("loop_offsets.zig");
+        const pointers: offsets.Plan = if (self.rebase_offsets) try offsets.plan(self.arena, replacement, self.first_temp + 1, live_out) else .{ .body = replacement };
         self.temp_count = @max(self.temp_count, pointers.temps + 1);
         try out.appendSlice(self.arena, pointers.before);
         try out.append(self.arena, .{ .loop = .{ .bt = .empty, .body = pointers.body } });

@@ -224,7 +224,8 @@ each program, beyond the stock asset's 512 slots.
 - [x] WebAssembly exceptions with typed tag payloads, legacy `try` / `catch` / `delegate`,
       and modern `try_table` / `exnref` / `throw_ref`. [Exception handling](docs/spec_exceptions.md)
 - [x] All load/store widths and alignments, memory growth, bulk copy/fill and passive data segments.
-      Shared memory and atomic instructions lower to single-threaded execution.
+      Memory64 supports 64-bit addresses up to the Udon array limit of 32767 pages.
+      Table64 supports 64-bit indices for table operations and indirect calls. Shared memory and atomics run on one thread.
       [Linear memory](docs/spec_linear_memory.md)
 - [x] Host imports with string marshalling, opaque object handles and `ref`/`out` cells. Metadata
       binds events, Inspector fields, synced state and options.
@@ -234,7 +235,7 @@ each program, beyond the stock asset's 512 slots.
       redirected to Unity's console. [WASI calls and limits](docs/spec_wasi_preview_1.md)
 - [x] Assembly checker, VM emulator, Unity editor integration and ready-made example assets.
       [VM behaviour](docs/udon_vm.md) · [Unity examples](unity/Wasdon/README.md#examples)
-- [ ] Relaxed SIMD, multiple threads and memory64.
+- [ ] Relaxed SIMD and multiple threads.
       [Target features](docs/producer_guide.md#1-target-features)
 
 </details>

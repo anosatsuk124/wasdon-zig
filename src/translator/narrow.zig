@@ -30,7 +30,7 @@ const Plan = struct {
         return input[end.*];
     }
 
-    /// Find the start of the i32 operand of a narrow load or extension.
+    /// Skip a load address (i32 or i64) or the i32 input of an extension.
     /// Its evaluation, including an unaligned or trapping read, stays put.
     fn skip(p: *Plan, input: []const I, end: *usize) bool {
         const ins = p.take(input, end) orelse return false;

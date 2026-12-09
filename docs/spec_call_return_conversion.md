@@ -155,6 +155,8 @@ table. It places arguments in `__ia{k}_{type}`, the return address in
 `__ind_RA` and the canonical signature ID in `__ind_type`. It then jumps
 through the table entry. Function signatures compare structurally, including
 the reference types of parameters and results.
+Table64 uses an i64 index for both indirect call instructions. The translator checks
+that the index fits the managed array before dispatch.
 
 Each referenced function has a distinct trampoline address. The trampoline
 checks the expected signature before reading any arguments, copies the

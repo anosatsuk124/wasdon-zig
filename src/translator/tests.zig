@@ -1193,6 +1193,399 @@ test "out-of-bounds access faults like a trap" {
     try testing.expectError(error.UdonFault, p.vm.runEvent("run"));
 }
 
+fn memory64Module(a: std.mem.Allocator, globals: []const ValType, body: []const I) !wasm.Module {
+    var mod = try simpleModule(a, globals, &.{.{ .count = 1, .ty = .i64 }}, body);
+    mod.memories = &.{.{ .min = 1, .max = 4, .memory64 = true }};
+    return mod;
+}
+
+test "memory32 rejects u64 offsets even in unreachable code" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const mod = try simpleModule(arena.allocator(), &.{}, &.{}, &.{
+        .return_, .{ .i32_const = 0 }, .{ .i32_load = .{ .@"align" = 2, .offset = 1 << 32 } }, .drop,
+    });
+    var out: std.Io.Writer.Allocating = .init(arena.allocator());
+    try testing.expectError(error.Invalid, translate_.translate(testing.allocator, mod, null, &out.writer, .{}));
+}
+
+test "memory64 and table64 reject initial ranges outside the backing arrays" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var mod = try memory64Module(arena.allocator(), &.{}, &.{});
+    var out: std.Io.Writer.Allocating = .init(arena.allocator());
+    mod.memories = &.{.{ .min = 1 << 32, .max = null, .memory64 = true }};
+    try testing.expectError(error.Unsupported, translate_.translate(testing.allocator, mod, null, &out.writer, .{}));
+    mod.memories = &.{.{ .min = 1, .max = 2, .memory64 = true }};
+    mod.datas = &.{.{ .memory_index = 0, .offset = &.{.{ .i64_const = 65536 }}, .init = "X" }};
+    try testing.expectError(error.Invalid, translate_.translate(testing.allocator, mod, null, &out.writer, .{}));
+    mod.datas = &.{};
+    mod.tables = &.{.{ .elem = .funcref, .limits = .{ .min = 2, .max = null, .memory64 = true } }};
+    mod.elements = &.{.{ .table_index = 0, .offset = &.{.{ .i64_const = -1 }}, .init = &.{.{ .ref_func = 0 }} }};
+    try testing.expectError(error.Invalid, translate_.translate(testing.allocator, mod, null, &out.writer, .{}));
+}
+
+test "memory64 active segments initialize in order and are empty afterwards" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const body = [_]I{
+        .{ .data_drop = 1 },   .{ .i64_const = 65536 }, .{ .i32_const = 0 }, .{ .i32_const = 0 }, .{ .memory_init = 1 },
+        .{ .i32_const = 1 },   .{ .global_set = 1 },    .{ .i64_const = 0 }, .{ .i32_const = 0 }, .{ .i32_const = 1 },
+        .{ .memory_init = 1 },
+    };
+    var mod = try memory64Module(arena.allocator(), &.{ .i64, .i32 }, &body);
+    const globals = try arena.allocator().dupe(wasm.module.Global, mod.globals);
+    globals[0] = .{ .ty = .{ .valtype = .i64, .mut = .immutable }, .init = &.{.{ .i64_const = 5 }} };
+    mod.globals = globals;
+    mod.datas = &.{
+        .{ .offset = &.{.{ .global_get = 0 }}, .memory_index = 0, .init = "abc" },
+        .{ .offset = &.{.{ .i64_const = 6 }}, .memory_index = 0, .init = "\x00z" },
+    };
+    var p = try load(mod, null);
+    defer p.deinit();
+    try testing.expectError(error.UdonFault, p.vm.runEvent("run"));
+    try testing.expectEqual(1, p.global("__G__g1").int32);
+    try testing.expectEqualSlices(u8, "a\x00z", p.global("__G__memory").array.bytes[5..8]);
+}
+
+test "memory64 scalar accesses of every width and pending load-to-store copies" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Bytes with their high bits set exercise both extensions. Floating-point
+    // loads are compared bit-for-bit with their little-endian representation.
+    const data = [_]u8{ 0x81, 0x92, 0xa3, 0xb4, 0xc5, 0xd6, 0xe7, 0xf8 };
+    const Access = struct { load: std.meta.Tag(I), store: std.meta.Tag(I), ty: ValType, width: u8, signed: bool = false };
+    const accesses = [_]Access{
+        .{ .load = .i32_load, .store = .i32_store, .ty = .i32, .width = 4 },
+        .{ .load = .i64_load, .store = .i64_store, .ty = .i64, .width = 8 },
+        .{ .load = .f32_load, .store = .f32_store, .ty = .f32, .width = 4 },
+        .{ .load = .f64_load, .store = .f64_store, .ty = .f64, .width = 8 },
+        .{ .load = .i32_load8_s, .store = .i32_store8, .ty = .i32, .width = 1, .signed = true },
+        .{ .load = .i32_load8_u, .store = .i32_store8, .ty = .i32, .width = 1 },
+        .{ .load = .i32_load16_s, .store = .i32_store16, .ty = .i32, .width = 2, .signed = true },
+        .{ .load = .i32_load16_u, .store = .i32_store16, .ty = .i32, .width = 2 },
+        .{ .load = .i64_load8_s, .store = .i64_store8, .ty = .i64, .width = 1, .signed = true },
+        .{ .load = .i64_load8_u, .store = .i64_store8, .ty = .i64, .width = 1 },
+        .{ .load = .i64_load16_s, .store = .i64_store16, .ty = .i64, .width = 2, .signed = true },
+        .{ .load = .i64_load16_u, .store = .i64_store16, .ty = .i64, .width = 2 },
+        .{ .load = .i64_load32_s, .store = .i64_store32, .ty = .i64, .width = 4, .signed = true },
+        .{ .load = .i64_load32_u, .store = .i64_store32, .ty = .i64, .width = 4 },
+    };
+    inline for (accesses) |op| {
+        const m0 = wasm.instruction.MemArg{ .@"align" = 0, .offset = 0 };
+        const m3 = wasm.instruction.MemArg{ .@"align" = 0, .offset = 3 };
+        const body = [_]I{
+            .{ .global_get = 0 },                 .{ .local_set = 0 },
+            .{ .local_get = 0 },                  @unionInit(I, @tagName(op.load), m3),
+            .{ .global_set = 1 },                 .{ .i64_const = 40 },
+            .{ .global_get = 1 },                 @unionInit(I, @tagName(op.store), m0),
+            .{ .local_get = 0 },                  .{ .i64_const = 32 },
+            .i64_add,                             .{ .i64_const = 40 },
+            @unionInit(I, @tagName(op.load), m0), @unionInit(I, @tagName(op.store), m3),
+        };
+        var mod = try memory64Module(a, &.{ .i64, op.ty }, &body);
+        mod.datas = &.{.{ .memory_index = 0, .offset = &.{.{ .i64_const = 13 }}, .init = &data }};
+        var p = try load(mod, null);
+        defer p.deinit();
+        try testing.expect(p.vm.setVar("__G__g0", .{ .int64 = 10 }));
+        _ = try p.vm.runEvent("run");
+        const UInt = std.meta.Int(.unsigned, op.width * 8);
+        const raw = std.mem.readInt(UInt, data[0..op.width], .little);
+        var bits: u64 = if (op.signed) @bitCast(@as(i64, @as(std.meta.Int(.signed, op.width * 8), @bitCast(raw)))) else raw;
+        if (op.ty == .i32) bits &= 0xffffffff;
+        try testing.expectEqual(bits, bitsOf(p.global("__G__g1")));
+        const mem = p.global("__G__memory").array.bytes;
+        try testing.expectEqualSlices(u8, data[0..op.width], mem[45..][0..op.width]);
+    }
+}
+
+test "memory64 effective addresses trap on 65-bit overflow and unrepresentable CLR indices" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const Address = struct { base: i64, offset: u64 };
+    for ([_]Address{
+        .{ .base = -1, .offset = 1 },
+        .{ .base = 1 << 32, .offset = 0 },
+        .{ .base = 0, .offset = 1 << 32 },
+        .{ .base = std.math.maxInt(i32), .offset = 1 },
+        .{ .base = -1, .offset = std.math.maxInt(u64) },
+        .{ .base = -1, .offset = 0 },
+    }) |case| {
+        const m = wasm.instruction.MemArg{ .@"align" = 0, .offset = case.offset };
+        for ([_]I{ .{ .global_get = 0 }, .{ .i64_const = case.base } }) |addr| {
+            for ([_]bool{ false, true }) |store| {
+                const body = if (store) [_]I{ addr, .{ .i32_const = 42 }, .{ .i32_store8 = m } } else [_]I{ addr, .{ .i32_load8_u = m }, .drop };
+                var p = try load(try memory64Module(arena.allocator(), &.{.i64}, &body), null);
+                defer p.deinit();
+                try testing.expect(p.vm.setVar("__G__g0", .{ .int64 = case.base }));
+                try testing.expectError(error.UdonFault, p.vm.runEvent("run"));
+                try testing.expectEqual(0, p.global("__G__memory").array.bytes[0]);
+            }
+        }
+    }
+}
+
+test "memory64 low-word projections leave the full pointer and modular i64 arithmetic intact" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const m = wasm.instruction.MemArg{ .@"align" = 0, .offset = 0 };
+    const body = [_]I{
+        .{ .global_get = 0 }, .{ .local_set = 0 },
+        .{ .local_get = 0 },  .i32_wrap_i64,
+        .{ .global_set = 1 }, .{ .local_get = 0 },
+        .i32_wrap_i64,        .{ .global_set = 2 },
+        .{ .local_get = 0 },  .{ .i64_const = 1 },
+        .i64_add,             .{ .i32_load8_u = m },
+        .{ .global_set = 3 },
+    };
+    var mod = try memory64Module(arena.allocator(), &.{ .i64, .i32, .i32, .i32 }, &body);
+    mod.datas = &.{.{ .memory_index = 0, .offset = &.{.{ .i64_const = 0 }}, .init = "AB" }};
+    var p = try load(mod, null);
+    defer p.deinit();
+    try testing.expect(p.vm.setVar("__G__g0", .{ .int64 = -1 }));
+    _ = try p.vm.runEvent("run");
+    try testing.expectEqual('A', p.global("__G__g3").int32);
+    try testing.expect(p.vm.setVar("__G__g0", .{ .int64 = 1 << 32 }));
+    try testing.expectError(error.UdonFault, p.vm.runEvent("run"));
+    try testing.expectEqual(0, p.global("__G__g1").int32);
+    try testing.expectEqual(0, p.global("__G__g2").int32);
+    try testing.expectEqual('A', p.global("__G__g3").int32);
+}
+
+test "memory64 grow returns i64 and refuses oversized deltas without changing memory" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const body = [_]I{ .{ .global_get = 0 }, .memory_grow, .{ .global_set = 1 }, .memory_size, .{ .global_set = 2 } };
+    var mod = try memory64Module(arena.allocator(), &.{ .i64, .i64, .i64 }, &body);
+    mod.datas = &.{.{ .memory_index = 0, .offset = &.{.{ .i64_const = 5 }}, .init = "M" }};
+    for ([_]u64{ 4, 1 << 40 }) |max| {
+        mod.memories = &.{.{ .min = 1, .max = max, .memory64 = true }};
+        var p = try load(mod, null);
+        defer p.deinit();
+        const limit_delta: i64 = if (max == 4) 3 else 32766;
+        for ([_][3]i64{ .{ 2, 1, 3 }, .{ 0, 3, 3 }, .{ 1 << 40, -1, 3 }, .{ -1, -1, 3 }, .{ limit_delta, -1, 3 } }) |step| {
+            try testing.expect(p.vm.setVar("__G__g0", .{ .int64 = step[0] }));
+            _ = try p.vm.runEvent("run");
+            try testing.expectEqual(Value{ .int64 = step[1] }, p.global("__G__g1"));
+            try testing.expectEqual(Value{ .int64 = step[2] }, p.global("__G__g2"));
+            const mem = p.global("__G__memory").array.bytes;
+            try testing.expectEqual(3 * 65536, mem.len);
+            try testing.expectEqual('M', mem[5]);
+            try testing.expectEqual(0, mem[mem.len - 1]);
+        }
+    }
+}
+
+test "memory64 bulk copy, fills, init and drop use their respective index widths" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const body = [_]I{
+        .{ .i64_const = 0 },   .{ .i32_const = 1 },     .{ .i32_const = 5 },     .{ .memory_init = 0 },
+        .{ .i64_const = 2 },   .{ .i64_const = 0 },     .{ .i64_const = 5 },     .memory_copy,
+        .{ .i64_const = 1 },   .{ .i32_const = 'x' },   .{ .i64_const = 3 },     .memory_fill,
+        .{ .i64_const = 3 },   .{ .i32_const = 0 },     .{ .i64_const = 2 },     .memory_fill,
+        .{ .data_drop = 0 },   .{ .i64_const = 65536 }, .{ .i32_const = 0 },     .{ .i32_const = 0 },
+        .{ .memory_init = 0 }, .{ .i64_const = 65536 }, .{ .i32_const = 42 },    .{ .i64_const = 0 },
+        .memory_fill,          .{ .i64_const = 65536 }, .{ .i64_const = 65536 }, .{ .i64_const = 0 },
+        .memory_copy,          .{ .i32_const = 1 },     .{ .global_set = 0 },    .{ .i64_const = 0 },
+        .{ .i32_const = 0 },   .{ .i32_const = 1 },     .{ .memory_init = 0 },
+    };
+    var mod = try memory64Module(arena.allocator(), &.{.i32}, &body);
+    mod.datas = &.{.{ .passive = true, .offset = &.{}, .memory_index = 0, .init = "abcdef" }};
+    var p = try load(mod, null);
+    defer p.deinit();
+    try testing.expectError(error.UdonFault, p.vm.runEvent("run"));
+    try testing.expectEqual(1, p.global("__G__g0").int32);
+    try testing.expectEqualSlices(u8, "bxx\x00\x00ef", p.global("__G__memory").array.bytes[0..7]);
+}
+
+test "memory64 bulk operations validate empty ranges and trap before changing a partial range" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const index: I = .{ .global_get = 0 };
+    const zero: I = .{ .i64_const = 0 };
+    const byte: I = .{ .i32_const = 0 };
+    const invalid = [_][4]I{
+        .{ index, zero, zero, .memory_copy },                .{ zero, index, zero, .memory_copy },
+        .{ zero, zero, index, .memory_copy },                .{ index, byte, zero, .memory_fill },
+        .{ index, .{ .i32_const = 7 }, zero, .memory_fill }, .{ zero, byte, index, .memory_fill },
+        .{ zero, .{ .i32_const = 7 }, index, .memory_fill }, .{ index, byte, byte, .{ .memory_init = 0 } },
+    };
+    for (invalid) |body| {
+        var mod = try memory64Module(arena.allocator(), &.{.i64}, &body);
+        mod.datas = &.{.{ .memory_index = 0, .offset = &.{}, .passive = true, .init = "X" }};
+        for ([_]i64{ -1, 65537, 1 << 40 }) |bad| {
+            var p = try load(mod, null);
+            defer p.deinit();
+            try testing.expect(p.vm.setVar("__G__g0", .{ .int64 = bad }));
+            try testing.expectError(error.UdonFault, p.vm.runEvent("run"));
+            try testing.expectEqual(0, p.global("__G__memory").array.bytes[0]);
+        }
+    }
+}
+
+test "memory64 atomic read-modify-write on imported shared memory uses an i64 address" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const m = wasm.instruction.MemArg{ .@"align" = 2, .offset = 4 };
+    const body = [_]I{
+        .{ .global_get = 0 },      .{ .i32_const = 20 },                        .{ .atomic = .{ .op = 0x17, .memarg = m } },
+        .{ .global_get = 0 },      .{ .i32_const = 3 },                         .{ .atomic = .{ .op = 0x1e, .memarg = m } },
+        .{ .global_set = 1 },      .{ .global_get = 0 },                        .{ .i32_const = 23 },
+        .{ .i32_const = 42 },      .{ .atomic = .{ .op = 0x48, .memarg = m } }, .{ .global_set = 2 },
+        .{ .i64_const = 1 << 32 }, .{ .i32_const = 0 },                         atomic(0),
+        .drop,
+    };
+    var mod = try memory64Module(arena.allocator(), &.{ .i64, .i32, .i32 }, &body);
+    mod.memories = &.{};
+    mod.imports = &.{.{ .module = "env", .name = "memory", .desc = .{ .memory = .{ .min = 1, .max = 4, .shared = true, .memory64 = true } } }};
+    var p = try load(mod, null);
+    defer p.deinit();
+    try testing.expect(p.vm.setVar("__G__g0", .{ .int64 = 16 }));
+    try testing.expectError(error.UdonFault, p.vm.runEvent("run"));
+    try testing.expectEqual(20, p.global("__G__g1").int32);
+    try testing.expectEqual(23, p.global("__G__g2").int32);
+    try testing.expectEqual(42, word(&p, 20));
+}
+
+test "memory64 atomic accesses require natural alignment after adding their offset" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const m = wasm.instruction.MemArg{ .@"align" = 2, .offset = 3 };
+    const body = [_]I{ .{ .global_get = 0 }, .{ .i32_const = 23 }, .{ .atomic = .{ .op = 0x17, .memarg = m } }, .{ .i32_const = 1 }, .{ .global_set = 1 } };
+    var mod = try memory64Module(arena.allocator(), &.{ .i64, .i32 }, &body);
+    mod.memories = &.{.{ .min = 1, .max = 1, .shared = true, .memory64 = true }};
+    for ([_]i64{ 1, 2 }) |base| {
+        var p = try load(mod, null);
+        defer p.deinit();
+        try testing.expect(p.vm.setVar("__G__g0", .{ .int64 = base }));
+        _ = try p.vm.runEvent("run");
+        if (base == 1) {
+            try testing.expectEqual(1, p.global("__G__g1").int32);
+            try testing.expectEqual(23, word(&p, 4));
+        } else {
+            try testing.expectEqual(0, p.global("__G__g1").int32);
+            try testing.expectEqual(0, word(&p, 5));
+            try testing.expectEqual(udon.vm.LogLevel.err, p.vm.logs.items[0].level);
+        }
+    }
+}
+
+test "memory64 marshalling checks UTF-8 ranges and writes a ref argument through an i64 pointer" {
+    const mod: wasm.Module = .{
+        .types_ = &.{
+            .{ .params = &.{ .i64, .i64 }, .results = &.{} },
+            .{ .params = &.{ .i32, .i32, .i64 }, .results = &.{.i32} },
+            void_type,
+        },
+        .imports = &.{
+            .{ .module = "env", .name = "UnityEngineDebug.__Log__SystemString__SystemVoid", .desc = .{ .func = 0 } },
+            .{ .module = "env", .name = "SystemMath.__DivRem__SystemInt32_SystemInt32_SystemInt32Ref__SystemInt32", .desc = .{ .func = 1 } },
+        },
+        .memories = &.{.{ .min = 1, .max = 1, .memory64 = true }},
+        .funcs = &.{2},
+        .codes = &.{.{ .locals = &.{}, .body = &.{
+            .{ .i64_const = 12 }, .{ .i64_const = 5 }, .{ .call = 0 },
+            .{ .i32_const = 17 }, .{ .i32_const = 5 }, .{ .i64_const = 24 },
+            .{ .call = 1 },       .drop,
+        } }},
+        .datas = &.{.{ .memory_index = 0, .offset = &.{.{ .i64_const = 12 }}, .init = "hello" }},
+        .exports = &.{.{ .name = "run", .desc = .{ .func = 2 } }},
+    };
+    var p = try load(mod, null);
+    defer p.deinit();
+    _ = try p.vm.runEvent("run");
+    try testing.expectEqualStrings("hello\n", try p.vm.logText());
+    try testing.expectEqual(2, word(&p, 24));
+}
+
+test "memory64 SIMD whole-vector and lane accesses check the complete range" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const m: wasm.instruction.MemArg = .{ .@"align" = 0, .offset = 1 };
+    const body = [_]I{
+        .{ .global_get = 0 },                                             .{ .simd = .{ .op = .v128_const, .bytes = @splat(42) } },          .{ .simd = .{ .op = .v128_store, .memarg = m } },
+        .{ .i64_const = 0 },                                              .{ .global_get = 0 },                                              .{ .simd = .{ .op = .v128_load, .memarg = m } },
+        .{ .simd = .{ .op = .v128_load8_lane, .memarg = m, .lane = 3 } }, .{ .local_set = 0 },                                               .{ .i64_const = 1 },
+        .{ .local_get = 0 },                                              .{ .simd = .{ .op = .v128_store8_lane, .memarg = m, .lane = 3 } }, .{ .i64_const = 2 },
+        .{ .local_get = 0 },                                              .{ .simd = .{ .op = .v128_store8_lane, .memarg = m, .lane = 4 } },
+    };
+    var mod = try simpleModule(arena.allocator(), &.{.i64}, &.{.{ .ty = .v128, .count = 1 }}, &body);
+    mod.memories = &.{.{ .min = 1, .max = 1, .memory64 = true }};
+    mod.datas = &.{.{ .memory_index = 0, .offset = &.{.{ .i64_const = 1 }}, .init = "X" }};
+    for ([_]i64{ 65519, 65520, -1, 1 << 32 }) |base| {
+        var p = try load(mod, null);
+        defer p.deinit();
+        try testing.expect(p.vm.setVar("__G__g0", .{ .int64 = base }));
+        _ = try p.vm.runEvent("run");
+        const mem = p.global("__G__memory").array.bytes;
+        try testing.expectEqual(@as(u8, if (base == 65519) 42 else 0), mem[65535]);
+        try testing.expectEqual(@as(u8, if (base == 65519) 42 else 0), mem[3]);
+        try testing.expectEqual(@as(u8, if (base == 65519) 'X' else 0), mem[2]);
+        try testing.expectEqual(@as(usize, if (base == 65519) 0 else 1), p.vm.logs.items.len);
+    }
+}
+
+test "table64 bulk operations, growth and tail dispatch preserve exceptions" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const site: @FieldType(I, "call_indirect") = .{ .type_index = 0, .table = 1 };
+    var mod = try callModule(arena.allocator(), &.{
+        .{
+            .ty = void_type,
+            .body = &.{
+                // Initialize from the passive segment, then copy its reference.
+                .{ .i64_const = 0 },                        .{ .i32_const = 0 },       .{ .i32_const = 1 },                                                                                 .{ .table_init = .{ .elem = 0, .table = 1 } },
+                .{ .i64_const = 1 },                        .{ .i64_const = 0 },       .{ .table_get = 1 },                                                                                 .{ .table_set = 1 },
+                .{ .ref_null = .funcref },                  .{ .i64_const = 1 },       .{ .table_grow = 1 },                                                                                .i32_wrap_i64,
+                .{ .global_set = 0 },                       .{ .table_size = 1 },      .i32_wrap_i64,                                                                                       .{ .global_set = 1 },
+                .{ .ref_null = .funcref },                  .{ .i64_const = 1 << 32 }, .{ .table_grow = 1 },                                                                                .i32_wrap_i64,
+                .{ .global_set = 2 },                       .{ .i32_const = 0 },       .{ .i64_const = 1 },                                                                                 .{ .i32_const = 1 },
+                .{ .table_copy = .{ .dst = 0, .src = 1 } }, .{ .i64_const = 2 },       .{ .i32_const = 0 },                                                                                 .{ .table_get = 0 },
+                .{ .i64_const = 1 },                        .{ .table_fill = 1 },      legacy(.empty, &.{.{ .call = 1 }}, &.{caught(0, &.{ .{ .i32_const = 99 }, .{ .global_set = 3 } })}), legacy(.empty, &.{ .{ .i64_const = -1 }, .{ .i32_load8_u = .{ .@"align" = 0, .offset = 1 } }, .drop }, &.{caught(null, &.{ .{ .i32_const = 0 }, .{ .global_set = 3 } })}),
+            },
+        },
+        .{ .ty = void_type, .body = &.{ .{ .i64_const = 2 }, .{ .return_call_indirect = site } } },
+        .{ .ty = void_type, .body = &.{.{ .throw_ = 0 }} },
+    }, &.{}, null);
+    mod.tags = &.{0};
+    mod.memories = &.{.{ .min = 1, .max = 1, .memory64 = true }};
+    mod.tables = &.{ refTable(.funcref, 1, null), .{ .elem = .funcref, .limits = .{ .min = 2, .max = 4, .memory64 = true } } };
+    mod.elements = &.{.{ .mode = .passive, .init = &.{.{ .ref_func = 2 }} }};
+    for ([_]translate_.Disable{ .{}, optimizationsOff }) |disable| {
+        var p = try loadWith(mod, null, disable);
+        defer p.deinit();
+        try testing.expectError(error.UdonFault, p.vm.runEvent("run"));
+        try testing.expectEqual(2, p.global("__G__g0").int32);
+        try testing.expectEqual(3, p.global("__G__g1").int32);
+        try testing.expectEqual(-1, p.global("__G__g2").int32);
+        try testing.expectEqual(99, p.global("__G__g3").int32);
+    }
+}
+
+test "table64 dispatch uses an i64 element offset and a checked i64 index" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const fns = [_]Fn{
+        .{ .ty = void_type, .body = &.{ .{ .i64_const = 1 }, .{ .call_indirect = .{ .type_index = 1, .table = 0 } }, .{ .global_get = 1 }, .{ .call_indirect = .{ .type_index = 1, .table = 0 } } } },
+        .{ .ty = void_type, .body = &.{ .{ .global_get = 0 }, .{ .i32_const = 1 }, .i32_add, .{ .global_set = 0 } } },
+    };
+    var mod = try callModule(arena.allocator(), &fns, &.{1}, null);
+    const globals = try arena.allocator().dupe(wasm.module.Global, mod.globals);
+    globals[1] = .{ .ty = .{ .valtype = .i64, .mut = .mutable }, .init = &.{.{ .i64_const = 1 }} };
+    mod.globals = globals;
+    mod.tables = &.{.{ .elem = .funcref, .limits = .{ .min = 2, .max = 1 << 32, .memory64 = true } }};
+    mod.elements = &.{.{ .table_index = 0, .offset = &.{.{ .i64_const = 1 }}, .init = &.{.{ .ref_func = 1 }} }};
+    var p = try load(mod, null);
+    defer p.deinit();
+    _ = try p.vm.runEvent("run");
+    try testing.expectEqual(2, p.global("__G__g0").int32);
+    try testing.expect(p.vm.setVar("__G__g1", .{ .int64 = 1 << 32 }));
+    try testing.expectError(error.UdonFault, p.vm.runEvent("run"));
+    try testing.expectEqual(3, p.global("__G__g0").int32);
+}
+
 // ----------------------------------------------------------------------
 //  Control flow
 // ----------------------------------------------------------------------
@@ -2094,7 +2487,7 @@ test "multi-value tail returns preserve overlapping return registers on every br
     }
 }
 
-fn refTable(ty: wasm.types.RefType, min: u32, max: ?u32) wasm.types.TableType {
+fn refTable(ty: wasm.types.RefType, min: u32, max: ?u64) wasm.types.TableType {
     return .{ .elem = ty, .limits = .{ .min = min, .max = max } };
 }
 
