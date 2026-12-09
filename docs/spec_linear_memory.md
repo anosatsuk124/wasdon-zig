@@ -168,6 +168,29 @@ requested low bytes. Consecutive constant stores to adjacent addresses
 can share a single `Array.Clear` for zeros or a single copy from the
 packed constant pool. Adjacent load/store pairs with constant addresses
 can share a copy when their complete ranges are disjoint and in bounds.
+The bulk-copy coalescer can track consecutive transfers across pure
+address calculations. A descending run with a dynamic source and a
+constant destination still needs a proof that the combined source and
+destination are disjoint. If the ranges can overlap, the earlier copy
+may supply bytes read by a later copy.
+
+Stores staged in a primitive array can also share a transfer across
+intervening linear-memory reads. Each skipped read must have a stable,
+private destination, fit in initialized memory or have a dominating bounds
+witness, and be disjoint from every deferred store. Bounds and staging
+liveness still govern the combined store. Disable this lookahead with
+`--without load_skipping_store_packing`.
+
+Four consecutive byte swaps can share two four-byte copies when both
+four-byte ranges are in bounds and their starts are congruent modulo four.
+The compiler meets the trailing-zero facts from each slot's initial value
+and all reachable writes. This preserves alignment on a loop back edge
+whose updates maintain the same low zero bits. Address expressions can
+also share a low-bit residue when they use the same version of a base with
+offsets that agree modulo four. Equal starts and disjoint ranges are both
+safe to swap in bulk. Disable these additional proofs with
+`--without relative_aligned_swaps`.
+
 A fused operation must preserve earlier writes if a later store would
 trap. A proven bound permits the bulk operation directly. Longer runs
 with a dynamic base can guard the bulk operation and execute the original
@@ -258,6 +281,7 @@ For memory32, the lowering also uses range information.
 
 - When `offset == 0`, the base slot is passed directly (a negative `Int32`,
   i.e., `base >= 2^31`, fails the array bounds check on its own).
+
 - When `offset > Int32.MaxValue` or a constant `base + offset > Int32.MaxValue`,
   the effective address is `-1`, which always traps.
 - When `0 < offset <= Int32.MaxValue` and `base` is dynamic and not already
@@ -271,6 +295,14 @@ For memory32, after a load or store through a local, normal execution proves tha
 unsigned base lies in `[0, Int32.MaxValue - offset]`. This also applies to
 offset zero. A later access can reuse this proof across branches when it
 holds on every incoming path. Assigning a new base replaces the proof.
+
+Udon forward analysis also records that a successful typed access checked
+its index for non-negativity. A direct signed comparison against a constant
+can establish the same fact on a successor entered through a single edge.
+When such a proof reaches a checked `Int32`-to-`UInt32` conversion, the
+optimizer can remove it if its result is dead. Assignments and opaque
+calls invalidate the affected facts. Disable this pass with
+`--without guard_elimination`.
 
 A call-free loop may check an invariant base once before its header.
 The eligible access must be unavoidable on entry. Pure integer operations
@@ -291,6 +323,16 @@ that value may be a pending load through the local itself (`p = p.next`
 computes `p + 8` from the old `p`) — and all of them at every label (other paths lead
 there) and after every call (the callee uses the same slots, and an extern
 may run another event of the behaviour).
+
+Executed EXTERN counts against `2f65ad7` use the stock fixture scenarios.
+
+| Pass | Workload | Baseline externs | Enabled externs | Externs with pass disabled |
+|---|---|---:|---:|---:|
+| `guard_elimination` | `wasm-bench-alloc-rs` | 113,047 | 113,045 | 113,047 |
+| `load_skipping_store_packing` | `bench-clbg-nbody` | 151,664 | 149,664 | 151,664 |
+| `relative_aligned_swaps` | `bench-algo-sort` | 106,716 | 84,778 | 106,716 |
+
+[Full benchmark results](benchmarks.md#address-guards-memory-transfers-and-halfword-locals)
 
 ## 6. Bulk memory
 

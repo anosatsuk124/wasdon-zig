@@ -706,7 +706,7 @@ pub fn select(t: *tr.Translator) tr.Error!void {
         try m.nodes.appendNTimes(a, .{}, f.unsigned.len);
         for (f.unsigned, f.local_types, 0..) |*v, ty, k| {
             const private = k >= f.ty.params.len or (!t.schedulerEntry(i) and !f.in_table and f.event_uses == 0);
-            v.* = private and (ty == .i32 or ty == .i64) and !f.bool_locals[k] and !f.byte_locals[k] and !(handles != null and handles.?.locals[i][k]);
+            v.* = private and (ty == .i32 or ty == .i64) and !f.bool_locals[k] and !f.byte_locals[k] and f.short_locals[k] == null and !(handles != null and handles.?.locals[i][k]);
         }
         if (!t.schedulerEntry(i) and !f.tail_target and !f.forwards_ra and !f.in_table and f.event_uses == 0 and f.ty.results.len == 1 and
             (f.ty.results[0] == .i32 or f.ty.results[0] == .i64) and !(handles != null and handles.?.results[i][0]))

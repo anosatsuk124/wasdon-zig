@@ -143,6 +143,7 @@ pub const Disable = struct {
     /// No byte operators or byte tests on bytes still in memory.
     byte_operators: bool = false,
     short_operators: bool = false,
+    short_locals: bool = false,
     unsigned_memory: bool = false,
     /// Recompute `local + offset` and sign flips every time.
     derived: bool = false,
@@ -157,6 +158,9 @@ pub const Disable = struct {
     offset_comparisons: bool = false,
     merge_copies: bool = false,
     scalable_liveness: bool = false,
+    guard_elimination: bool = false,
+    load_skipping_store_packing: bool = false,
+    relative_aligned_swaps: bool = false,
     merge_wrap_masks: bool = false,
     masked_negation: bool = false,
 };
@@ -219,6 +223,15 @@ pub fn zeroOf(type_name: []const u8) udon.asm_.Init {
     return .null_;
 }
 
+pub const Short = @import("liveness.zig").Short;
+
+pub fn shortArrayCtor(short: Short) []const u8 {
+    return if (short == .signed) "SystemInt16Array.__ctor__SystemInt32__SystemInt16Array" else "SystemUInt16Array.__ctor__SystemInt32__SystemUInt16Array";
+}
+pub fn shortArraySet(short: Short) []const u8 {
+    return if (short == .signed) "SystemInt16Array.__Set__SystemInt32_SystemInt16__SystemVoid" else "SystemUInt16Array.__Set__SystemInt32_SystemUInt16__SystemVoid";
+}
+
 pub const block_copy = "SystemBuffer.__BlockCopy__SystemArray_SystemInt32_SystemArray_SystemInt32_SystemInt32__SystemVoid";
 
 pub const RetMode = enum {
@@ -260,6 +273,7 @@ pub const Func = struct {
     /// `SystemBoolean` (`liveness.boolLocals`).
     bool_locals: []bool = &.{},
     byte_locals: []bool = &.{},
+    short_locals: []?Short = &.{},
     unsigned: []bool = &.{},
     parameter_facts: ?[]@import("dataflow.zig").Fact = null,
     unsigned_return: ?Sym = null,
@@ -337,6 +351,8 @@ pub const Translator = struct {
     /// One-element arrays used to turn a value into bytes for stores,
     /// indexed by `ValType`.
     store_arrays: [4]?Sym = @splat(null),
+    short_arrays: [2]?Sym = @splat(null),
+    short_store_sites: [2]usize = @splat(0),
     /// Slots for recently computed `local ± constant` values
     /// (`Lowerer.derived`). They are shared by every function: nothing in
     /// them outlives a call.
@@ -558,6 +574,9 @@ pub const Translator = struct {
             .offset_comparisons = !self.options.disable.offset_comparisons,
             .merge_copies = !self.options.disable.merge_copies,
             .scalable_liveness = !self.options.disable.scalable_liveness,
+            .guard_elimination = !self.options.disable.guard_elimination,
+            .load_skipping_store_packing = !self.options.disable.load_skipping_store_packing,
+            .relative_aligned_swaps = !self.options.disable.relative_aligned_swaps,
             .merge_wrap_masks = !self.options.disable.merge_wrap_masks,
             .masked_negation = !self.options.disable.masked_negation,
         });
@@ -886,6 +905,8 @@ pub const Translator = struct {
             if (self.options.disable.bool_locals) @memset(f.bool_locals, false);
             f.byte_locals = try @import("liveness.zig").byteLocals(a, f.ty.params.len, f.local_types, code.body);
             if (self.options.disable.byte_operators or self.options.disable.pending_loads) @memset(f.byte_locals, false);
+            const narrow = @import("liveness.zig");
+            f.short_locals = try narrow.shortLocals(a, f.ty.params.len, f.local_types, code.body, f.bool_locals, f.byte_locals, !self.options.disable.short_locals and !self.options.disable.short_operators and !self.options.disable.pending_loads, &self.short_store_sites);
             f.unsigned = try a.alloc(bool, n_locals);
             @memset(f.unsigned, false);
         }
@@ -893,7 +914,7 @@ pub const Translator = struct {
         for (self.funcs, 0..) |*f, i| {
             if (f.import != null or !f.reachable) continue;
             for (f.locals, f.local_types, f.bool_locals, f.byte_locals, 0..) |*s, ty, is_bool, is_byte, li| {
-                const repr = if (is_bool) "SystemBoolean" else if (is_byte) "SystemByte" else if (f.unsigned[li]) uintType(ty) else udonType(ty);
+                const repr = if (is_bool) "SystemBoolean" else if (is_byte) "SystemByte" else if (f.short_locals[li]) |short| short.repr() else if (f.unsigned[li]) uintType(ty) else udonType(ty);
                 s.* = try self.declareValue(ty, .{
                     .name = try self.name("__{s}_{c}{d}__", .{ f.name, @as(u8, if (li < f.ty.params.len) 'P' else 'L'), li }),
                     .type_name = repr,
@@ -1348,6 +1369,13 @@ pub const Translator = struct {
         return sym;
     }
 
+    pub fn shortArray(self: *Translator, short: Short) Error!Sym {
+        return self.once(&self.short_arrays[@intFromEnum(short)], if (short == .signed)
+            .{ .name = "__st_i16", .type_name = "SystemInt16Array" }
+        else
+            .{ .name = "__st_u16", .type_name = "SystemUInt16Array" });
+    }
+
     pub fn unsignedArray(self: *Translator, ty: ValType) Error!Sym {
         const slot = &self.unsigned_arrays[typeIndex(ty)];
         return self.once(slot, if (ty == .i32) .{ .name = "__st_u32", .type_name = "SystemUInt32Array" } else .{ .name = "__st_u64", .type_name = "SystemUInt64Array" });
@@ -1402,7 +1430,7 @@ pub const Translator = struct {
         if (!g.found_existing) {
             const ty = if (unsigned) "SystemUInt16" else "SystemInt16";
             const sym = try self.a.declare(.{ .name = try self.name("__c_{s}16_{x}", .{ if (unsigned) "u" else "i", bits }), .type_name = ty });
-            try self.pooled.append(self.arena(), .{
+            if (bits != 0) try self.pooled.append(self.arena(), .{
                 .sym = sym,
                 .offset = try self.poolOffset(2, bits),
                 .read = if (unsigned) "SystemBitConverter.__ToUInt16__SystemByteArray_SystemInt32__SystemUInt16" else "SystemBitConverter.__ToInt16__SystemByteArray_SystemInt32__SystemInt16",
@@ -1762,6 +1790,7 @@ pub const Translator = struct {
             "SystemDoubleArray.__ctor__SystemInt32__SystemDoubleArray",
         };
         for (self.unsigned_arrays, [_][]const u8{ "SystemUInt32Array.__ctor__SystemInt32__SystemUInt32Array", "SystemUInt64Array.__ctor__SystemInt32__SystemUInt64Array" }) |slot, ctor| if (slot) |sym| try a.call(ctor, &.{ c1, sym });
+        for (self.short_arrays, [_]Short{ .signed, .unsigned }) |slot, short| if (slot) |sym| try a.call(shortArrayCtor(short), &.{ c1, sym });
         for (self.store_arrays, array_ctors) |slot, ctor| if (slot) |s| try a.call(ctor, &.{ c1, s });
         if (self.utf8) |s| try a.call("SystemTextEncoding.__get_UTF8__SystemTextEncoding", &.{s});
         if (self.bool_true) |s| try a.call("SystemInt32.__op_Equality__SystemInt32_SystemInt32__SystemBoolean", &.{ c0, c0, s });

@@ -1961,6 +1961,53 @@ at 32 MiB and checks that dead-write elimination and merge-copy
 retargeting still run. The workload tables measure generated Udon code
 and VM counters.
 
+## Address guards, memory transfers, and halfword locals
+
+The baseline is `2f65ad7` from PR #18. Both revisions used Zig 0.16.0,
+`-Doptimize=ReleaseFast`, the same node catalog, and the stock fixture
+scenarios. The interpreter suite also enabled `-Drust -Drhai -Dmruby`.
+Each pair gives baseline → current. A single number is the shared value.
+
+### Suite totals
+
+| Workload | Heap slots | Static instructions | Code bytes | Executed instructions | Executed externs | Weighted cost |
+|---|---:|---:|---:|---:|---:|---:|
+| `std-bench` (14 workloads) | 2,589 → 2,588 | 29,895 → 29,769 | 235,884 → 234,876 | 5,276,969 → 5,170,946 | 1,112,900 → 1,088,961 | 13,468,603 → 13,139,401 |
+| `all` (27 workloads) | 7,968 → 7,973 | 109,957 → 109,819 | 860,444 → 859,344 | 28,627,608 → 28,521,582 | 6,188,022 → 6,164,083 | 73,630,751 → 73,301,548 |
+| `examples --filter bench` with Rust, Rhai and mruby (13 workloads) | 66,315 → 66,376 | 1,819,185 → 1,819,061 | 14,167,856 → 14,166,876 | 719,306,084 → 719,300,206 | 134,740,431 → 134,738,506 | 1,816,254,047 → 1,816,238,586 |
+
+### Changed workloads
+
+| Workload | Heap slots | Static instructions | Code bytes | Executed instructions | Executed externs | Weighted cost |
+|---|---:|---:|---:|---:|---:|---:|
+| `wasi-hello` | 1,552 → 1,558 | 33,406 → 33,394 | 261,480 → 261,388 | 41,421 → 41,418 | 7,541 | 92,721 → 92,720 |
+| `bench-embench-fsm` | 118 | 600 → 594 | 4,688 → 4,640 | 471,631 → 471,628 | 88,604 → 88,603 | 1,115,099 → 1,115,091 |
+| `bench-algo-sort` | 125 → 124 | 902 → 842 | 7,100 → 6,620 | 502,508 → 408,488 | 106,716 → 84,778 | 1,385,705 → 1,100,511 |
+| `bench-clbg-nbody` | 190 | 1,576 → 1,516 | 12,520 → 12,040 | 663,949 → 651,949 | 151,664 → 149,664 | 1,879,253 → 1,835,253 |
+| `wasm-bench-alloc-rs` | 611 → 610 | 10,039 → 10,037 | 78,580 → 78,564 | 554,818 → 554,813 | 113,047 → 113,045 | 1,432,967 → 1,432,956 |
+| `bench-wasi-rs` | 2,345 → 2,346 | 63,594 | 496,824 | 536,276 | 92,872 | 1,159,266 |
+| `rhai-bench-rs` | 44,918 → 44,938 | 1,216,785 → 1,216,679 | 9,461,500 → 9,460,664 | 602,622,205 → 602,618,097 | 108,499,736 → 108,498,402 | 1,500,859,526 → 1,500,848,778 |
+| `mruby-bench` | 14,388 → 14,429 | 473,061 → 473,045 | 3,701,524 → 3,701,396 | 108,622,316 → 108,620,551 | 24,791,765 → 24,791,176 | 296,829,813 → 296,825,111 |
+
+### Per-pass ablations
+
+Each run used the Rust, Rhai and mruby build and disabled one pass with
+`--without`. Differences are relative to the fully enabled build.
+A positive delta is an increase with that pass disabled. The table
+includes every changed workload from the baseline suites.
+
+| Disabled pass | Workload | Heap slots | Static instructions | Code bytes | Executed instructions | Executed externs | Weighted cost |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `guard_elimination` | `wasm-bench-alloc-rs` | 0 | +3 | +24 | +6 | +2 | +16 |
+| `guard_elimination` | `mruby-bench` | 0 | +3 | +24 | 0 | 0 | 0 |
+| `load_skipping_store_packing` | `bench-clbg-nbody` | 0 | +60 | +480 | +12,000 | +2,000 | +44,000 |
+| `relative_aligned_swaps` | `bench-algo-sort` | +1 | +60 | +480 | +94,020 | +21,938 | +285,194 |
+| `short_locals` | `wasi-hello` | -6 | +12 | +92 | +3 | 0 | +1 |
+| `short_locals` | `wasm-bench-alloc-rs` | +1 | -1 | -8 | -1 | 0 | -5 |
+| `short_locals` | `bench-wasi-rs` | -1 | 0 | 0 | 0 | 0 | 0 |
+| `short_locals` | `rhai-bench-rs` | -20 | +106 | +836 | +4,108 | +1,334 | +10,748 |
+| `short_locals` | `mruby-bench` | -41 | +13 | +104 | +1,765 | +589 | +4,702 |
+
 ## How the numbers are produced
 
 ```sh

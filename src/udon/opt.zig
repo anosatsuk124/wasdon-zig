@@ -16,6 +16,9 @@ pub const Options = struct {
     merge_wrap_masks: bool = true,
     masked_negation: bool = true,
     scalable_liveness: bool = true,
+    guard_elimination: bool = true,
+    load_skipping_store_packing: bool = true,
+    relative_aligned_swaps: bool = true,
 };
 
 const Group = struct {
@@ -23,6 +26,7 @@ const Group = struct {
     ins: Instr,
     count: u8,
     deleted: bool = false,
+    safe_guard: bool = false,
 };
 
 const Block = struct {
@@ -93,6 +97,7 @@ const Pass = struct {
     stage_exposed: []bool = &.{},
     exposed: []bool = &.{},
     advanced_memory: bool = false,
+    slot_zeros: []const u6 = &.{},
     swap_word: Sym = none,
     saved_address: Sym = none,
     mask_slots: std.AutoHashMapUnmanaged(Sym, void) = .empty,
@@ -212,11 +217,16 @@ const Pass = struct {
             init = dest;
         }
         const b = p.blocks.items[init orelse return null];
+        var found = false;
         for (p.groups.items, 0..) |g, i| {
             var w = p.masks(g).write;
-            while (w != 0) if (p.operands(g)[take(&w)].arg == flag and i != b.lo) return null;
+            while (w != 0) {
+                if (p.operands(g)[take(&w)].arg != flag) continue;
+                if (found or i < b.lo or i >= b.hi) return null;
+                found = true;
+            }
         }
-        return init;
+        return if (found) init else null;
     }
 
     // A pooled Int64 has two possible values: its zero default and the
@@ -688,6 +698,8 @@ const Range = struct {
     }
 };
 
+const Residue = struct { base: u64, offset: u2 = 0 };
+
 const Fact = struct {
     at: u32 = 0,
     alias: Sym = none,
@@ -701,6 +713,7 @@ const Fact = struct {
     zeros: u6 = 0,
     nonnegative: bool = false,
     checked_nonnegative: u32 = 0,
+    residue: ?Residue = null,
     fits_i32: bool = false,
     one_bit: bool = false,
     conversion: ?effects.Conversion = null,
@@ -720,6 +733,7 @@ const Forward = struct {
     exprs: Scoped(Expr),
     loads: Scoped(MemValue),
     clock: u32 = 0,
+    block_id: u32 = none,
     epoch: u32 = 0,
     wheel: u32 = 0,
     bounds: Scoped(MemValue),
@@ -775,8 +789,23 @@ const Forward = struct {
     fn zeros(f: *const Forward, s: Sym) u6 {
         if (f.bits(s)) |x| return @ctz(x);
         const v = f.fact(s);
-        return if (v.at > f.epoch) v.zeros else 0;
+        const global = if (s < f.p.slot_zeros.len) f.p.slot_zeros[s] else 0;
+        return @max(global, if (v.at > f.epoch) v.zeros else 0);
     }
+    fn residue(f: *const Forward, s: Sym) Residue {
+        const v = f.fact(s);
+        if (v.at > f.epoch) if (v.residue) |rel| return rel;
+        return .{ .base = f.number(s) };
+    }
+
+    fn checkedIndex(f: *Forward, index: Sym) !void {
+        if (index >= f.slots.items.len or !f.p.stable(index) or
+            !same(f.p.a.vars.items[index].type_name, i32_type) or f.nonnegative(index)) return;
+        var fact_ = f.fact(index);
+        fact_.checked_nonnegative = f.clock;
+        try f.write(index, fact_);
+    }
+
     fn nonnegative(f: *const Forward, s: Sym) bool {
         if (f.bits(s)) |x| return x <= std.math.maxInt(i32);
         const v = f.fact(s);
@@ -796,6 +825,8 @@ const Forward = struct {
         v.allocated = false;
         v.previous = null;
         v.zeros = if (typed) f.zeros(src) else 0;
+        if (f.p.slot_zeros.len != 0 and typed and same(f.p.a.vars.items[src].type_name, i32_type))
+            v.residue = f.residue(src);
         v.nonnegative = typed and f.nonnegative(src);
         return v;
     }
@@ -834,6 +865,13 @@ const Forward = struct {
             return true;
         }
         if (info.converts_u32) {
+            if (f.p.options.guard_elimination and !f.p.visible[args[1].arg] and f.nonnegative(a)) {
+                g.safe_guard = true;
+                if (f.p.deadAfter(args[1].arg, at + 1, end)) {
+                    g.deleted = true;
+                    return true;
+                }
+            }
             const x = f.bits(a) orelse return false;
             if (x > std.math.maxInt(i32)) return false;
             try f.copy(g, try f.p.literal(x, .unsigned), args[1].arg);
@@ -935,13 +973,17 @@ const Forward = struct {
         const y = f.bits(b);
         const za = f.zeros(a);
         const zb = f.zeros(b);
-        v.zeros = switch (op) {
-            .add, .sub => @min(za, zb),
-            .mul => @min(32, za +| zb),
-            .and_ => @max(za, zb),
-            .shl => if (y) |k| @min(32, za +| @as(u5, @truncate(k))) else za,
-            else => 0,
-        };
+        v.zeros = scalarZeros(op, za, zb, y);
+        if (f.p.slot_zeros.len != 0 and (op == .add or op == .sub)) {
+            if (zb >= 2 or y != null) {
+                v.residue = f.residue(a);
+                const off: u2 = @truncate(y orelse 0);
+                if (op == .add) v.residue.?.offset +%= off else v.residue.?.offset -%= off;
+            } else if (op == .add and (za >= 2 or x != null)) {
+                v.residue = f.residue(b);
+                v.residue.?.offset +%= @truncate(x orelse 0);
+            }
+        }
         if (op == .and_) {
             v.nonnegative = f.nonnegative(a) or f.nonnegative(b);
             v.one_bit = x == 1 or y == 1;
@@ -981,7 +1023,7 @@ const Forward = struct {
     }
 
     fn insideInitialMemory(f: *const Forward, r: Range) bool {
-        return r.arr == f.p.memory and r.addr.base == none and r.addr.off >= 0 and
+        return f.block_id != f.p.init_block and r.arr == f.p.memory and r.addr.base == none and r.addr.off >= 0 and
             @as(i64, r.addr.off) + r.width <= f.p.memory_min;
     }
 
@@ -1148,6 +1190,8 @@ const Forward = struct {
                 try f.write(result, .{ .at = f.clock });
                 try f.remember(loc, result);
                 try f.witness(loc, none);
+                if (f.p.options.guard_elimination and arr == f.p.memory and args[1].arg != result)
+                    try f.checkedIndex(args[1].arg);
             } else {
                 if (f.saved(loc, result) == result and std.mem.startsWith(u8, f.p.a.vars.items[arr].name, "__st_")) {
                     g.deleted = true;
@@ -1159,6 +1203,8 @@ const Forward = struct {
                 try f.invalidate(loc);
                 try f.remember(loc, result);
                 try f.witness(loc, i);
+                if (f.p.options.guard_elimination and arr == f.p.memory)
+                    try f.checkedIndex(args[1].arg);
             }
             return;
         }
@@ -1181,6 +1227,7 @@ const Forward = struct {
                     // its representation, including a partial-width copy.
                     const t = f.p.a.vars.items[arr].type_name;
                     const size: u32 = switch (src.family) {
+                        .i16_, .u16_ => 2,
                         .i32_, .u32_, .f32_ => 4,
                         .i64_, .u64_, .f64_ => 8,
                         else => 0,
@@ -1220,6 +1267,10 @@ const Forward = struct {
         }
         try f.invalidate(loc);
         if (well_typed) {
+            if (f.p.options.guard_elimination and is_bulk) {
+                if (loc.arr == f.p.memory) try f.checkedIndex(args[di + 1].arg);
+                if (e == .block_copy and arr == f.p.memory) try f.checkedIndex(args[1].arg);
+            }
             try f.witness(loc, i);
             if (store.src) |src| try f.witness(src, i);
         }
@@ -1318,8 +1369,8 @@ const Forward = struct {
         clock: u32,
         exposed_write: bool = false,
 
-        fn init(f: *Forward, start: u32, end: u32) Lookahead {
-            return .{ .f = f, .pos = start, .end = @min(end, start +| 96), .undo = f.slots.undo.items.len, .clock = f.clock };
+        fn init(f: *Forward, start: u32, end: u32, window: u32) Lookahead {
+            return .{ .f = f, .pos = start, .end = @min(end, start +| window), .undo = f.slots.undo.items.len, .clock = f.clock };
         }
         fn restore(w: *Lookahead) void {
             w.f.slots.restore(w.undo);
@@ -1356,13 +1407,35 @@ const Forward = struct {
     const Lane = struct {
         set: u32,
         copy: u32,
-        addr: Addr,
+        loc: Range,
         base_number: u64,
         index: Sym,
         index_number: u64,
         bounded: bool,
         lower_valid: bool,
     };
+
+    fn nextPackedStore(f: *Forward, w: *Lookahead, prior: []const Lane) !?u32 {
+        const p = f.p;
+        while (try w.next(false)) |i| {
+            const g = p.groups.items[i];
+            if (!p.options.load_skipping_store_packing or prior.len == 0 or g.ins.op != .extern_) return i;
+            const e = p.effect(g);
+            if (e != .get and e != .read) return i;
+            const args = p.operands(g);
+            const dst = args[2].arg;
+            if (f.read(args[0].arg) != p.memory or p.visible[dst] or !p.stable(dst)) return i;
+            const loc = f.range(p.memory, f.read(args[1].arg), if (e == .get) 1 else p.infos[g.ins.arg].width);
+            if (loc.width == 0 or (!f.insideInitialMemory(loc) and !f.checkBounds(loc, null, true))) return i;
+            for (prior) |lane| {
+                const base = lane.loc.addr.base;
+                if ((base != none and f.number(base) != lane.base_number) or loc.overlaps(lane.loc)) return i;
+            }
+            if (p.exposed[dst]) w.exposed_write = true;
+            try f.write(dst, .{ .at = f.clock });
+        }
+        return null;
+    }
 
     fn packStores(f: *Forward, at: u32, end: u32) !void {
         const p = f.p;
@@ -1372,14 +1445,14 @@ const Forward = struct {
         const info = &p.infos[first.ins.arg];
         const width = info.width;
         if (width != 4 and width != 8) return;
-        var w = Lookahead.init(f, at, end);
+        var w = Lookahead.init(f, at, end, if (p.options.load_skipping_store_packing) 128 else 96);
         defer w.restore();
         var lanes: [8]Lane = undefined;
         var best: usize = 0;
         var low_index: Sym = none;
         var low_off: i32 = 0;
         for (&lanes, 0..) |*lane, i| {
-            const si = (try w.next(false)) orelse break;
+            const si = (try f.nextPackedStore(&w, lanes[0..i])) orelse break;
             const set = p.groups.items[si];
             if (set.ins.op != .extern_ or set.ins.arg != first.ins.arg or p.effect(set) != .set) break;
             const s = p.operands(set);
@@ -1394,48 +1467,48 @@ const Forward = struct {
             const loc = f.range(p.memory, index, width);
             const a = loc.addr;
             const root = if (a.base == none) 0 else f.number(a.base);
-            if (i != 0 and (lanes[0].addr.base != a.base or root != lanes[0].base_number)) break;
-            lane.* = .{ .set = si, .copy = ci, .addr = a, .base_number = root, .index = index, .index_number = f.number(index), .bounded = f.checkBounds(loc, null, true), .lower_valid = f.nonnegative(index) or
+            if (i != 0 and (lanes[0].loc.addr.base != a.base or root != lanes[0].base_number)) break;
+            lane.* = .{ .set = si, .copy = ci, .loc = loc, .base_number = root, .index = index, .index_number = f.number(index), .bounded = f.checkBounds(loc, null, true), .lower_valid = f.nonnegative(index) or
                 (a.base != none and a.off >= 0 and f.nonnegative(a.base)) };
             var lo = lane;
             var hi = lane;
             var bounded = true;
             var duplicate = false;
             for (lanes[0 .. i + 1], 0..) |*x, j| {
-                if (j < i and x.addr.off == a.off) duplicate = true;
-                if (@mod(@as(i64, x.addr.off) - a.off, width) != 0) duplicate = true;
-                if (x.addr.off < lo.addr.off) lo = x;
-                if (x.addr.off > hi.addr.off) hi = x;
+                if (j < i and x.loc.addr.off == a.off) duplicate = true;
+                if (@mod(@as(i64, x.loc.addr.off) - a.off, width) != 0) duplicate = true;
+                if (x.loc.addr.off < lo.loc.addr.off) lo = x;
+                if (x.loc.addr.off > hi.loc.addr.off) hi = x;
                 bounded = bounded and x.bounded;
             }
             if (duplicate) break;
-            if (i == 0 or @as(i64, hi.addr.off) - lo.addr.off != i * width) continue;
+            if (i == 0 or @as(i64, hi.loc.addr.off) - lo.loc.addr.off != i * width) continue;
             // If the highest access succeeds, all lower indices are valid
             // when the low end is nonnegative. A nonnegative base plus
             // nonnegative offsets cannot wrap through unsigned zero.
             // Aligned bases put both offsets in the same signed half when
             // they lie in the same alignment unit.
             const alignment: i64 = if (a.base != none) @as(i64, 1) << f.zeros(a.base) else 1;
-            const same_unit = @divFloor(@as(i64, hi.addr.off), alignment) == @divFloor(@as(i64, lo.addr.off), alignment);
+            const same_unit = @divFloor(@as(i64, hi.loc.addr.off), alignment) == @divFloor(@as(i64, lo.loc.addr.off), alignment);
             if (!bounded) {
                 // A fault may end this event and leave element zero or an
                 // intervening scalar write visible to the next event.
                 if (w.exposed_write or p.stage_exposed[buf]) continue;
-                const whole: Range = .{ .arr = p.memory, .addr = lo.addr, .width = @intCast((i + 1) * width), .family = .byte };
+                const whole: Range = .{ .arr = p.memory, .addr = lo.loc.addr, .width = @intCast((i + 1) * width), .family = .byte };
                 if (!f.insideInitialMemory(whole) and (hi.copy != lanes[0].copy or (!lo.lower_valid and !same_unit))) continue;
             }
             if (lane.copy != lo.copy and !p.stageDeadAfter(buf, ci + 1, end)) continue;
-            const base = lo.addr.base;
-            const start = if (f.number(lo.index) == lo.index_number) lo.index else if (base != none and lo.addr.off == 0 and f.number(base) == root) base else p.saved_address;
+            const base = lo.loc.addr.base;
+            const start = if (f.number(lo.index) == lo.index_number) lo.index else if (base != none and lo.loc.addr.off == 0 and f.number(base) == root) base else p.saved_address;
             best = i + 1;
             low_index = start;
-            low_off = lo.addr.off;
+            low_off = lo.loc.addr.off;
         }
         if (best < 2) return;
         for (lanes[0..best], 0..) |lane, i| {
-            p.operands(p.groups.items[lane.set])[1].arg = try p.literal(@intCast(@divExact(@as(i64, lane.addr.off) - low_off, width)), .signed);
+            p.operands(p.groups.items[lane.set])[1].arg = try p.literal(@intCast(@divExact(@as(i64, lane.loc.addr.off) - low_off, width)), .signed);
             const transfer = &p.groups.items[lane.copy];
-            if (low_index == p.saved_address and lane.addr.off == low_off) {
+            if (low_index == p.saved_address and lane.loc.addr.off == low_off) {
                 transfer.ins = .{ .op = .copy };
                 transfer.count = 2;
                 const args = p.operands(transfer.*);
@@ -1459,8 +1532,10 @@ const Forward = struct {
         const p = f.p;
         const buf = p.a.find("__st_i32").?;
         const zero = p.literals.get(.{ .bits = 0, .kind = .signed }) orelse return;
-        if (!f.checkBounds(f.range(buf, zero, 1), null, true)) return;
-        var w = Lookahead.init(f, at, end);
+        const initialized = p.options.relative_aligned_swaps and p.init_block != none and f.block_id != p.init_block and
+            p.stages[buf] >= p.blocks.items[p.init_block].lo and p.stages[buf] < p.blocks.items[p.init_block].hi;
+        if (!initialized and !f.checkBounds(f.range(buf, zero, 1), null, true)) return;
+        var w = Lookahead.init(f, at, end, 96);
         defer w.restore();
         var groups: [4][3]u32 = undefined;
         var temps: [4]Sym = undefined;
@@ -1468,6 +1543,8 @@ const Forward = struct {
         var roots: [2]u64 = undefined;
         var indices: [2]Sym = undefined;
         var b_number: u64 = undefined;
+        var aligned: [2]bool = undefined;
+        var residues: [2]Residue = undefined;
         for (&groups, 0..) |*lane, k| {
             for (lane, 0..) |*pos, j| {
                 pos.* = (try w.next(true)) orelse return;
@@ -1496,7 +1573,9 @@ const Forward = struct {
                     const root = if (a.base == none) 0 else f.number(a.base);
                     if (k == 0 and j == side) {
                         const loc = f.range(p.memory, index, 4);
-                        if (f.zeros(index) < 2 or (!f.insideInitialMemory(loc) and !f.checkBounds(loc, null, true))) return;
+                        if (!f.insideInitialMemory(loc) and !f.checkBounds(loc, null, true)) return;
+                        aligned[side] = f.zeros(index) >= 2;
+                        residues[side] = f.residue(index);
                         starts[side] = a;
                         roots[side] = root;
                         indices[side] = index;
@@ -1507,6 +1586,8 @@ const Forward = struct {
                 if (j == 0) try f.write(temps[k], .{ .at = f.clock });
             }
         }
+        if (!(aligned[0] and aligned[1]) and
+            !(p.options.relative_aligned_swaps and std.meta.eql(residues[0], residues[1]))) return;
         for (temps) |s| if (!p.deadAfter(s, w.pos, end)) return;
         if (!p.stageDeadAfter(buf, w.pos, end)) return;
         for (groups) |lane| for (lane) |pos| {
@@ -1713,7 +1794,43 @@ const Forward = struct {
         }
     }
 
+    fn refineBranch(f: *Forward, graph: Graph, b: u32, parent: u32) !void {
+        const preds = graph.pred.of(b);
+        if (preds.len != 1 or preds[0] != parent) return;
+        const p = f.p;
+        const block_ = p.blocks.items[parent];
+        var i = block_.hi;
+        while (i > block_.lo and p.groups.items[i - 1].deleted) i -= 1;
+        if (i < block_.lo + 2) return;
+        const branch = p.groups.items[i - 1];
+        if (branch.ins.op != .jump_if_false) return;
+        const taken = branch.ins.arg == none or p.label_block[branch.ins.arg] != b;
+        i -= 1;
+        while (i > block_.lo and p.groups.items[i - 1].deleted) i -= 1;
+        if (i == block_.lo) return;
+        const cmp = p.groups.items[i - 1];
+        if (cmp.ins.op != .extern_ or p.effect(cmp) != .pure) return;
+        const info = p.operationInfo(cmp.ins);
+        const op = info.int_op orelse return;
+        if (!op.comparison() or !same(info.types[0], i32_type)) return;
+        const args = p.operands(cmp);
+        if (args[2].arg != p.operands(branch)[0].arg) return;
+        const swapped = f.bits(args[1].arg) == null;
+        const k: i32 = @bitCast(f.bits(args[@intFromBool(!swapped)].arg) orelse return);
+        const greater = switch (op) {
+            .gt, .ge => !swapped,
+            .lt, .le => swapped,
+            else => return,
+        };
+        const strict = (op == .gt or op == .lt) == taken;
+        if (greater == taken and k >= @as(i32, if (strict) -1 else 0))
+            try f.checkedIndex(args[@intFromBool(swapped)].arg);
+    }
+
     fn run(p: *Pass) !void {
+        if (p.advanced_memory and p.swap_word != none and p.options.relative_aligned_swaps)
+            p.slot_zeros = try slotZeros(p);
+        defer p.slot_zeros = &.{};
         var f: Forward = .{
             .p = p,
             .slots = .{ .items = try filled(p.mem, Fact, p.visible.len, .{}) },
@@ -1740,12 +1857,70 @@ const Forward = struct {
             top.child += 1;
             const saved_mark = f.mark();
             f.clock += 1;
-            if (b >= root or dom.parent[b] >= root) f.epoch = f.clock else try f.join(graph, b, dom.parent[b], seen);
-            if (b < root and p.blocks.items[b].reachable) try f.block(p.blocks.items[b]);
+            if (b >= root or dom.parent[b] >= root) {
+                f.epoch = f.clock;
+            } else {
+                try f.join(graph, b, dom.parent[b], seen);
+                if (p.options.guard_elimination and !p.reflects_heap) try f.refineBranch(graph, b, dom.parent[b]);
+            }
+            if (b < root and p.blocks.items[b].reachable) {
+                f.block_id = b;
+                try f.block(p.blocks.items[b]);
+            }
             try stack.append(p.mem, .{ .b = b, .mark = saved_mark });
         }
     }
 };
+
+fn scalarZeros(op: effects.IntOp, a: u6, b: u6, shift: ?u32) u6 {
+    return switch (op) {
+        .add, .sub => @min(a, b),
+        .mul => @min(32, a +| b),
+        .and_ => @max(a, b),
+        .shl => if (shift) |k| @min(32, a +| @as(u5, @truncate(k))) else a,
+        else => 0,
+    };
+}
+
+// Meet the initial value and each reachable write to a private slot. The
+// monotone iteration preserves alignment on self-updates across back edges.
+fn slotZeros(p: *Pass) ![]const u6 {
+    const zeros = try filled(p.mem, u6, p.visible.len, 0);
+    for (p.a.vars.items, zeros, 0..) |v, *z, i| {
+        if (!p.stable(@intCast(i)) or !same(v.type_name, i32_type)) continue;
+        if (((i < p.immutable.len and p.immutable[i]) or !p.visible[i]) and v.init == .int32)
+            z.* = @ctz(@as(u32, @bitCast(v.init.int32)));
+    }
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (p.blocks.items) |b| {
+            if (!b.reachable) continue;
+            for (p.groups.items[b.lo..b.hi]) |g| {
+                if (g.deleted) continue;
+                const args = p.operands(g);
+                var writes = p.masks(g).write;
+                while (writes != 0) {
+                    const dst = args[take(&writes)].arg;
+                    if (zeros[dst] == 0) continue;
+                    const n: u6 = if (g.ins.op == .copy and g.count == 2)
+                        zeros[args[0].arg]
+                    else if (g.ins.op == .extern_ and p.effect(g) == .pure)
+                        if (p.infos[g.ins.arg].int_op) |op|
+                            if (!op.comparison()) scalarZeros(op, zeros[args[0].arg], zeros[args[1].arg], if (p.constI32(args[1].arg)) |k| @bitCast(k) else null) else 0
+                        else
+                            0
+                    else
+                        0;
+                    if (n >= zeros[dst]) continue;
+                    zeros[dst] = n;
+                    changed = true;
+                }
+            }
+        }
+    }
+    return zeros;
+}
 
 const Graph = struct {
     const Edge = struct { from: u32, to: u32 };
@@ -2211,7 +2386,7 @@ const Backwards = struct {
                 const args = p.operands(g.*);
                 const effect = if (g.ins.op == .extern_) p.effect(g.*) else .unknown;
                 const copy = g.ins.op == .copy and g.count == 2;
-                if (copy or effect == .pure) {
+                if (copy or effect == .pure or g.safe_guard) {
                     if (!s.needed(args[args.len - 1].arg)) {
                         g.deleted = true;
                         continue;
@@ -4014,6 +4189,185 @@ test "word swaps require dominated bounds, four-byte alignment and dead byte res
         try executeProbe(&a, "__G__memory", pos, 10, case == .later_fault);
         if (case == .live_byte) try execute(&a, "live", 0);
     }
+}
+
+test "successful memory accesses and branch edges discharge only dead address guards" {
+    const Case = enum { prior_guard, prior_load, prior_store, true_edge, false_edge, false_edge_negative, live, negative };
+    for (std.enums.values(Case)) |case| for ([_]bool{ false, true }) |off| {
+        var a: Asm = .init(testing.allocator);
+        defer a.deinit();
+        const negative = case == .negative or case == .false_edge_negative;
+        const x = try integer(&a, "input", if (negative) -1 else 4);
+        const out = try integer(&a, "result", 0);
+        const zero = try integer(&a, "__c_zero", 0);
+        const len = try integer(&a, "__c_len", 16);
+        const guard = try a.declare(.{ .name = "guard", .type_name = "SystemUInt32", .call_scratch = true });
+        const first = try slot(&a, "first", "SystemUInt32");
+        const live = try slot(&a, "live", "SystemUInt32");
+        const memory = try slot(&a, "__G__memory", "SystemByteArray");
+        const byte = try slot(&a, "byte", "SystemByte");
+        const cond = try slot(&a, "cond", "SystemBoolean");
+        const dest = try a.newLabel();
+        const exit = try a.newLabel();
+        try a.exportHere("Go");
+        switch (case) {
+            .prior_guard => {
+                try a.call(guard_u32, &.{ x, first });
+                const replacement = try a.declare(.{ .name = "__c_replacement", .type_name = "SystemUInt32", .init = .{ .uint32 = 0 } });
+                try a.copy(replacement, first);
+            },
+            .prior_load, .prior_store, .live => {
+                try a.call(byte_ctor, &.{ len, memory });
+                if (case == .prior_store) try a.call(byte_set, &.{ memory, x, byte }) else try a.call(byte_get, &.{ memory, x, byte });
+            },
+            .true_edge, .false_edge, .false_edge_negative => {
+                const false_edge = case != .true_edge;
+                const name = if (false_edge)
+                    "SystemInt32.__op_LessThan__SystemInt32_SystemInt32__SystemBoolean"
+                else
+                    "SystemInt32.__op_GreaterThanOrEqual__SystemInt32_SystemInt32__SystemBoolean";
+                const threshold = if (case == .false_edge_negative) try integer(&a, "__c_neg", -2) else zero;
+                try a.call(name, &.{ x, threshold, cond });
+                try a.jumpIfFalse(cond, if (false_edge) dest else exit);
+                if (false_edge) try a.jump(exit);
+                a.bind(dest);
+            },
+            else => {},
+        }
+        try a.call(guard_u32, &.{ x, guard });
+        if (case == .live) try a.copy(guard, live);
+        try a.copy(len, out);
+        a.bind(exit);
+        try a.jump(none);
+        try optimizeWithOptions(&a, .{ .guard_elimination = !off });
+        const prior_access = case == .prior_load or case == .prior_store or case == .true_edge or case == .false_edge;
+        const count: u32 = if (case == .prior_guard and off) 2 else @intFromBool(off or !prior_access);
+        try testing.expectEqual(count, calls(&a, guard_u32));
+        try executeProbe(&a, "result", null, if (negative) 0 else 16, negative);
+        if (case == .live) try execute(&a, "live", 4);
+    };
+}
+
+test "store packing crosses bounded disjoint loads and preserves aliasing and fault order" {
+    const read = "SystemBitConverter.__ToDouble__SystemByteArray_SystemInt32__SystemDouble";
+    const add = "SystemDouble.__op_Addition__SystemDouble_SystemDouble__SystemDouble";
+    const set = "SystemDoubleArray.__Set__SystemInt32_SystemDouble__SystemVoid";
+    const ctor = "SystemDoubleArray.__ctor__SystemInt32__SystemDoubleArray";
+    const Case = enum { disjoint, aliasing, fault };
+    for (std.enums.values(Case)) |case| for ([_]bool{ false, true }) |off| {
+        var a: Asm = .init(testing.allocator);
+        defer a.deinit();
+        const mem = try slot(&a, "__G__memory", "SystemByteArray");
+        const stage = try slot(&a, "__st_f64", "SystemDoubleArray");
+        const v = try slot(&a, "__f_T0__", "SystemDouble");
+        const increment = try slot(&a, "increment", "SystemDouble");
+        const out = try slot(&a, "result", i32_type);
+        const zero = try integer(&a, "__c_zero", 0);
+        const one = try integer(&a, "__c_one", 1);
+        const eight = try integer(&a, "__c_eight", 8);
+        const sixteen = try integer(&a, "__c_sixteen", 16);
+        const input = try integer(&a, "__c_input", 24);
+        const size = try integer(&a, "__c_size", 32);
+        try a.exportHere("Go");
+        try a.call(byte_ctor, &.{ size, mem });
+        try a.call(ctor, &.{ one, stage });
+        try a.call("SystemConvert.__ToDouble__SystemInt32__SystemDouble", &.{ one, increment });
+        for ([_]Sym{ zero, eight, sixteen }, 0..) |idx, i| {
+            const src = if (i == 1) switch (case) {
+                .aliasing => zero,
+                .fault => size,
+                .disjoint => input,
+            } else input;
+            try a.call(read, &.{ mem, src, v });
+            try a.call(add, &.{ v, increment, v });
+            try a.call(set, &.{ stage, zero, v });
+            try a.call(copy_bytes, &.{ stage, zero, mem, idx, eight });
+        }
+        try a.call(read, &.{ mem, eight, v });
+        try a.call("SystemConvert.__ToInt32__SystemDouble__SystemInt32", &.{ v, out });
+        try a.jump(none);
+        try optimizeWithOptions(&a, .{ .load_skipping_store_packing = !off });
+        if (case == .disjoint) {
+            try testing.expectEqual(@as(u32, if (off) 3 else 1), calls(&a, copy_bytes));
+            if (!off) for (a.code.items, 0..) |ins, i| {
+                if (ins.op == .extern_ and ins.arg == a.extern_ids.get(copy_bytes).?)
+                    try testing.expectEqual(@as(i32, 24), a.vars.items[a.code.items[i - 1].arg].init.int32);
+            };
+        }
+        if (case == .fault) {
+            try executeProbe(&a, "__G__memory", 7, 63, true);
+        } else try execute(&a, "result", if (case == .aliasing) 2 else 1);
+    };
+}
+
+test "word swaps use a shared low-bit residue and loop-carried alignment" {
+    const shift = "SystemInt32.__op_LeftShift__SystemInt32_SystemInt32__SystemInt32";
+    const gt = "SystemInt32.__op_GreaterThan__SystemInt32_SystemInt32__SystemBoolean";
+    const Case = enum { relative, loop_iv, partial };
+    for (std.enums.values(Case)) |case| for ([_]bool{ false, true }) |off| {
+        var a: Asm = .init(testing.allocator);
+        defer a.deinit();
+        const mem = try slot(&a, "__G__memory", "SystemByteArray");
+        const stage = try slot(&a, "__st_i32", "SystemInt32Array");
+        const zero = try integer(&a, "__c_zero", 0);
+        const one = try integer(&a, "__c_one", 1);
+        const two = try integer(&a, "__c_two", 2);
+        const three = try integer(&a, "__c_three", 3);
+        const minus4 = try integer(&a, "__c_minus", -4);
+        const len = try integer(&a, "__c_len", 24);
+        const base = try integer(&a, "base", 1);
+        const i = try integer(&a, "i", 1);
+        const j = try integer(&a, "j", 2);
+        const x = try integer(&a, "__f_L0__", 0);
+        const y = try integer(&a, "__f_L1__", 8);
+        const xa = try slot(&a, "__f_T0__", i32_type);
+        const ya = try slot(&a, "__f_T1__", i32_type);
+        const byte = try slot(&a, "__f_T2__", "SystemByte");
+        const probe = try slot(&a, "probe", i32_type);
+        const cond = try slot(&a, "cond", "SystemBoolean");
+        const head = try a.newLabel();
+        const exit = try a.newLabel();
+        try a.exportHere("Go");
+        try a.call(byte_ctor, &.{ len, mem });
+        try a.call("SystemInt32Array.__ctor__SystemInt32__SystemInt32Array", &.{ one, stage });
+        if (case != .loop_iv) {
+            try a.call(shift, &.{ i, two, xa });
+            try a.call(add_i32, &.{ base, xa, x });
+            if (case == .relative) {
+                try a.call(shift, &.{ j, two, ya });
+                try a.call(add_i32, &.{ base, ya, y });
+            } else try a.call(add_i32, &.{ x, one, y });
+        }
+        try a.call("SystemConvert.__ToByte__SystemInt32__SystemByte", &.{ len, byte });
+        const first = if (case == .loop_iv) zero else x;
+        try a.call(byte_set, &.{ mem, first, byte });
+        a.bind(head);
+        try a.call(load32, &.{ mem, first, probe });
+        try a.call(load32, &.{ mem, y, probe });
+        for ([_]Sym{ zero, one, two, three }, 0..) |offset, lane| {
+            if (lane != 0) {
+                if (case != .loop_iv) try a.call(add_i32, &.{ x, offset, xa });
+                try a.call(add_i32, &.{ y, offset, ya });
+            }
+            const lhs = if (case == .loop_iv) offset else if (lane == 0) x else xa;
+            const rhs = if (lane == 0) y else ya;
+            try a.call(byte_get, &.{ mem, lhs, byte });
+            try a.call(copy_bytes, &.{ mem, rhs, mem, lhs, one });
+            try a.call(byte_set, &.{ mem, rhs, byte });
+        }
+        if (case == .loop_iv) {
+            try a.call(add_i32, &.{ y, minus4, y });
+            try a.call(gt, &.{ y, zero, cond });
+            try a.jumpIfFalse(cond, exit);
+            try a.jump(head);
+        }
+        a.bind(exit);
+        try a.jump(none);
+        try optimizeWithOptions(&a, .{ .relative_aligned_swaps = !off });
+        errdefer std.debug.print("swap case {t}, disabled {}\n", .{ case, off });
+        try testing.expectEqual(@as(u32, if (off or case == .partial) 4 else 2), calls(&a, copy_bytes));
+        try executeProbe(&a, "__G__memory", if (case == .relative) 9 else if (case == .partial) 9 else 8, 24, false);
+    };
 }
 
 test "post-increment addresses use the current base and the wrapping difference" {
