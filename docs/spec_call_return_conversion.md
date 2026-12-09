@@ -260,6 +260,14 @@ converted to `Int32` (`Convert.ToInt32(Boolean)`) only if it is used as a
 number. Compare-and-branch is therefore one extern plus `PUSH` and
 `JUMP_IF_FALSE`.
 
+**Join copies can be retargeted.** When a block starts by copying a private
+temporary, the assembly optimizer can redirect all incoming definitions
+to the copy's destination. Each predecessor must lead exclusively to the
+join and write the temporary by a copy or pure extern. The slots must share
+the same type, the temporary must be dead after the entry copy, and nothing
+between the definition and the copy may trap or inspect the destination.
+Use `--without merge_copies` to retain the copy.
+
 **A Boolean is never negated to branch on it.** `JUMP_IF_FALSE` jumps on
 false, so each branch wants its condition in one particular sense. When the
 slot holds the other sense and the comparison cannot be swapped (a float

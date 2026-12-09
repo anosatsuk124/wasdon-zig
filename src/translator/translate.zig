@@ -152,6 +152,10 @@ pub const Disable = struct {
     unroll: bool = false,
     /// Leave the lowered assembly in its original control-flow and data layout.
     assembly: bool = false,
+    offset_comparisons: bool = false,
+    merge_copies: bool = false,
+    merge_wrap_masks: bool = false,
+    masked_negation: bool = false,
 };
 
 pub const Stats = Asm.Stats;
@@ -533,7 +537,12 @@ pub const Translator = struct {
         };
         if (self.a.unboundReference()) |l|
             return self.fail(error.Unsupported, "internal error: label {d} is referenced but never placed", .{l});
-        if (self.options.optimizeAssembly()) try self.a.optimize();
+        if (self.options.optimizeAssembly()) try udon.opt.optimizeWithOptions(&self.a, .{
+            .offset_comparisons = !self.options.disable.offset_comparisons,
+            .merge_copies = !self.options.disable.merge_copies,
+            .merge_wrap_masks = !self.options.disable.merge_wrap_masks,
+            .masked_negation = !self.options.disable.masked_negation,
+        });
     }
 
     fn analyzeCalls(self: *Translator) Error!void {

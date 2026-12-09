@@ -5037,6 +5037,30 @@ test "a loaded word flows through XOR and logical shift without a signed boundar
     }
 }
 
+test "portable wraps feed a shared mask on either arm of a Wasm if" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const mod = try simpleModule(arena.allocator(), &.{ .i32, .i64, .i32 }, &.{}, &.{
+        .{ .global_get = 0 },
+        ifElse(.i32, &.{ .{ .global_get = 1 }, .i32_wrap_i64 }, &.{.{ .i32_const = -17 }}),
+        .{ .i32_const = 255 },
+        .i32_and,
+        .{ .global_set = 2 },
+    });
+    for ([_]bool{ false, true }) |off| {
+        var p = try loadWith(mod, null, .{ .merge_wrap_masks = off, .unsigned_locals = true });
+        defer p.deinit();
+        _ = p.vm.setVar("__G__g1", .{ .int64 = 0x1357_2468_9abc_def0 });
+        for ([_]i32{ 0, 1 }) |condition| {
+            _ = p.vm.setVar("__G__g0", .{ .int32 = condition });
+            try testing.expect(try p.vm.runEvent("run"));
+            try testing.expectEqual(Value{ .int32 = if (condition == 0) 239 else 240 }, p.global("__G__g2"));
+        }
+        const shift = "SystemInt64.__op_RightShift__SystemInt64_SystemInt32__SystemInt64";
+        try testing.expectEqual(@as(u64, @intFromBool(off)), externCount(&p, shift));
+    }
+}
+
 test "unsigned min and max retain high-bit order at both widths" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

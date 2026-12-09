@@ -440,8 +440,31 @@ exact modulo-2^32 and trap semantics:
   a local share a synthetic `i32` local (`--without projection_cse`); across
   basic blocks, `i64` locals whose low word is read more often than written
   maintain an `i32` shadow at definitions (`--without local_projections`).
+- **Masks at control-flow joins.** If a private incoming wrapped value
+  reaches only an AND with a nonnegative constant mask, the assembly
+  optimizer can apply the mask to the wide input before converting it.
+  This replaces both sign-extension shifts with one wide AND. The shared
+  32-bit mask still handles incoming values from other producers.
+  Use `--without merge_wrap_masks` to keep the sign-extension shifts on
+  these incoming edges.
 - **Opt-in XOR-hash target (`--target-int64-xor-hash`).** On runtimes where
   `Int64.GetHashCode()` is `low32(x) ^ high32(x)` (verified across Unity
   2022.3.22f1 Mono corelib profiles), `(x << 32).GetHashCode()` yields the
   exact low 32 bits for all 2^64 inputs in 2 externs instead of 3. Off by
   default so the portable output relies only on public CLR numeric semantics.
+
+## 8. Folding modular integer expressions
+
+After lowering, equality and inequality tests on a 32-bit value with a
+constant offset can compare the original base against a translated constant.
+For example, `(x + c) == k` becomes `x == (k - c)` modulo 2³². This works
+for signed and unsigned words. The pass checks that the base is still
+available. When a new literal is needed, it favors reusable scratch slots
+and offset values that are dead after the comparison. An offset used only
+by the rewritten comparisons can be deleted.
+Use `--without offset_comparisons` to measure this rewrite.
+
+When a bitwise AND proves that a 32-bit operand `b` is either 0 or 1,
+`(0 - b) & k` becomes the wrapping product `b * k`. The subtraction
+and AND must be consecutive, and the subtraction result must have no
+other use. Use `--without masked_negation` to retain the original pair.
