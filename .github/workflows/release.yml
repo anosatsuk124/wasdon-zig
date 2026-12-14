@@ -33,7 +33,7 @@ jobs:
       - uses: jdx/mise-action@v5
         with:
           minimum_release_age: 7d   # the mise binary itself
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.2
       # The packs install their pinned compilers into the per-user toolchain cache
       # (`wasdon language setup`); keep it between runs.
       - uses: actions/cache@v6
